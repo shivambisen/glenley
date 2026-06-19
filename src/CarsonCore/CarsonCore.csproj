@@ -1,0 +1,52 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <AssemblyName>CarsonCore</AssemblyName>
+    <RootNamespace>CarsonCore</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <Deterministic>true</Deterministic>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <!-- AutoCAD's own runtime supplies these assemblies; never copy them. -->
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <Company>Carson</Company>
+    <Product>Carson Core</Product>
+    <Version>0.0.0</Version>
+
+    <!-- Installed AutoCAD whose managed API we compile against. -->
+    <AcadDir>C:\Program Files\Autodesk\AutoCAD 2024\</AcadDir>
+    <!-- Known folder the freshly built DLL is copied to for NETLOAD. -->
+    <LoadDir>$(MSBuildProjectDirectory)\..\..\load\</LoadDir>
+  </PropertyGroup>
+
+  <!-- AutoCAD managed API. Copy Local = false: these live in the AutoCAD process already. -->
+  <ItemGroup>
+    <Reference Include="AcMgd">
+      <HintPath>$(AcadDir)AcMgd.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="AcCoreMgd">
+      <HintPath>$(AcadDir)AcCoreMgd.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="AcDbMgd">
+      <HintPath>$(AcadDir)AcDbMgd.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <!-- Post-build: copy the DLL to the load folder. Warn (don't fail) if it's locked
+       because AutoCAD still has the previous build loaded. -->
+  <Target Name="CopyToLoadFolder" AfterTargets="Build">
+    <MakeDir Directories="$(LoadDir)" />
+    <Copy SourceFiles="$(TargetPath)"
+          DestinationFolder="$(LoadDir)"
+          OverwriteReadOnlyFiles="true"
+          ContinueOnError="WarnAndContinue" />
+    <Message Importance="high" Text="Copied $(TargetFileName) -> $(LoadDir)" />
+  </Target>
+
+</Project>

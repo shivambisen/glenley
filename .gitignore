@@ -1,0 +1,14 @@
+# Build output
+[Bb]in/
+[Oo]bj/
+load/
+
+# Visual Studio / Rider
+.vs/
+.idea/
+*.user
+*.suo
+
+# NuGet
+packages/
+*.nupkg
