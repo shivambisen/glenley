@@ -39,14 +39,16 @@
   </ItemGroup>
 
   <!-- Post-build: copy the DLL to the load folder. Warn (don't fail) if it's locked
-       because AutoCAD still has the previous build loaded. -->
+       because AutoCAD still has the previous build loaded. Retries="0" avoids a 10s
+       retry storm — fail fast to a single warning. -->
   <Target Name="CopyToLoadFolder" AfterTargets="Build">
     <MakeDir Directories="$(LoadDir)" />
+    <Message Importance="high" Text="Load folder: $(LoadDir) (copy is skipped with a warning if AutoCAD holds the DLL)" />
     <Copy SourceFiles="$(TargetPath)"
           DestinationFolder="$(LoadDir)"
           OverwriteReadOnlyFiles="true"
+          Retries="0"
           ContinueOnError="WarnAndContinue" />
-    <Message Importance="high" Text="Copied $(TargetFileName) -> $(LoadDir)" />
   </Target>
 
 </Project>

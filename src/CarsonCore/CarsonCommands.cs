@@ -1,4 +1,6 @@
 using Autodesk.AutoCAD.ApplicationServices;
+using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.EditorInput;
 using Autodesk.AutoCAD.Runtime;
 
 // Register the extension application (Initialize/Terminate) and the command class.
@@ -37,6 +39,31 @@ namespace CarsonCore
         {
             Document doc = Application.DocumentManager.MdiActiveDocument;
             doc?.Editor.WriteMessage("\nCarson Core alive");
+        }
+
+        /// <summary>
+        /// Throwaway verification command: ensure every standard layer exists, then report
+        /// how many are present. Idempotent — running it twice creates no duplicates and
+        /// recolors nothing (EnsureLayer is non-clobbering).
+        /// </summary>
+        [CommandMethod("CCTESTLAYERS")]
+        public void CcTestLayers()
+        {
+            Editor ed = Application.DocumentManager.MdiActiveDocument.Editor;
+
+            Txn.Run((tr, db) => LayerStandards.EnsureAll(tr, db));
+
+            int present = Txn.Run((tr, db) =>
+            {
+                var lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+                int count = 0;
+                foreach (string name in LayerStandards.AllNames)
+                    if (lt.Has(name)) count++;
+                return count;
+            });
+
+            ed.WriteMessage(
+                $"\nCCTESTLAYERS: {present}/{LayerStandards.Standard.Count} standard layers present.");
         }
     }
 }
