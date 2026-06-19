@@ -43,6 +43,8 @@ namespace CarsonCore
             new LayerDef("A-HATCH",   9, Continuous),   // light gray   – hatching / poché
             new LayerDef("A-ANNO",    2, Continuous),   // yellow       – annotation / text
             new LayerDef("A-DIMS",    1, Continuous),   // red          – dimensions
+            new LayerDef("AXIS",      1, "CENTER"),     // red dash-dot – structural grid / axes
+            new LayerDef("CENTERLINE", 8, "CENTER"),    // gray dash-dot – wall centerlines
         };
 
         /// <summary>All standard layer names, in declaration order.</summary>
