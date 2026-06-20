@@ -18,6 +18,25 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCWALLHEAL` | Force a re-clean of every wall (manual fallback + test hook). |
 | `CCCOL` | Place a column (Rectangular/Round, size from prompts) on `COLS`, optional poché. Walls read cleanly around it. |
 | `CCWALLEXPLODE` | Strip the Carson data from selected entities → plain, non-reactive geometry (opt-in, one-way). |
+| `CCDOOR` / `CCWINDOW` | Place a procedural door/window: pick a point on a wall, width, then type. Breaks the wall and draws the symbol on `A-DOOR` / `A-GLAZ`. |
+| `CCSWAP` | Pick an opening → dialog of its family's types (or command-line keyword) → regenerate in place keeping host/position/size. Also on right-click of an opening. |
+| `CCWIDTH` / `CCFLIP` | Change an opening's width / cycle its hand+swing; wall + symbol re-cut. |
+| `CCMOVEX` / `CCCOPYX` / `CCMIRRORX` / `CCDEL` | Repair-aware move / copy / mirror / delete — the old host heals and the new position is cut. |
+
+## Doors & windows (procedural types + swap)
+
+All apertures are **procedural** (no imported blocks). A type implements `IObjectType` (`Family`,
+`Key`, `Display`, `Draw`) and is registered into `TypeCatalog`; this is the seam a future
+imported-block backend plugs into (Stage 8) with no change to swap logic. Doors: single-swing,
+double-swing, sliding, pocket, opening. Windows: fixed, sliding, casement, double-casement, bay,
+pocket, opening.
+
+An opening is stored in a named-object dictionary (`CARSON_OPENINGS`) as *family + type + host
+wall id + distance-along-the-centerline + width + hand* — no geometry of its own. Healing places it
+from its host (so it **follows the wall** when the wall moves), **subtracts its footprint** from the
+wall region (the break), and redraws the chosen type's symbol (tagged so a pick resolves back to the
+record). Every repair-aware edit just mutates the record and re-heals, which keeps wall + symbol
+consistent.
 
 ## Reactive walls
 

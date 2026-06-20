@@ -22,6 +22,12 @@
     <LoadDir>$(MSBuildProjectDirectory)\..\..\load\</LoadDir>
   </PropertyGroup>
 
+  <!-- WinForms (swap dialog) + Windows context menu — .NET Framework assemblies. -->
+  <ItemGroup>
+    <Reference Include="System.Windows.Forms" />
+    <Reference Include="System.Drawing" />
+  </ItemGroup>
+
   <!-- AutoCAD managed API. Copy Local = false: these live in the AutoCAD process already. -->
   <ItemGroup>
     <Reference Include="AcMgd">

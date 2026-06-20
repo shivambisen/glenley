@@ -21,15 +21,25 @@ namespace CarsonCore
             Document doc = Application.DocumentManager.MdiActiveDocument;
             doc?.Editor.WriteMessage("\nCarson Core loaded");
 
+            // Register the procedural door/window/stair types into the catalog.
+            try { CarsonTypes.RegisterAll(); }
+            catch { }
+
             // Start the reactive-wall engine (auto-heals junctions on edit).
             try { WallReactor.Start(); }
             catch { /* never let a reactor hiccup block load */ }
+
+            // Right-click + double-click "Edit (type & size)" panel on Carson openings.
+            try { SwapUi.Register(); }
+            catch { }
         }
 
         public void Terminate()
         {
             try { WallReactor.Stop(); }
             catch { /* ignore */ }
+            try { SwapUi.Unregister(); }
+            catch { }
         }
     }
 

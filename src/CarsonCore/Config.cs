@@ -29,5 +29,11 @@ namespace CarsonCore
 
         /// <summary>Default column size (square side / diameter), drawing units.</summary>
         public static double ColumnSize { get; set; } = 300.0;
+
+        /// <summary>Default door leaf width, drawing units.</summary>
+        public static double DoorWidth { get; set; } = 900.0;
+
+        /// <summary>Default window width, drawing units.</summary>
+        public static double WindowWidth { get; set; } = 1200.0;
     }
 }

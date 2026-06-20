@@ -23,6 +23,7 @@ namespace CarsonCore
     {
         private sealed class Axis
         {
+            public Guid Id;
             public List<Point3d> Centerline;
             public double Width;
             public string Role;
@@ -50,18 +51,25 @@ namespace CarsonCore
             }
         }
 
-        /// <summary>Regenerate all wall faces. Must run inside a transaction (and with the reactor suspended).</summary>
+        /// <summary>Regenerate all wall faces + opening symbols. Must run inside a transaction
+        /// (and with the reactor suspended).</summary>
         public static void HealAll(Transaction tr, Database db)
         {
             WallXData.EnsureRegApp(tr, db);
+            CarsonTypes.RegisterAll(); // ensure the catalog is populated
 
             var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
             var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
 
             var extMasters = new List<Axis>();
             var intMasters = new List<Axis>();
+            var byId = new Dictionary<Guid, Axis>();
             var columnIds = new List<ObjectId>();
             var faceIds = new List<ObjectId>();
+            var symIds = new List<ObjectId>();
+            var oldSymDefIds = new List<ObjectId>(); // anonymous block defs to purge
+            // Where each opening's block currently sits (so a user move can be detected -> slide).
+            var existingRefPos = new Dictionary<Guid, Point3d>();
 
             foreach (ObjectId oid in ms)
             {
@@ -71,12 +79,13 @@ namespace CarsonCore
                 switch (WallXData.Marker(ent))
                 {
                     case WallXData.AxisMarker:
-                        if (WallXData.ReadAxis(ent, out _, out string role, out double width, out _))
+                        if (WallXData.ReadAxis(ent, out Guid id, out string role, out double width, out _))
                         {
                             List<Point3d> pts = WallXData.ReadCenterline(ent);
                             if (pts.Count >= 2)
                             {
-                                var ax = new Axis { Centerline = pts, Width = width, Role = role };
+                                var ax = new Axis { Id = id, Centerline = pts, Width = width, Role = role };
+                                byId[id] = ax;
                                 if (string.Equals(role, "INT-WALLS", StringComparison.OrdinalIgnoreCase))
                                     intMasters.Add(ax);
                                 else
@@ -90,12 +99,29 @@ namespace CarsonCore
                     case WallXData.FaceMarker:
                         faceIds.Add(oid);
                         break;
+                    case WallXData.SymMarker:
+                        symIds.Add(oid);
+                        if (ent is BlockReference br)
+                        {
+                            oldSymDefIds.Add(br.BlockTableRecord);
+                            if (WallXData.TryReadSymbolId(br, out Guid sid))
+                                existingRefPos[sid] = br.Position;
+                        }
+                        break;
                 }
             }
 
-            // Erase the previous derived faces.
+            // Erase the previous derived geometry (faces + opening symbol blocks), then purge the
+            // now-unreferenced anonymous symbol block definitions so they don't accumulate.
             foreach (ObjectId oid in faceIds)
                 ((Entity)tr.GetObject(oid, OpenMode.ForWrite)).Erase();
+            foreach (ObjectId oid in symIds)
+                ((Entity)tr.GetObject(oid, OpenMode.ForWrite)).Erase();
+            foreach (ObjectId defId in oldSymDefIds)
+            {
+                try { (tr.GetObject(defId, OpenMode.ForWrite) as BlockTableRecord)?.Erase(); }
+                catch { /* still referenced / shared — leave it */ }
+            }
 
             // Union per role (from per-segment quads — robust for loops / overlaps).
             Region ext = UnionMasters(extMasters);
@@ -121,6 +147,38 @@ namespace CarsonCore
                 col.Dispose();
             }
 
+            // Openings: place each from its host wall, cut the break, remember for the symbol pass.
+            var placed = new List<Placement>();
+            foreach (OpeningRecord o in OpeningStore.LoadAll(tr, db))
+            {
+                if (!byId.TryGetValue(o.HostId, out Axis host))
+                    continue; // orphaned (host wall gone)
+
+                // Slide: if the user dragged/moved the opening's block, project its new position
+                // back onto the host centerline and adopt that as the new distance-along.
+                if (existingRefPos.TryGetValue(o.Id, out Point3d refPos)
+                    && WallBuilder.PointAtDist(host.Centerline, o.PosDist, out Point3d expected, out _)
+                    && expected.DistanceTo(refPos) > 1.0)
+                {
+                    WallBuilder.ClosestAlong(host.Centerline, refPos, out double newDist, out _);
+                    o.PosDist = newDist;
+                    OpeningStore.Save(tr, db, o);
+                }
+
+                if (!WallBuilder.PointAtDist(host.Centerline, o.PosDist, out Point3d c, out Vector3d along))
+                    continue;
+
+                Region brk = BreakRegion(c, along, o.Width, host.Width);
+                if (brk != null)
+                {
+                    bool isInt = string.Equals(host.Role, "INT-WALLS", StringComparison.OrdinalIgnoreCase);
+                    if (isInt && inter != null) Subtract(inter, brk);
+                    else if (!isInt && ext != null) Subtract(ext, brk);
+                    brk.Dispose();
+                }
+                placed.Add(new Placement { Rec = o, Center = c, Along = along, WallWidth = host.Width });
+            }
+
             DrawFaces(tr, db, ms, ext, "EXT-WALLS");
             DrawFaces(tr, db, ms, inter, "INT-WALLS");
             ext?.Dispose();
@@ -128,6 +186,88 @@ namespace CarsonCore
 
             if (extRaw) DrawRawOutlines(tr, db, ms, extMasters, "EXT-WALLS");
             if (intRaw) DrawRawOutlines(tr, db, ms, intMasters, "INT-WALLS");
+
+            // Symbols (doors/windows) on top of the cut walls.
+            foreach (Placement pl in placed)
+                DrawSymbol(tr, db, ms, pl);
+        }
+
+        private struct Placement
+        {
+            public OpeningRecord Rec;
+            public Point3d Center;
+            public Vector3d Along;
+            public double WallWidth;
+        }
+
+        /// <summary>Rectangle spanning the opening width × (wall thickness + margin), as a region.</summary>
+        private static Region BreakRegion(Point3d center, Vector3d along, double width, double wallWidth)
+        {
+            var across = new Vector3d(-along.Y, along.X, 0.0);
+            double ha = width / 2.0;
+            double ht = wallWidth / 2.0 + 1.0; // extend past both faces for a clean cut
+            var quad = new[]
+            {
+                center - along * ha - across * ht,
+                center + along * ha - across * ht,
+                center + along * ha + across * ht,
+                center - along * ha + across * ht,
+            };
+            return MakeQuadRegion(quad);
+        }
+
+        /// <summary>
+        /// Draw one opening as a single anonymous block reference, so it selects, moves and
+        /// deletes as one object. The symbol is built in the block's LOCAL frame (origin = centre,
+        /// +X = along the wall) and the reference carries the placement (position + rotation).
+        /// </summary>
+        private static void DrawSymbol(Transaction tr, Database db, BlockTableRecord ms, Placement pl)
+        {
+            IObjectType type = TypeCatalog.Get(pl.Rec.Family, pl.Rec.TypeKey);
+            if (type == null)
+                return;
+
+            string layer = pl.Rec.Layer;
+            LayerStandards.EnsureLayer(tr, db, layer);
+
+            // 1) Build an ANONYMOUS block definition (symbol in local coords). Anonymous so a
+            //    double-click can't open it in the Block Editor — it goes straight to our panel.
+            ObjectId btrId = CreateAnonBlock(tr, db, btr =>
+            {
+                var p = new ObjectParams
+                {
+                    Id = pl.Rec.Id,
+                    Center = Point3d.Origin,
+                    Along = Vector3d.XAxis,
+                    Across = Vector3d.YAxis,
+                    Width = pl.Rec.Width,
+                    WallWidth = pl.WallWidth,
+                    Hand = pl.Rec.Hand,
+                    Layer = "0", // inherit the reference's layer
+                };
+                try { type.Draw(p, tr, btr); }
+                catch { /* a bad symbol shouldn't abort the heal */ }
+            });
+            if (btrId.IsNull)
+                return;
+
+            // 2) Insert the reference at the world placement.
+            double angle = Math.Atan2(pl.Along.Y, pl.Along.X);
+            var bref = new BlockReference(pl.Center, btrId) { Layer = layer, Rotation = angle };
+            ms.AppendEntity(bref);
+            tr.AddNewlyCreatedDBObject(bref, true);
+            bref.XData = WallXData.SymbolXData(pl.Rec.Id, pl.Center);
+        }
+
+        /// <summary>Create a fresh anonymous block definition and draw into it.</summary>
+        private static ObjectId CreateAnonBlock(Transaction tr, Database db, Action<BlockTableRecord> draw)
+        {
+            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForWrite);
+            var btr = new BlockTableRecord { Name = "*U", Origin = Point3d.Origin }; // "*U" => anonymous
+            ObjectId id = bt.Add(btr);
+            tr.AddNewlyCreatedDBObject(btr, true);
+            draw(btr);
+            return id;
         }
 
         private static Region UnionMasters(List<Axis> masters)

@@ -26,6 +26,7 @@ namespace CarsonCore
         public const string AxisMarker = "AXIS";
         public const string FaceMarker = "FACE";
         public const string ColMarker = "COL";
+        public const string SymMarker = "OPSYM"; // derived door/window symbol geometry
 
         public const string AxisLayer = "CENTERLINE";
 
@@ -110,6 +111,47 @@ namespace CarsonCore
             return new ResultBuffer(
                 new TypedValue((int)DxfCode.ExtendedDataRegAppName, AppName),
                 new TypedValue((int)DxfCode.ExtendedDataAsciiString, FaceMarker));
+        }
+
+        // ---- derived opening symbol (door/window leaf, arc, glazing) ----
+
+        public static ResultBuffer SymbolXData(Guid openingId, Point3d center)
+        {
+            return new ResultBuffer(
+                new TypedValue((int)DxfCode.ExtendedDataRegAppName, AppName),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, SymMarker),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, openingId.ToString("N")),
+                new TypedValue((int)DxfCode.ExtendedDataWorldXCoordinate, center));
+        }
+
+        /// <summary>Read the owning opening id from a symbol entity.</summary>
+        public static bool TryReadSymbolId(Entity e, out Guid openingId)
+        {
+            return TryReadSymbolCenter(e, out openingId, out _);
+        }
+
+        /// <summary>Read the owning opening id and its stored centre from a symbol entity.</summary>
+        public static bool TryReadSymbolCenter(Entity e, out Guid openingId, out Point3d center)
+        {
+            openingId = Guid.Empty;
+            center = Point3d.Origin;
+            ResultBuffer rb = e.GetXDataForApplication(AppName);
+            if (rb == null)
+                return false;
+            try
+            {
+                TypedValue[] v = rb.AsArray();
+                if (v.Length < 3 || Convert.ToString(v[1].Value) != SymMarker)
+                    return false;
+                openingId = Guid.ParseExact(Convert.ToString(v[2].Value), "N");
+                if (v.Length >= 4 && v[3].Value is Point3d p)
+                    center = p;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         // ---- column ----

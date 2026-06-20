@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
 
@@ -25,6 +26,8 @@ namespace CarsonCore
         private static bool dirty;
         private static bool inUndoRedo;
         private static int suspendDepth;
+        // Openings whose symbol the user erased (Delete key) — removed on the next idle.
+        private static readonly HashSet<Guid> pendingDeletes = new HashSet<Guid>();
 
         /// <summary>True while a heal is in progress; events are ignored during this window.</summary>
         public static bool Suspended => suspendDepth > 0;
@@ -161,11 +164,18 @@ namespace CarsonCore
                 return;
             try
             {
-                if (WallXData.IsOurs(e.DBObject))
-                    Mark();
+                if (!e.Erased || !(e.DBObject is Entity ent) || !WallXData.IsOurs(ent))
+                    return;
+                // Delete key on a door/window symbol -> delete the whole opening + heal the wall.
+                if (WallXData.TryReadSymbolId(ent, out Guid openingId))
+                    pendingDeletes.Add(openingId);
+                Mark();
             }
             catch { /* never throw out of an event handler */ }
         }
+
+        /// <summary>Ask for a re-heal on the next idle (used by the slide grip).</summary>
+        public static void RequestHeal() => Mark();
 
         private static void Mark()
         {
@@ -184,9 +194,19 @@ namespace CarsonCore
             try { Application.Idle -= OnIdle; } catch { }
             idleHooked = false;
 
-            if (!dirty)
+            bool hasDeletes = pendingDeletes.Count > 0;
+            if (!dirty && !hasDeletes)
                 return;
             dirty = false;
+
+            if (hasDeletes)
+            {
+                var ids = new List<Guid>(pendingDeletes);
+                pendingDeletes.Clear();
+                try { Txn.Run((tr, db) => { foreach (Guid id in ids) OpeningStore.Remove(tr, db, id); }); }
+                catch { }
+            }
+
             try { WallHealer.Heal(); } catch { }
         }
     }

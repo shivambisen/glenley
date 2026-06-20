@@ -13,9 +13,112 @@ namespace CarsonCore
     /// Offset math mirrors the reference: faces are the centerline offset by ±width/2 along the
     /// segment normal (-dy, dx)/len, with mitered interior joins so the double line is continuous.
     /// </summary>
+    /// <summary>A live wall master: its id, centerline (from the entity geometry), width and role.</summary>
+    public sealed class WallMaster
+    {
+        public Guid Id;
+        public List<Point3d> Centerline;
+        public double Width;
+        public string Role;
+    }
+
     public static class WallBuilder
     {
         public const string HatchLayer = "A-HATCH";
+
+        /// <summary>Enumerate every wall master (AXIS) currently in model space.</summary>
+        public static List<WallMaster> EnumerateMasters(Transaction tr, Database db)
+        {
+            var list = new List<WallMaster>();
+            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+            var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+            foreach (ObjectId oid in ms)
+            {
+                if (!(tr.GetObject(oid, OpenMode.ForRead) is Entity ent))
+                    continue;
+                if (WallXData.Marker(ent) != WallXData.AxisMarker)
+                    continue;
+                if (!WallXData.ReadAxis(ent, out Guid id, out string role, out double width, out _))
+                    continue;
+                List<Point3d> pts = WallXData.ReadCenterline(ent);
+                if (pts.Count >= 2)
+                    list.Add(new WallMaster { Id = id, Centerline = pts, Width = width, Role = role });
+            }
+            return list;
+        }
+
+        public static WallMaster GetMaster(Transaction tr, Database db, Guid id)
+        {
+            foreach (WallMaster m in EnumerateMasters(tr, db))
+                if (m.Id == id)
+                    return m;
+            return null;
+        }
+
+        /// <summary>Total length of a centerline polyline.</summary>
+        public static double TotalLength(IList<Point3d> c)
+        {
+            double len = 0;
+            for (int i = 0; i < c.Count - 1; i++)
+                len += c[i].DistanceTo(c[i + 1]);
+            return len;
+        }
+
+        /// <summary>Point and along-direction at a distance from the centerline start.</summary>
+        public static bool PointAtDist(IList<Point3d> c, double dist, out Point3d center, out Vector3d along)
+        {
+            center = Point3d.Origin;
+            along = Vector3d.XAxis;
+            if (c.Count < 2)
+                return false;
+            if (dist < 0)
+                dist = 0;
+
+            double acc = 0;
+            for (int i = 0; i < c.Count - 1; i++)
+            {
+                Vector3d seg = c[i + 1] - c[i];
+                double len = seg.Length;
+                if (len < 1e-9)
+                    continue;
+                if (dist <= acc + len || i == c.Count - 2)
+                {
+                    double t = Math.Min(dist - acc, len);
+                    along = seg.GetNormal();
+                    center = c[i] + along * t;
+                    return true;
+                }
+                acc += len;
+            }
+            return false;
+        }
+
+        /// <summary>Closest projection of a point onto a centerline: its distance-along and perpendicular distance.</summary>
+        public static void ClosestAlong(IList<Point3d> c, Point3d pick, out double distAlong, out double perpDist)
+        {
+            distAlong = 0;
+            perpDist = double.MaxValue;
+            double acc = 0;
+            for (int i = 0; i < c.Count - 1; i++)
+            {
+                Vector3d seg = c[i + 1] - c[i];
+                double len = seg.Length;
+                if (len < 1e-9)
+                    continue;
+                Vector3d dir = seg.GetNormal();
+                double t = (pick - c[i]).DotProduct(dir);
+                if (t < 0) t = 0;
+                if (t > len) t = len;
+                Point3d proj = c[i] + dir * t;
+                double d = proj.DistanceTo(pick);
+                if (d < perpDist)
+                {
+                    perpDist = d;
+                    distAlong = acc + t;
+                }
+                acc += len;
+            }
+        }
 
         /// <summary>
         /// Offset a centerline path sideways by <paramref name="dist"/> with mitered interior
