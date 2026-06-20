@@ -26,6 +26,8 @@ namespace CarsonCore
             TypeCatalog.Register(new ProceduralWindowBay());
             TypeCatalog.Register(new ProceduralWindowPocket());
             TypeCatalog.Register(new ProceduralWindowOpening());
+
+            // Stairs are path-based (freehand flights); see StairPath / StairCommands.
         }
     }
 }

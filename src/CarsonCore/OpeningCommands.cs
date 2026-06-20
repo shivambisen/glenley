@@ -85,7 +85,19 @@ namespace CarsonCore
             Editor ed = Doc.Editor;
             if (!TryPick(ed, msg, out ObjectId oid))
                 return;
-            EditObject(oid);
+
+            // Stairs swap via their own path; openings use the edit panel.
+            bool isStair = false;
+            Txn.Run((tr, db) =>
+            {
+                if (tr.GetObject(oid, OpenMode.ForRead) is Entity ent
+                    && WallXData.TryReadId(ent, WallXData.StairMarker, out _))
+                    isStair = true;
+            });
+            if (isStair)
+                StairCommands.SwapStair(oid);
+            else
+                EditObject(oid);
         }
 
         /// <summary>

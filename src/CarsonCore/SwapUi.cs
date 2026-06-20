@@ -94,6 +94,42 @@ namespace CarsonCore
             }
         }
 
+        /// <summary>Simple modal type picker (used by stair swap). Returns the chosen key or null.</summary>
+        public static string ChooseType(string family, string current)
+        {
+            var types = new List<IObjectType>(TypeCatalog.ForFamily(family));
+            if (types.Count == 0)
+                return null;
+
+            using (var form = new Form())
+            using (var list = new ListBox())
+            using (var ok = new Button())
+            using (var cancel = new Button())
+            {
+                form.Text = "Swap " + family + " type";
+                form.Width = 300; form.Height = 320;
+                form.FormBorderStyle = FormBorderStyle.FixedDialog;
+                form.StartPosition = FormStartPosition.CenterScreen;
+                form.MinimizeBox = false; form.MaximizeBox = false;
+
+                list.Left = 12; list.Top = 12; list.Width = 264; list.Height = 210;
+                foreach (IObjectType t in types)
+                    list.Items.Add(t.Display);
+                int cur = types.FindIndex(t => string.Equals(t.Key, current, StringComparison.OrdinalIgnoreCase));
+                list.SelectedIndex = cur >= 0 ? cur : 0;
+
+                ok.Text = "OK"; ok.DialogResult = DialogResult.OK; ok.Left = 116; ok.Top = 240; ok.Width = 75;
+                cancel.Text = "Cancel"; cancel.DialogResult = DialogResult.Cancel; cancel.Left = 201; cancel.Top = 240; cancel.Width = 75;
+
+                form.Controls.AddRange(new Control[] { list, ok, cancel });
+                form.AcceptButton = ok; form.CancelButton = cancel;
+
+                if (AcAp.ShowModalDialog(form) != DialogResult.OK || list.SelectedIndex < 0)
+                    return null;
+                return types[list.SelectedIndex].Key;
+            }
+        }
+
         // ---- right-click context menu ----
 
         private static AcWin.ContextMenuExtension menu;

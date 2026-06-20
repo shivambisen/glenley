@@ -27,6 +27,9 @@ namespace CarsonCore
         public const string FaceMarker = "FACE";
         public const string ColMarker = "COL";
         public const string SymMarker = "OPSYM"; // derived door/window symbol geometry
+        public const string StairMarker = "STAIR";    // stair plan block
+        public const string StairSecMarker = "STAIRSEC"; // stair section geometry
+        public const string StairNumMarker = "STAIRNUM"; // stair step numbers
 
         public const string AxisLayer = "CENTERLINE";
 
@@ -128,6 +131,36 @@ namespace CarsonCore
         public static bool TryReadSymbolId(Entity e, out Guid openingId)
         {
             return TryReadSymbolCenter(e, out openingId, out _);
+        }
+
+        /// <summary>XData identifying a stair entity (plan block, section, or numbers) by id.</summary>
+        public static ResultBuffer IdXData(string marker, Guid id)
+        {
+            return new ResultBuffer(
+                new TypedValue((int)DxfCode.ExtendedDataRegAppName, AppName),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, marker),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, id.ToString("N")));
+        }
+
+        /// <summary>Read a marker + id (used by stair plan/section/number entities).</summary>
+        public static bool TryReadId(Entity e, string marker, out Guid id)
+        {
+            id = Guid.Empty;
+            ResultBuffer rb = e.GetXDataForApplication(AppName);
+            if (rb == null)
+                return false;
+            try
+            {
+                TypedValue[] v = rb.AsArray();
+                if (v.Length < 3 || Convert.ToString(v[1].Value) != marker)
+                    return false;
+                id = Guid.ParseExact(Convert.ToString(v[2].Value), "N");
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         /// <summary>Read the owning opening id and its stored centre from a symbol entity.</summary>

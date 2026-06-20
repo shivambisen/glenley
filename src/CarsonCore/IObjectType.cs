@@ -21,6 +21,14 @@ namespace CarsonCore
         public int Hand;            // 0..3: bit0 = hinge jamb, bit1 = swing side
         public string Layer;        // A-DOOR or A-GLAZ
 
+        // Stair parameters (used by stair types; ignored by openings). Width above = stair width.
+        public int Risers;          // N
+        public double Riser;        // R
+        public double Going;        // T
+        public int Flight1Risers;
+        public int Flight2Risers;
+        public double Height;       // H
+
         public double Half => Width / 2.0;
         public double HalfWall => WallWidth / 2.0;
 
