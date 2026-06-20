@@ -1,0 +1,193 @@
+using System;
+using Autodesk.AutoCAD.ApplicationServices;
+using Autodesk.AutoCAD.DatabaseServices;
+
+namespace CarsonCore
+{
+    /// <summary>
+    /// Keeps wall junctions correct when walls/columns are edited. It listens to the active
+    /// database's ObjectModified / ObjectErased events, ignores anything that isn't ours (no
+    /// CARSON_WALL XData), coalesces a burst of edits into one re-heal deferred to the next
+    /// Application.Idle, and guards against re-entrancy so its own regeneration edits don't
+    /// re-trigger it.
+    ///
+    /// It also stands down during UNDO / REDO. The undo engine itself modifies our objects, and
+    /// healing in response would fight the undo (re-adding geometry the user is trying to remove)
+    /// and leave the reactor wedged. While an undo/redo command runs we simply do nothing; the
+    /// next genuine edit heals again (or CCWALLHEAL forces it).
+    /// </summary>
+    public static class WallReactor
+    {
+        private static Document boundDoc;
+        private static Database boundDb;
+        private static bool started;
+        private static bool idleHooked;
+        private static bool dirty;
+        private static bool inUndoRedo;
+        private static int suspendDepth;
+
+        /// <summary>True while a heal is in progress; events are ignored during this window.</summary>
+        public static bool Suspended => suspendDepth > 0;
+        public static void Suspend() => suspendDepth++;
+        public static void Resume() { if (suspendDepth > 0) suspendDepth--; }
+
+        /// <summary>Attach to the document manager and the active document. Idempotent.</summary>
+        public static void Start()
+        {
+            if (started)
+                return;
+            started = true;
+
+            DocumentCollection dm = Application.DocumentManager;
+            dm.DocumentActivated += OnDocumentActivated;
+            dm.DocumentToBeDestroyed += OnDocumentToBeDestroyed;
+            Enable(dm.MdiActiveDocument);
+        }
+
+        /// <summary>Detach everything. Called from CarsonApp.Terminate.</summary>
+        public static void Stop()
+        {
+            try
+            {
+                DocumentCollection dm = Application.DocumentManager;
+                dm.DocumentActivated -= OnDocumentActivated;
+                dm.DocumentToBeDestroyed -= OnDocumentToBeDestroyed;
+            }
+            catch { }
+
+            Disable();
+            if (idleHooked)
+            {
+                try { Application.Idle -= OnIdle; } catch { }
+                idleHooked = false;
+            }
+            started = false;
+        }
+
+        /// <summary>Bind to one document (database object events + command events), rebinding on switch.</summary>
+        public static void Enable(Document doc)
+        {
+            if (doc == null || doc == boundDoc)
+                return;
+            Disable();
+
+            boundDoc = doc;
+            boundDb = doc.Database;
+            boundDb.ObjectModified += OnObjectModified;
+            boundDb.ObjectErased += OnObjectErased;
+            boundDoc.CommandWillStart += OnCommandWillStart;
+            boundDoc.CommandEnded += OnCommandEnded;
+            boundDoc.CommandCancelled += OnCommandEnded;
+            boundDoc.CommandFailed += OnCommandEnded;
+        }
+
+        private static void Disable()
+        {
+            if (boundDb != null)
+            {
+                try
+                {
+                    boundDb.ObjectModified -= OnObjectModified;
+                    boundDb.ObjectErased -= OnObjectErased;
+                }
+                catch { }
+            }
+            if (boundDoc != null)
+            {
+                try
+                {
+                    boundDoc.CommandWillStart -= OnCommandWillStart;
+                    boundDoc.CommandEnded -= OnCommandEnded;
+                    boundDoc.CommandCancelled -= OnCommandEnded;
+                    boundDoc.CommandFailed -= OnCommandEnded;
+                }
+                catch { }
+            }
+            boundDb = null;
+            boundDoc = null;
+            inUndoRedo = false;
+        }
+
+        private static void OnDocumentActivated(object sender, DocumentCollectionEventArgs e)
+        {
+            if (e?.Document != null)
+                Enable(e.Document);
+        }
+
+        private static void OnDocumentToBeDestroyed(object sender, DocumentCollectionEventArgs e)
+        {
+            Disable();
+        }
+
+        // ---- undo/redo gate ----
+        // Setting the flag from the *starting* command (and clearing it on any command end)
+        // makes it self-correcting: it can never stick true and wedge the reactor.
+
+        private static void OnCommandWillStart(object sender, CommandEventArgs e)
+        {
+            inUndoRedo = IsUndoRedo(e?.GlobalCommandName);
+        }
+
+        private static void OnCommandEnded(object sender, CommandEventArgs e)
+        {
+            inUndoRedo = false;
+        }
+
+        private static bool IsUndoRedo(string name)
+        {
+            if (string.IsNullOrEmpty(name))
+                return false;
+            string n = name.TrimStart('_', '.', '-', '*').ToUpperInvariant();
+            return n == "U" || n == "UNDO" || n == "REDO" || n == "MREDO";
+        }
+
+        // ---- object events ----
+
+        private static void OnObjectModified(object sender, ObjectEventArgs e)
+        {
+            if (suspendDepth > 0 || inUndoRedo)
+                return;
+            try
+            {
+                if (WallXData.IsOurs(e.DBObject)) // react ONLY to our walls/columns
+                    Mark();
+            }
+            catch { /* never throw out of an event handler */ }
+        }
+
+        private static void OnObjectErased(object sender, ObjectErasedEventArgs e)
+        {
+            if (suspendDepth > 0 || inUndoRedo)
+                return;
+            try
+            {
+                if (WallXData.IsOurs(e.DBObject))
+                    Mark();
+            }
+            catch { /* never throw out of an event handler */ }
+        }
+
+        private static void Mark()
+        {
+            dirty = true;
+            if (idleHooked)
+                return;
+            idleHooked = true;
+            try { Application.Idle += OnIdle; }
+            catch { idleHooked = false; }
+        }
+
+        private static void OnIdle(object sender, EventArgs e)
+        {
+            // Fully guarded: idle must always disarm and never let an exception escape, or the
+            // reactor could lose its ability to re-arm.
+            try { Application.Idle -= OnIdle; } catch { }
+            idleHooked = false;
+
+            if (!dirty)
+                return;
+            dirty = false;
+            try { WallHealer.Heal(); } catch { }
+        }
+    }
+}

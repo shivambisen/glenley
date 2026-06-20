@@ -26,5 +26,8 @@ namespace CarsonCore
 
         /// <summary>Diameter of grid bubble tags, drawing units.</summary>
         public static double GridBubbleSize { get; set; } = 300.0;
+
+        /// <summary>Default column size (square side / diameter), drawing units.</summary>
+        public static double ColumnSize { get; set; } = 300.0;
     }
 }

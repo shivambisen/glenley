@@ -13,18 +13,26 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCPING` | Liveness check → `Carson Core alive`. |
 | `CCTESTLAYERS` | Ensure the standard layers exist (idempotent, non-clobbering). |
 | `CCGRID` | Draw a structural axis grid: numbered verticals (1,2,3…), lettered horizontals (A,B,C…), bubble tags, on the `AXIS` layer. Walls/columns OSNAP to intersections. |
-| `CCWALL` | Draw a continuous double-line wall. Options at the start prompt: `Width` (presets **200 / 150** + free value), `Exterior`/`Interior` (layer role), `Axis` (draw centerline), `Hatch` (solid poché). Pick points polyline-style; Enter to finish. |
-| `CCWALLINFO` | Pick a wall (or a healed network) → print its stored width + centerline (proves the data round-trips). |
-| `CCHEAL` | Corner healing / junction cleanup: rebuild all walls into a clean network — same-role walls union (L/T/cross corners merge), interiors butt the exterior shell. |
-| `CCWALLEXPLODE` | Convert selected wall(s) to plain `Line` entities (drops the smart data — opt-in, one-way). |
+| `CCWALL` | Draw a wall. Options at the start prompt: `Width` (presets **200 / 150** + free value), `Exterior`/`Interior` (layer role), `Hatch` (poché flag). Pick points polyline-style; Enter to finish. The centerline you pick is the editable **master**; the double-line faces are generated from it. |
+| `CCWALLINFO` | Pick a wall centerline (or a column) → print its stored width + centerline / column params. |
+| `CCWALLHEAL` | Force a re-clean of every wall (manual fallback + test hook). |
+| `CCCOL` | Place a column (Rectangular/Round, size from prompts) on `COLS`, optional poché. Walls read cleanly around it. |
+| `CCWALLEXPLODE` | Strip the Carson data from selected entities → plain, non-reactive geometry (opt-in, one-way). |
 
-## Data model
+## Reactive walls
 
-Each wall is defined by its **centerline points + width + layer role + id**, stored in a
-named-object dictionary (`CARSON_WALLS`) — authoritative and independent of the drawn geometry,
-so a wall is fully reconstructable from data alone and survives healing. Drawn entities carry
-`CARSON_WALL` XData linking back to that record (full record on a wall outline; member-id list
-on a healed network; back-reference id on centerlines/hatches).
+The **centerline polyline is the editable master** (on the `CENTERLINE` layer, carrying
+`CARSON_WALL` AXIS XData: id, role, width, flags). The visible **double-line faces are derived**
+— regenerated from all masters by healing: same-role walls are boolean-unioned (L/T/cross corners
+merge cleanly), the exterior shell is subtracted from interior partitions, and every column is
+subtracted so walls read cleanly around them. The union is exploded into plain face *lines*
+(tagged FACE) on the role layer.
+
+A **reactor** (`WallReactor`) listens to the active database's `ObjectModified`/`ObjectErased`
+events; when one of *our* objects (anything with `CARSON_WALL` XData) is moved/stretched/erased it
+coalesces the change to the next `Application.Idle` and re-heals — with a re-entrancy guard so its
+own regeneration never re-triggers it, and an XData check so foreign entities are never touched.
+A wall/column is fully reconstructable from its master entity alone (geometry + XData).
 
 ## Layout
 
@@ -41,11 +49,12 @@ carson_2/
    ├─ LayerStandards.cs        # layer → ACI + linetype; non-clobbering EnsureLayer
    ├─ Txn.cs                   # transaction + model-space append helpers
    ├─ GeometryUtils.cs         # offset / intersection / miter / polyline helpers
-   ├─ WallData.cs              # wall record + XData (read/write/resolve)
-   ├─ WallStore.cs             # authoritative NOD-backed wall store
-   ├─ WallBuilder.cs           # centerline+width → double-line geometry
-   ├─ WallCommands.cs          # CCWALL / CCWALLINFO / CCWALLEXPLODE
-   ├─ WallHealer.cs            # CCHEAL (region union/subtract)
+   ├─ WallXData.cs             # XData schema: axis / face / column (read/write)
+   ├─ WallBuilder.cs           # offset/outline math + axis-master creation
+   ├─ WallHealer.cs            # regenerate faces (region union/subtract + explode)
+   ├─ WallReactor.cs           # auto-heal reactor (modified/erased + Idle, guarded)
+   ├─ WallCommands.cs          # CCWALL / CCWALLINFO / CCWALLHEAL / CCWALLEXPLODE
+   ├─ Columns.cs               # CCCOL + column XData
    └─ Grid.cs                  # CCGRID
 ```
 
@@ -81,4 +90,4 @@ The compiled DLL lands in `src\CarsonCore\bin\x64\Release\CarsonCore.dll` and is
 
 ## Not yet implemented
 
-Columns, openings (doors/windows), patterned hatching, annotation/dimensions, and any AI.
+Openings (doors/windows), patterned hatching, annotation/dimensions, and any AI.

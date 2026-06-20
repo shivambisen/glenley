@@ -6,23 +6,21 @@ using Autodesk.AutoCAD.Geometry;
 namespace CarsonCore
 {
     /// <summary>
-    /// The core wall primitive: turns a centerline + width into a clean continuous double
-    /// line and persists the defining data as XData. Reused by every later stage.
+    /// Wall geometry primitive. A wall is defined by an editable centerline polyline (the
+    /// "master") plus a width and role; the visible double-line faces are derived from it by
+    /// <see cref="WallHealer"/> and regenerated whenever the master changes.
     ///
-    /// Offset math mirrors the reference: the wall faces are the centerline offset by
-    /// ±width/2 along the segment normal (-dy, dx)/len. Interior vertices use a mitered
-    /// join (intersection of the adjacent offset edges) so the double line stays continuous.
-    /// Corners between SEPARATE walls are left raw — junction clean-up is Stage 3.
+    /// Offset math mirrors the reference: faces are the centerline offset by ±width/2 along the
+    /// segment normal (-dy, dx)/len, with mitered interior joins so the double line is continuous.
     /// </summary>
     public static class WallBuilder
     {
-        public const string CenterlineLayer = "CENTERLINE";
         public const string HatchLayer = "A-HATCH";
 
         /// <summary>
         /// Offset a centerline path sideways by <paramref name="dist"/> with mitered interior
-        /// joins, returning one offset point per input vertex. Spike-prone sharp miters are
-        /// clamped to <paramref name="miterLimit"/> from the original vertex.
+        /// joins, returning one offset point per input vertex. Sharp miters are clamped to
+        /// <paramref name="miterLimit"/> from the original vertex to avoid spikes.
         /// </summary>
         public static Point3d[] OffsetPath(IList<Point3d> pts, double dist, double miterLimit)
         {
@@ -51,8 +49,9 @@ namespace CarsonCore
         }
 
         /// <summary>
-        /// Build the closed outline of the wall: left face forward, right face back. This
-        /// single closed loop is the visible double line (two long faces + end caps).
+        /// Build the closed poché outline of one wall: left face forward, right face back.
+        /// This loop, turned into a region and unioned with its neighbours, becomes the clean
+        /// double line.
         /// </summary>
         public static List<Point3d> BuildOutline(IList<Point3d> center, double width)
         {
@@ -70,79 +69,93 @@ namespace CarsonCore
         }
 
         /// <summary>
-        /// Draw a wall and persist its data. Returns the new wall id. Must run inside a
-        /// transaction. The outline carries the full XData; centerline/hatch carry a back-ref.
+        /// Offset point at every centerline vertex for the signed distance, mitered at shared
+        /// vertices. Handles closed centerlines (first≈last) by mitering the wrap vertex too,
+        /// and clamps sharp miters to avoid spikes.
         /// </summary>
-        public static Guid DrawWall(Transaction tr, Database db, IList<Point3d> center,
-                                    double width, string role, bool drawAxis, bool fill)
+        public static Point3d[] VertexOffsets(IList<Point3d> c, double dist)
         {
-            WallData.EnsureRegApp(tr, db);
-            LayerStandards.EnsureLayer(tr, db, role);
+            int n = c.Count;
+            var res = new Point3d[n];
+            if (n == 0)
+                return res;
+            if (n == 1)
+            {
+                res[0] = c[0];
+                return res;
+            }
+
+            bool closed = n >= 4 && c[0].DistanceTo(c[n - 1]) < 1e-6;
+            double limit = Math.Max(Math.Abs(dist) * 10.0, Math.Abs(dist) + 1.0);
+
+            for (int i = 0; i < n; i++)
+            {
+                bool hasPrev = i > 0 || closed;
+                bool hasNext = i < n - 1 || closed;
+                Point3d prev = i > 0 ? c[i - 1] : (closed ? c[n - 2] : c[i]);
+                Point3d next = i < n - 1 ? c[i + 1] : (closed ? c[1] : c[i]);
+
+                if (hasPrev && hasNext)
+                {
+                    Point3d m = GeometryUtils.MiterPoint(prev, c[i], next, dist);
+                    Vector3d off = m - c[i];
+                    if (off.Length > limit)
+                        m = c[i] + off.GetNormal() * limit;
+                    res[i] = m;
+                }
+                else if (hasNext)
+                {
+                    res[i] = GeometryUtils.OffsetSegment(c[i], next, dist).Start;
+                }
+                else
+                {
+                    res[i] = GeometryUtils.OffsetSegment(prev, c[i], dist).End;
+                }
+            }
+            return res;
+        }
+
+        /// <summary>
+        /// Per-segment poché quads for a wall: each is a simple 4-point quad (left edge / right
+        /// edge) with mitered ends. Unioning these is robust for open chains, closed loops,
+        /// T/cross junctions and overlaps — unlike a single self-intersecting outline.
+        /// </summary>
+        public static List<Point3d[]> SegmentQuads(IList<Point3d> center, double width)
+        {
+            double h = width / 2.0;
+            var quads = new List<Point3d[]>();
+            int n = center.Count;
+            if (n < 2)
+                return quads;
+
+            Point3d[] left = VertexOffsets(center, h);
+            Point3d[] right = VertexOffsets(center, -h);
+            for (int i = 0; i < n - 1; i++)
+            {
+                if (center[i].DistanceTo(center[i + 1]) < 1e-6)
+                    continue; // skip zero-length segment
+                quads.Add(new[] { left[i], left[i + 1], right[i + 1], right[i] });
+            }
+            return quads;
+        }
+
+        /// <summary>
+        /// Create the editable master centerline for a wall and return its id. Faces are NOT
+        /// drawn here — the caller runs <see cref="WallHealer.Heal"/> to (re)generate them.
+        /// </summary>
+        public static Guid CreateAxis(Transaction tr, Database db, IList<Point3d> center,
+                                      double width, string role, bool fill)
+        {
+            WallXData.EnsureRegApp(tr, db);
+            LayerStandards.EnsureLayer(tr, db, WallXData.AxisLayer);
 
             Guid id = Guid.NewGuid();
-            var data = new WallData
-            {
-                Id = id,
-                Width = width,
-                Role = role,
-                HasAxis = drawAxis,
-                HasFill = fill,
-                Centerline = new List<Point3d>(center),
-            };
-
-            // Authoritative, geometry-independent record (survives later healing).
-            WallStore.Save(tr, db, data);
-
-            // 1) Outline (the double line) — canonical entity with the full record.
-            List<Point3d> outline = BuildOutline(center, width);
-            Polyline pl = GeometryUtils.PolylineFromPoints(outline, closed: true);
+            Polyline pl = GeometryUtils.PolylineFromPoints(center, closed: false);
             pl.SetDatabaseDefaults();
-            pl.Layer = role;
+            pl.Layer = WallXData.AxisLayer;
+            pl.LinetypeScale = Math.Max(1.0, width * 2.0);
             Txn.AppendToModelSpace(tr, db, pl);
-            pl.XData = data.ToFullXData();
-
-            // 2) Optional centerline on the CENTERLINE layer — back-reference only.
-            if (drawAxis)
-            {
-                LayerStandards.EnsureLayer(tr, db, CenterlineLayer);
-                Polyline axis = GeometryUtils.PolylineFromPoints(center, closed: false);
-                axis.SetDatabaseDefaults();
-                axis.Layer = CenterlineLayer;
-                axis.LinetypeScale = Math.Max(1.0, width * 2.0);
-                Txn.AppendToModelSpace(tr, db, axis);
-                axis.XData = WallData.RefXData(id);
-            }
-
-            // 3) Optional simple solid fill (poché). Heavy/patterned hatch is deferred to
-            //    Stage 7; this is a best-effort solid so failures never abort wall creation.
-            if (fill)
-            {
-                try
-                {
-                    LayerStandards.EnsureLayer(tr, db, HatchLayer);
-                    var hatch = new Hatch();
-                    hatch.SetDatabaseDefaults();
-                    hatch.Layer = HatchLayer;
-                    Txn.AppendToModelSpace(tr, db, hatch);
-
-                    hatch.SetHatchPattern(HatchPatternType.PreDefined, "SOLID");
-                    var verts = new Point2dCollection();
-                    var bulges = new DoubleCollection();
-                    foreach (Point3d p in outline)
-                    {
-                        verts.Add(new Point2d(p.X, p.Y));
-                        bulges.Add(0.0);
-                    }
-                    hatch.AppendLoop(HatchLoopTypes.Polyline, verts, bulges);
-                    hatch.EvaluateHatch(true);
-                    hatch.XData = WallData.RefXData(id);
-                }
-                catch
-                {
-                    // Best-effort: self-intersecting boundary etc. — leave the wall un-filled.
-                }
-            }
-
+            pl.XData = WallXData.AxisXData(id, role, width, fill);
             return id;
         }
     }

@@ -4,19 +4,21 @@ using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.EditorInput;
 using Autodesk.AutoCAD.Geometry;
+using Autodesk.AutoCAD.GraphicsInterface;
 using Autodesk.AutoCAD.Runtime;
 
 [assembly: CommandClass(typeof(CarsonCore.WallCommands))]
 
 namespace CarsonCore
 {
-    /// <summary>Wall drawing + inspection commands.</summary>
+    /// <summary>Wall drawing, inspection, healing and explode commands.</summary>
     public class WallCommands
     {
         /// <summary>
-        /// CCWALL: prompt for width + a polyline-style series of points and draw a continuous
-        /// double-line wall. Options (typed at the start-point prompt): Width (presets + free),
-        /// Exterior / Interior (layer role), Axis (draw centerline), Hatch (solid fill).
+        /// CCWALL: draw a wall. You pick a polyline-style centerline; that centerline is the
+        /// editable master (on the CENTERLINE layer) and the double-line faces are generated
+        /// from it by healing. Options at the start prompt: Width (presets + free), Exterior /
+        /// Interior (role), Hatch (record a poché flag). Enter finishes the chain.
         /// </summary>
         [CommandMethod("CCWALL")]
         public void CcWall()
@@ -28,110 +30,146 @@ namespace CarsonCore
                 ? Config.WallWidthPresets[0]
                 : Config.DefaultWallWidth;
             string role = "EXT-WALLS";
-            bool drawAxis = false;
             bool fill = false;
 
             var pts = new List<Point3d>();
 
-            // ---- First point (with option keywords) ----
-            while (true)
-            {
-                var ppo = new PromptPointOptions(
-                    $"\nWall start point or [Width/Exterior/Interior/Axis/Hatch] " +
-                    $"(w={width:0.#}, {role}, axis={(drawAxis ? "on" : "off")}, hatch={(fill ? "on" : "off")}): ");
-                ppo.Keywords.Add("Width");
-                ppo.Keywords.Add("Exterior");
-                ppo.Keywords.Add("Interior");
-                ppo.Keywords.Add("Axis");
-                ppo.Keywords.Add("Hatch");
+            // Live preview of the committed segments so the chain is visible while picking.
+            TransientManager tm = TransientManager.CurrentTransientManager;
+            var vp = new IntegerCollection();
+            var preview = new List<Line>();
 
-                PromptPointResult r = ed.GetPoint(ppo);
-                if (r.Status == PromptStatus.Keyword)
+            void AddPreview(Point3d a, Point3d b)
+            {
+                var ln = new Line(a, b) { ColorIndex = 3 }; // green
+                tm.AddTransient(ln, TransientDrawingMode.DirectShortTerm, 128, vp);
+                preview.Add(ln);
+            }
+            void DropLastPreview()
+            {
+                if (preview.Count == 0) return;
+                Line ln = preview[preview.Count - 1];
+                preview.RemoveAt(preview.Count - 1);
+                tm.EraseTransient(ln, vp);
+                ln.Dispose();
+            }
+            void ClearPreview()
+            {
+                foreach (Line ln in preview) { tm.EraseTransient(ln, vp); ln.Dispose(); }
+                preview.Clear();
+            }
+
+            try
+            {
+                // First point (with option keywords).
+                while (true)
                 {
-                    switch (r.StringResult)
+                    var ppo = new PromptPointOptions(
+                        $"\nWall start point or [Width/Exterior/Interior/Hatch] " +
+                        $"(w={width:0.#}, {role}, hatch={(fill ? "on" : "off")}): ");
+                    ppo.Keywords.Add("Width");
+                    ppo.Keywords.Add("Exterior");
+                    ppo.Keywords.Add("Interior");
+                    ppo.Keywords.Add("Hatch");
+
+                    PromptPointResult r = ed.GetPoint(ppo);
+                    if (r.Status == PromptStatus.Keyword)
                     {
-                        case "Width":
-                            width = PromptWidth(ed, width);
-                            break;
-                        case "Exterior":
-                            role = "EXT-WALLS";
-                            if (Math.Abs(width - 150.0) < 1e-6) width = 200.0;
-                            break;
-                        case "Interior":
-                            role = "INT-WALLS";
-                            if (Math.Abs(width - 200.0) < 1e-6) width = 150.0;
-                            break;
-                        case "Axis":
-                            drawAxis = !drawAxis;
-                            break;
-                        case "Hatch":
-                            fill = !fill;
-                            break;
+                        switch (r.StringResult)
+                        {
+                            case "Width":
+                                width = PromptWidth(ed, width);
+                                break;
+                            case "Exterior":
+                                role = "EXT-WALLS";
+                                if (Math.Abs(width - 150.0) < 1e-6) width = 200.0;
+                                break;
+                            case "Interior":
+                                role = "INT-WALLS";
+                                if (Math.Abs(width - 200.0) < 1e-6) width = 150.0;
+                                break;
+                            case "Hatch":
+                                fill = !fill;
+                                break;
+                        }
+                        continue;
                     }
-                    continue;
+                    if (r.Status != PromptStatus.OK)
+                        return;
+                    pts.Add(r.Value);
+                    break;
                 }
-                if (r.Status != PromptStatus.OK)
-                    return; // cancelled
-                pts.Add(r.Value);
-                break;
-            }
 
-            // ---- Subsequent points (Enter to finish) ----
-            while (true)
-            {
-                var ppo = new PromptPointOptions("\nNext point or [Undo] (Enter to finish): ")
+                // Subsequent points (Enter finishes).
+                while (true)
                 {
-                    AllowNone = true,
-                    UseBasePoint = true,
-                    BasePoint = pts[pts.Count - 1],
-                };
-                ppo.Keywords.Add("Undo");
-
-                PromptPointResult r = ed.GetPoint(ppo);
-                if (r.Status == PromptStatus.Keyword)
-                {
-                    if (r.StringResult == "Undo")
+                    var ppo = new PromptPointOptions("\nNext point or [Undo] (Enter to finish): ")
                     {
-                        if (pts.Count > 1) pts.RemoveAt(pts.Count - 1);
-                        else ed.WriteMessage("\nNothing to undo.");
+                        AllowNone = true,
+                        UseBasePoint = true,
+                        BasePoint = pts[pts.Count - 1],
+                    };
+                    ppo.Keywords.Add("Undo");
+
+                    PromptPointResult r = ed.GetPoint(ppo);
+                    if (r.Status == PromptStatus.Keyword)
+                    {
+                        if (r.StringResult == "Undo")
+                        {
+                            if (pts.Count > 1) { pts.RemoveAt(pts.Count - 1); DropLastPreview(); }
+                            else ed.WriteMessage("\nNothing to undo.");
+                        }
+                        continue;
                     }
-                    continue;
+                    if (r.Status == PromptStatus.None)
+                        break;
+                    if (r.Status != PromptStatus.OK)
+                        return;
+                    pts.Add(r.Value);
+                    AddPreview(pts[pts.Count - 2], pts[pts.Count - 1]);
                 }
-                if (r.Status == PromptStatus.None)
-                    break; // Enter finishes the chain
-                if (r.Status != PromptStatus.OK)
-                    return; // cancelled
 
-                pts.Add(r.Value);
+                if (pts.Count < 2)
+                {
+                    ed.WriteMessage("\nNeed at least two points; no wall drawn.");
+                    return;
+                }
+
+                Guid id = Guid.Empty;
+                WallReactor.Suspend();
+                try { Txn.Run((tr, db) => id = WallBuilder.CreateAxis(tr, db, pts, width, role, fill)); }
+                finally { WallReactor.Resume(); }
+
+                WallHealer.Heal();   // generate the clean faces
+                WallReactor.Start(); // keep them clean while editing
+
+                ed.WriteMessage(
+                    $"\nWall {id:N} drawn: {pts.Count} points, width {width:0.#}, {role}" +
+                    $"{(fill ? " +hatch" : string.Empty)}.");
             }
-
-            if (pts.Count < 2)
+            finally
             {
-                ed.WriteMessage("\nNeed at least two points; no wall drawn.");
-                return;
+                ClearPreview();
             }
-
-            Guid id = Guid.Empty;
-            Txn.Run((tr, db) => id = WallBuilder.DrawWall(tr, db, pts, width, role, drawAxis, fill));
-
-            ed.WriteMessage(
-                $"\nWall {id:N} drawn: {pts.Count} points, width {width:0.#}, {role}" +
-                $"{(drawAxis ? " +axis" : string.Empty)}{(fill ? " +fill" : string.Empty)}.");
         }
 
-        /// <summary>
-        /// CCWALLINFO: pick a wall and print its stored width + centerline, proving the XData
-        /// round-trips. Resolves via back-reference if a secondary entity is picked.
-        /// </summary>
+        /// <summary>CCWALLHEAL: force a re-clean of every wall (manual fallback + test hook).</summary>
+        [CommandMethod("CCWALLHEAL")]
+        public void CcWallHeal()
+        {
+            WallHealer.Heal();
+            Application.DocumentManager.MdiActiveDocument.Editor.WriteMessage("\nWalls re-healed.");
+        }
+
+        /// <summary>CCWALLINFO: pick a wall axis / column and print its stored data.</summary>
         [CommandMethod("CCWALLINFO")]
         public void CcWallInfo()
         {
             Document doc = Application.DocumentManager.MdiActiveDocument;
             Editor ed = doc.Editor;
 
-            var peo = new PromptEntityOptions("\nSelect a wall: ");
+            var peo = new PromptEntityOptions("\nSelect a wall centerline or column: ");
             peo.SetRejectMessage("\nMust be an entity.");
-            peo.AllowNone = false;
             PromptEntityResult per = ed.GetEntity(peo);
             if (per.Status != PromptStatus.OK)
                 return;
@@ -139,42 +177,46 @@ namespace CarsonCore
             Txn.Run((tr, db) =>
             {
                 var ent = (Entity)tr.GetObject(per.ObjectId, OpenMode.ForRead);
-                WallData wd = WallData.Resolve(tr, db, ent);
-                if (wd == null)
+                switch (WallXData.Marker(ent))
                 {
-                    if (WallData.TryReadNetIds(ent, out List<Guid> ids) && ids.Count > 0)
-                    {
-                        ed.WriteMessage($"\nHealed wall network: {ids.Count} member wall(s).");
-                        foreach (Guid mid in ids)
-                        {
-                            WallData m = WallStore.Load(tr, db, mid);
-                            if (m != null)
-                                ed.WriteMessage(
-                                    $"\n  - {m.Id:N}  {m.Role}  width {m.Width:0.###}  ({m.Centerline.Count} pts)");
-                        }
-                        return;
-                    }
-                    ed.WriteMessage("\nNot a Carson wall (no CARSON_WALL XData).");
-                    return;
-                }
+                    case WallXData.AxisMarker:
+                        WallXData.ReadAxis(ent, out Guid id, out string role, out double width, out bool fill);
+                        List<Point3d> cl = WallXData.ReadCenterline(ent);
+                        ed.WriteMessage($"\nWall id   : {id:N}");
+                        ed.WriteMessage($"\n  role    : {role}");
+                        ed.WriteMessage($"\n  width   : {width:0.###}");
+                        ed.WriteMessage($"\n  hatch   : {(fill ? "yes" : "no")}");
+                        ed.WriteMessage($"\n  centerline ({cl.Count} pts):");
+                        foreach (Point3d p in cl)
+                            ed.WriteMessage($"\n    ({p.X:0.###}, {p.Y:0.###})");
+                        break;
 
-                ed.WriteMessage($"\nWall id   : {wd.Id:N}");
-                ed.WriteMessage($"\n  role    : {wd.Role}");
-                ed.WriteMessage($"\n  width   : {wd.Width:0.###}");
-                ed.WriteMessage($"\n  axis    : {(wd.HasAxis ? "yes" : "no")}");
-                ed.WriteMessage($"\n  fill    : {(wd.HasFill ? "yes" : "no")}");
-                ed.WriteMessage($"\n  centerline ({wd.Centerline.Count} pts):");
-                foreach (Point3d p in wd.Centerline)
-                    ed.WriteMessage($"\n    ({p.X:0.###}, {p.Y:0.###})");
+                    case WallXData.ColMarker:
+                        WallXData.ReadCol(ent, out Guid cid, out string shape, out double a, out double b, out bool poche);
+                        ed.WriteMessage($"\nColumn id : {cid:N}");
+                        ed.WriteMessage($"\n  shape   : {shape}");
+                        ed.WriteMessage(shape == "Round"
+                            ? $"\n  diameter: {a:0.###}"
+                            : $"\n  size    : {a:0.###} × {b:0.###}");
+                        ed.WriteMessage($"\n  poché   : {(poche ? "yes" : "no")}");
+                        break;
+
+                    case WallXData.FaceMarker:
+                        ed.WriteMessage("\nThis is a derived wall face. Select the wall's centerline " +
+                                        "(dash-dot axis) for its data.");
+                        break;
+
+                    default:
+                        ed.WriteMessage("\nNot a Carson wall or column.");
+                        break;
+                }
             });
         }
 
         /// <summary>
-        /// CCWALLEXPLODE: convert selected wall(s) from the smart closed-polyline form into
-        /// plain Line entities on the same layer. This DROPS the wall data model (XData): the
-        /// result is dumb linework that can no longer be healed, queried (CCWALLINFO) or edited
-        /// as a wall. Opt-in, one-way — use only when you need raw lines (export / hand editing).
-        /// The wall's centerline and fill (if any) are left as-is.
+        /// CCWALLEXPLODE: strip the Carson data from the selected entities so they become plain,
+        /// non-reactive geometry (axes stay as plain polylines, faces as plain lines). Opt-in,
+        /// one-way. Select with a window to bake whole walls.
         /// </summary>
         [CommandMethod("CCWALLEXPLODE")]
         public void CcWallExplode()
@@ -184,55 +226,39 @@ namespace CarsonCore
 
             var pso = new PromptSelectionOptions
             {
-                MessageForAdding = "\nSelect wall(s) to convert to plain lines: ",
+                MessageForAdding = "\nSelect wall/column geometry to convert to plain entities: ",
             };
             PromptSelectionResult psr = ed.GetSelection(pso);
             if (psr.Status != PromptStatus.OK)
                 return;
 
-            int converted = 0;
-            Txn.Run((tr, db) =>
+            int stripped = 0;
+            WallReactor.Suspend();
+            try
             {
-                foreach (SelectedObject so in psr.Value)
+                Txn.Run((tr, db) =>
                 {
-                    if (so == null)
-                        continue;
-                    if (!(tr.GetObject(so.ObjectId, OpenMode.ForRead) is Entity ent))
-                        continue;
-                    // Convert wall outlines and healed networks; skip everything else.
-                    if (!WallData.IsWallGeometry(ent))
-                        continue;
-
-                    // Records to drop so a later CCHEAL won't resurrect the exploded walls.
-                    var ids = new List<Guid>();
-                    WallData full = WallData.TryReadFull(ent);
-                    if (full != null)
-                        ids.Add(full.Id);
-                    else if (WallData.TryReadNetIds(ent, out List<Guid> netIds))
-                        ids.AddRange(netIds);
-
-                    var pieces = new DBObjectCollection();
-                    ent.Explode(pieces);
-                    foreach (DBObject obj in pieces)
+                    foreach (SelectedObject so in psr.Value)
                     {
-                        if (obj is Entity piece)
-                        {
-                            piece.SetPropertiesFrom(ent); // keep layer / color
-                            Txn.AppendToModelSpace(tr, db, piece);
-                        }
+                        if (so == null)
+                            continue;
+                        if (!(tr.GetObject(so.ObjectId, OpenMode.ForWrite) is Entity ent))
+                            continue;
+                        if (!WallXData.IsOurs(ent))
+                            continue;
+                        WallXData.Strip(ent);
+                        stripped++;
                     }
+                });
+            }
+            finally
+            {
+                WallReactor.Resume();
+            }
 
-                    ent.UpgradeOpen();
-                    ent.Erase();
-                    foreach (Guid id in ids)
-                        WallStore.Remove(tr, db, id);
-                    converted++;
-                }
-            });
-
-            ed.WriteMessage(converted > 0
-                ? $"\nConverted {converted} wall(s) to plain lines (wall data removed)."
-                : "\nNo Carson walls in the selection.");
+            ed.WriteMessage(stripped > 0
+                ? $"\nConverted {stripped} entity(ies) to plain geometry (Carson data removed)."
+                : "\nNo Carson geometry in the selection.");
         }
 
         /// <summary>Prompt for a wall width: a free value or one of the preset keywords.</summary>

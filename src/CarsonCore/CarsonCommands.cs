@@ -20,11 +20,16 @@ namespace CarsonCore
             // There may be no active document at load time; the null-check keeps load quiet.
             Document doc = Application.DocumentManager.MdiActiveDocument;
             doc?.Editor.WriteMessage("\nCarson Core loaded");
+
+            // Start the reactive-wall engine (auto-heals junctions on edit).
+            try { WallReactor.Start(); }
+            catch { /* never let a reactor hiccup block load */ }
         }
 
         public void Terminate()
         {
-            // Nothing to clean up yet.
+            try { WallReactor.Stop(); }
+            catch { /* ignore */ }
         }
     }
 

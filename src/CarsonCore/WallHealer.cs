@@ -4,183 +4,184 @@ using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.EditorInput;
 using Autodesk.AutoCAD.Geometry;
-using Autodesk.AutoCAD.Runtime;
-
-[assembly: CommandClass(typeof(CarsonCore.HealCommands))]
 
 namespace CarsonCore
 {
     /// <summary>
-    /// CCHEAL: corner healing / wall junction cleanup. Where walls meet (L-corner, T-junction
-    /// or cross) the raw per-wall double lines overlap and cross. Healing rebuilds the geometry
-    /// from the wall records and unions it into a clean network:
+    /// Corner healing / junction cleanup. Rebuilds every wall's visible double-line faces from
+    /// the master centerlines so junctions are always clean:
     ///
     ///   - same-role walls are boolean-unioned (L / T / cross corners merge cleanly);
-    ///   - the exterior shell is subtracted from the interior partitions, so interiors butt
-    ///     the shell's inner face instead of crossing it.
+    ///   - the exterior shell is subtracted from interior partitions (interiors butt the shell);
+    ///   - every column is subtracted from both, so walls read cleanly around columns (de-clash).
     ///
-    /// Each role becomes one region entity, tagged with the ids of its member walls. The
-    /// authoritative wall records in <see cref="WallStore"/> are never altered, so a healed
-    /// network can be re-healed, queried, or rebuilt at any time.
+    /// The unioned region per role is exploded back into face LINES (tagged FACE) on the role
+    /// layer. Masters and columns are never touched, so this is safe to run repeatedly and from
+    /// the reactor.
     /// </summary>
-    public class HealCommands
+    public static class WallHealer
     {
-        [CommandMethod("CCHEAL")]
-        public void CcHeal()
+        private sealed class Axis
         {
-            Document doc = Application.DocumentManager.MdiActiveDocument;
-            Editor ed = doc.Editor;
-
-            int wallCount = 0, extCount = 0, intCount = 0;
-            bool nothing = false;
-
-            Txn.Run((tr, db) =>
-            {
-                var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
-                var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
-
-                // 1) Collect every wall referenced by existing geometry, plus the entities to
-                //    replace. Walls are keyed by id so re-healing never double-counts.
-                var walls = new Dictionary<Guid, WallData>();
-                var toErase = new List<ObjectId>();
-
-                foreach (ObjectId oid in ms)
-                {
-                    if (!(tr.GetObject(oid, OpenMode.ForRead) is Entity ent))
-                        continue;
-
-                    WallData full = WallData.TryReadFull(ent);
-                    if (full != null)
-                    {
-                        walls[full.Id] = full;
-                        toErase.Add(oid);
-                        continue;
-                    }
-                    if (WallData.TryReadNetIds(ent, out List<Guid> netIds))
-                    {
-                        foreach (Guid mid in netIds)
-                        {
-                            WallData w = WallStore.Load(tr, db, mid);
-                            if (w != null)
-                                walls[w.Id] = w;
-                        }
-                        toErase.Add(oid);
-                        continue;
-                    }
-                    if (WallData.TryReadId(ent, out _))
-                        toErase.Add(oid); // centerline / hatch back-reference
-                }
-
-                if (walls.Count == 0)
-                {
-                    nothing = true;
-                    return;
-                }
-                wallCount = walls.Count;
-
-                var all = new List<WallData>(walls.Values);
-
-                // 2) Re-affirm the authoritative records.
-                foreach (WallData w in all)
-                    WallStore.Save(tr, db, w);
-
-                // 3) Union per role.
-                Region extUnion = BuildUnion(all, "EXT-WALLS", out List<Guid> extIds);
-                Region intUnion = BuildUnion(all, "INT-WALLS", out List<Guid> intIds);
-
-                // 4) Interior partitions butt the exterior shell.
-                if (extUnion != null && intUnion != null)
-                {
-                    using (Region clone = (Region)extUnion.Clone())
-                    {
-                        try { intUnion.BooleanOperation(BooleanOperationType.BoolSubtract, clone); }
-                        catch { /* leave interiors as-is on failure */ }
-                    }
-                }
-
-                // 5) Replace old geometry.
-                foreach (ObjectId oid in toErase)
-                    ((Entity)tr.GetObject(oid, OpenMode.ForWrite)).Erase();
-
-                WallData.EnsureRegApp(tr, db);
-
-                // 6) Append the healed regions, tagged with their members.
-                extCount = AppendNetwork(tr, db, extUnion, "EXT-WALLS", extIds);
-                intCount = AppendNetwork(tr, db, intUnion, "INT-WALLS", intIds);
-
-                // 7) Redraw centerlines for walls that had the axis toggle.
-                foreach (WallData w in all)
-                {
-                    if (!w.HasAxis || w.Centerline.Count < 2)
-                        continue;
-                    LayerStandards.EnsureLayer(tr, db, WallBuilder.CenterlineLayer);
-                    Polyline axis = GeometryUtils.PolylineFromPoints(w.Centerline, closed: false);
-                    axis.SetDatabaseDefaults();
-                    axis.Layer = WallBuilder.CenterlineLayer;
-                    axis.LinetypeScale = Math.Max(1.0, w.Width * 2.0);
-                    Txn.AppendToModelSpace(tr, db, axis);
-                    axis.XData = WallData.RefXData(w.Id);
-                }
-            });
-
-            if (nothing)
-            {
-                ed.WriteMessage("\nNo Carson walls found to heal.");
-                return;
-            }
-            ed.WriteMessage(
-                $"\nHealed {wallCount} wall(s) into a clean network (EXT: {extCount}, INT: {intCount}).");
+            public List<Point3d> Centerline;
+            public double Width;
+            public string Role;
         }
 
-        /// <summary>Union all walls of a role into a single region; null if there are none.</summary>
-        private static Region BuildUnion(List<WallData> walls, string role, out List<Guid> memberIds)
+        /// <summary>Guarded, single-transaction entry. Used by CCWALLHEAL, CCWALL/CCCOL and the reactor.</summary>
+        public static void Heal()
         {
-            memberIds = new List<Guid>();
-            Region acc = null;
-            foreach (WallData w in walls)
+            Document doc = Application.DocumentManager.MdiActiveDocument;
+            if (doc == null)
+                return;
+
+            WallReactor.Suspend();
+            try
             {
-                if (!string.Equals(w.Role, role, StringComparison.OrdinalIgnoreCase))
-                    continue;
-                if (w.Centerline.Count < 2)
+                Txn.Run((tr, db) => HealAll(tr, db));
+            }
+            catch (Exception ex)
+            {
+                doc.Editor.WriteMessage("\nWall heal failed: " + ex.Message);
+            }
+            finally
+            {
+                WallReactor.Resume();
+            }
+        }
+
+        /// <summary>Regenerate all wall faces. Must run inside a transaction (and with the reactor suspended).</summary>
+        public static void HealAll(Transaction tr, Database db)
+        {
+            WallXData.EnsureRegApp(tr, db);
+
+            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+            var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+
+            var extMasters = new List<Axis>();
+            var intMasters = new List<Axis>();
+            var columnIds = new List<ObjectId>();
+            var faceIds = new List<ObjectId>();
+
+            foreach (ObjectId oid in ms)
+            {
+                if (!(tr.GetObject(oid, OpenMode.ForRead) is Entity ent))
                     continue;
 
-                Region r = MakeRegion(w);
-                if (r == null)
-                    continue;
-
-                memberIds.Add(w.Id);
-                if (acc == null)
+                switch (WallXData.Marker(ent))
                 {
-                    acc = r;
+                    case WallXData.AxisMarker:
+                        if (WallXData.ReadAxis(ent, out _, out string role, out double width, out _))
+                        {
+                            List<Point3d> pts = WallXData.ReadCenterline(ent);
+                            if (pts.Count >= 2)
+                            {
+                                var ax = new Axis { Centerline = pts, Width = width, Role = role };
+                                if (string.Equals(role, "INT-WALLS", StringComparison.OrdinalIgnoreCase))
+                                    intMasters.Add(ax);
+                                else
+                                    extMasters.Add(ax);
+                            }
+                        }
+                        break;
+                    case WallXData.ColMarker:
+                        columnIds.Add(oid);
+                        break;
+                    case WallXData.FaceMarker:
+                        faceIds.Add(oid);
+                        break;
                 }
-                else
+            }
+
+            // Erase the previous derived faces.
+            foreach (ObjectId oid in faceIds)
+                ((Entity)tr.GetObject(oid, OpenMode.ForWrite)).Erase();
+
+            // Union per role (from per-segment quads — robust for loops / overlaps).
+            Region ext = UnionMasters(extMasters);
+            Region inter = UnionMasters(intMasters);
+
+            // If a union failed entirely but walls exist, we'll fall back to raw outlines so
+            // walls are NEVER invisible (only their junctions go un-healed).
+            bool extRaw = ext == null && extMasters.Count > 0;
+            bool intRaw = inter == null && intMasters.Count > 0;
+
+            // Interior partitions butt the exterior shell.
+            if (ext != null && inter != null)
+                Subtract(inter, ext);
+
+            // Columns cut both so walls read around them.
+            foreach (ObjectId cid in columnIds)
+            {
+                Region col = ColumnRegion(tr, cid);
+                if (col == null)
+                    continue;
+                if (ext != null) Subtract(ext, col);
+                if (inter != null) Subtract(inter, col);
+                col.Dispose();
+            }
+
+            DrawFaces(tr, db, ms, ext, "EXT-WALLS");
+            DrawFaces(tr, db, ms, inter, "INT-WALLS");
+            ext?.Dispose();
+            inter?.Dispose();
+
+            if (extRaw) DrawRawOutlines(tr, db, ms, extMasters, "EXT-WALLS");
+            if (intRaw) DrawRawOutlines(tr, db, ms, intMasters, "INT-WALLS");
+        }
+
+        private static Region UnionMasters(List<Axis> masters)
+        {
+            Region acc = null;
+            foreach (Axis a in masters)
+            {
+                foreach (Point3d[] quad in WallBuilder.SegmentQuads(a.Centerline, a.Width))
                 {
-                    try { acc.BooleanOperation(BooleanOperationType.BoolUnite, r); }
-                    catch { /* skip an un-unionable region */ }
-                    r.Dispose();
+                    Region r = MakeQuadRegion(quad);
+                    if (r == null)
+                        continue;
+                    if (acc == null)
+                    {
+                        acc = r;
+                    }
+                    else
+                    {
+                        try { acc.BooleanOperation(BooleanOperationType.BoolUnite, r); }
+                        catch { }
+                        r.Dispose();
+                    }
                 }
             }
             return acc;
         }
 
-        /// <summary>Create a region from one wall's poché outline; null on any failure.</summary>
-        private static Region MakeRegion(WallData w)
+        /// <summary>Safety net: draw each wall's raw double-line outline (un-healed but visible).</summary>
+        private static void DrawRawOutlines(Transaction tr, Database db, BlockTableRecord ms,
+                                            List<Axis> masters, string layer)
+        {
+            LayerStandards.EnsureLayer(tr, db, layer);
+            foreach (Axis a in masters)
+            {
+                try
+                {
+                    List<Point3d> outline = WallBuilder.BuildOutline(a.Centerline, a.Width);
+                    Polyline pl = GeometryUtils.PolylineFromPoints(outline, closed: true);
+                    pl.SetDatabaseDefaults();
+                    pl.Layer = layer;
+                    Txn.AppendToModelSpace(tr, db, pl);
+                    pl.XData = WallXData.FaceXData();
+                }
+                catch { }
+            }
+        }
+
+        private static Region MakeQuadRegion(Point3d[] quad)
         {
             Polyline pl = null;
             try
             {
-                List<Point3d> outline = WallBuilder.BuildOutline(w.Centerline, w.Width);
-                pl = GeometryUtils.PolylineFromPoints(outline, closed: true);
-
-                var curves = new DBObjectCollection { pl };
-                DBObjectCollection regions = Region.CreateFromCurves(curves);
-                if (regions.Count == 0)
-                    return null;
-
-                var region = (Region)regions[0];
-                for (int i = 1; i < regions.Count; i++)
-                    ((Region)regions[i]).Dispose();
-                return region;
+                pl = GeometryUtils.PolylineFromPoints(quad, closed: true);
+                return RegionFromCurve(pl);
             }
             catch
             {
@@ -192,16 +193,78 @@ namespace CarsonCore
             }
         }
 
-        /// <summary>Append a healed region to model space, tagged with member ids. Returns member count.</summary>
-        private static int AppendNetwork(Transaction tr, Database db, Region region, string layer, List<Guid> ids)
+        private static void Subtract(Region target, Region cutter)
+        {
+            try
+            {
+                using (var clone = (Region)cutter.Clone())
+                    target.BooleanOperation(BooleanOperationType.BoolSubtract, clone);
+            }
+            catch
+            {
+                // leave target unchanged on failure
+            }
+        }
+
+        private static Region ColumnRegion(Transaction tr, ObjectId colId)
+        {
+            Entity clone = null;
+            try
+            {
+                if (!(tr.GetObject(colId, OpenMode.ForRead) is Curve curve))
+                    return null;
+                clone = (Entity)curve.Clone();
+                return RegionFromCurve(clone);
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                clone?.Dispose();
+            }
+        }
+
+        private static Region RegionFromCurve(Entity closedCurve)
+        {
+            var curves = new DBObjectCollection { closedCurve };
+            DBObjectCollection regions = Region.CreateFromCurves(curves);
+            if (regions.Count == 0)
+                return null;
+            var region = (Region)regions[0];
+            for (int i = 1; i < regions.Count; i++)
+                ((Region)regions[i]).Dispose();
+            return region;
+        }
+
+        private static void DrawFaces(Transaction tr, Database db, BlockTableRecord ms, Region region, string layer)
         {
             if (region == null)
-                return 0;
+                return;
+            try
+            {
+                if (region.Area < 1e-6)
+                    return;
+            }
+            catch
+            {
+                return;
+            }
+
             LayerStandards.EnsureLayer(tr, db, layer);
-            region.Layer = layer;
-            Txn.AppendToModelSpace(tr, db, region);
-            region.XData = WallData.NetXData(ids);
-            return ids.Count;
+
+            var pieces = new DBObjectCollection();
+            region.Explode(pieces);
+            foreach (DBObject obj in pieces)
+            {
+                if (obj is Entity e)
+                {
+                    e.Layer = layer;
+                    Txn.AppendToModelSpace(tr, db, e);
+                    e.XData = WallXData.FaceXData();
+                }
+            }
         }
     }
 }

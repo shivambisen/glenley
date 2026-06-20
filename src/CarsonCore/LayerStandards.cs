@@ -45,6 +45,7 @@ namespace CarsonCore
             new LayerDef("A-DIMS",    1, Continuous),   // red          – dimensions
             new LayerDef("AXIS",      1, "CENTER"),     // red dash-dot – structural grid / axes
             new LayerDef("CENTERLINE", 8, "CENTER"),    // gray dash-dot – wall centerlines
+            new LayerDef("COLS",      6, Continuous),   // magenta      – structural columns
         };
 
         /// <summary>All standard layer names, in declaration order.</summary>
