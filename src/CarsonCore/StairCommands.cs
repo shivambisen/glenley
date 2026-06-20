@@ -97,6 +97,7 @@ namespace CarsonCore
                 List<StairSeg> segs = StairPath.Plan(centerline, sol.Going, w, treads, finalRail, out placed);
                 ObjectId btrId = BuildBlock(tr, db, segs, UpText(centerline, sol.Going, w));
                 InsertAtOrigin(tr, db, btrId, WallXData.StairMarker, rec.Id, Layer);
+                Schedules.Refresh(tr, db);
             });
 
             ed.WriteMessage($"\nStair: {sol.Risers} risers, {placed}/{treads} treads, " +
@@ -125,7 +126,22 @@ namespace CarsonCore
                     landingAfter = Math.Max(1, (int)(cl[0].DistanceTo(cl[1]) / rec.Going));
                 List<StairSeg> segs = StairPath.Section(Point3d.Origin, rec.Risers, rec.Riser, rec.Going,
                     landingAfter, rec.Width);
-                ObjectId btrId = BuildBlock(tr, db, segs, default);
+                List<Point3d> fill = StairPath.SectionFill(Point3d.Origin, rec.Risers, rec.Riser, rec.Going,
+                    landingAfter, rec.Width);
+                ObjectId btrId = CreateAnon(tr, db, btr =>
+                {
+                    AddSectionHatch(btr, tr, fill, Math.Max(rec.Riser, 50.0)); // behind the linework
+                    foreach (StairSeg s in segs)
+                    {
+                        var ln = new Line(s.A, s.B) { Layer = "0" };
+                        btr.AppendEntity(ln);
+                        tr.AddNewlyCreatedDBObject(ln, true);
+                    }
+                    double run = Math.Max(1, rec.Risers - 1) * rec.Going;
+                    double th = Math.Max(2.5 * Config.AnnotationScale, 120.0);
+                    AddText(btr, tr, new Point3d(run * 0.45, rec.Risers * rec.Riser * 0.55, 0), th,
+                        $"Tread = {rec.Going:0}  Riser = {rec.Riser:0}");
+                });
                 InsertAt(tr, db, sp.Value, btrId, WallXData.StairSecMarker, id, Layer);
             });
             ed.WriteMessage("\nSection drawn (same N, R, T as the plan).");
@@ -220,6 +236,7 @@ namespace CarsonCore
                     });
                     InsertAtOrigin(tr, db, numBtr, WallXData.StairNumMarker, rec.Id, "A-ANNO");
                 }
+                Schedules.Refresh(tr, db);
             });
 
             ed.WriteMessage($"\nStair updated: N={rec.Risers} R={rec.Riser:0.#} T={rec.Going:0.#}, {placed}/{rec.Risers - 1} treads.");
@@ -285,6 +302,37 @@ namespace CarsonCore
                 if (up.s != null)
                     AddText(btr, tr, up.pos, up.h, up.s);
             });
+        }
+
+        /// <summary>Best-effort poché hatch of the section's solid material into a block.</summary>
+        private static void AddSectionHatch(BlockTableRecord btr, Transaction tr, List<Point3d> boundary, double scale)
+        {
+            if (boundary == null || boundary.Count < 3)
+                return;
+            try
+            {
+                var hatch = new Hatch();
+                hatch.SetDatabaseDefaults();
+                hatch.Layer = "0";
+                btr.AppendEntity(hatch);
+                tr.AddNewlyCreatedDBObject(hatch, true);
+
+                hatch.PatternScale = scale <= 0 ? 1.0 : scale;
+                hatch.SetHatchPattern(HatchPatternType.PreDefined, "ANSI31");
+                var verts = new Point2dCollection();
+                var bulges = new DoubleCollection();
+                foreach (Point3d p in boundary)
+                {
+                    verts.Add(new Point2d(p.X, p.Y));
+                    bulges.Add(0.0);
+                }
+                hatch.AppendLoop(HatchLoopTypes.Polyline, verts, bulges);
+                hatch.EvaluateHatch(true);
+            }
+            catch
+            {
+                // section still draws without the fill
+            }
         }
 
         private static void AddText(BlockTableRecord btr, Transaction tr, Point3d pos, double height, string s)

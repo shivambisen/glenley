@@ -26,6 +26,11 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | *(double-click a stair)* | Opens a property editor — floor-to-floor height, width, railing mode, flip side — with a live N/R/T readout + section preview; regenerates in place. Also on right-click. |
 | `CCSTAIRSEC` | Draw the stair section (stepped riser/tread profile + landing) from the same stored params. |
 | `CCSTAIRNUM` | Auto-number every step along the flight path from the stored riser count. |
+| `CCHATCH` | Pick a point inside a closed area (wall poché, room, material) → fill on `A-HATCH`; pattern (ANSI31 / Solid / Net / Concrete / Other) + scale. The stair section auto-hatches its poché. |
+| `CCDIM` | Aligned dimension between picked points; keeps chaining for a continuous string. On `A-DIMS`, scaled from `Config.AnnotationScale`. |
+| `CCTAG` | Leader + text on `A-ANNO`. |
+| `CCCALLOUT` | Detail callout bubble (circle + detail/sheet) with a leader, on `A-ANNO`. |
+| `CCSCHED` | **Door / window / stair schedules counted from the model** — scans the stored CC objects, groups identical types, tallies counts, and draws AutoCAD tables. **Auto-updates** as you add/edit/delete doors, windows or stairs (re-tallied in place). |
 
 ## Doors & windows (procedural types + swap)
 

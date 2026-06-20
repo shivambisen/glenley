@@ -190,6 +190,9 @@ namespace CarsonCore
             // Symbols (doors/windows) on top of the cut walls.
             foreach (Placement pl in placed)
                 DrawSymbol(tr, db, ms, pl);
+
+            // Keep any placed schedule in sync with the model.
+            try { Schedules.Refresh(tr, db); } catch { }
         }
 
         private struct Placement

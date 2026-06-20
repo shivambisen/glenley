@@ -106,6 +106,32 @@ namespace CarsonCore
             return Parse(((Xrecord)tr.GetObject(dict.GetAt(key), OpenMode.ForRead)).Data);
         }
 
+        public static void Remove(Transaction tr, Database db, Guid id)
+        {
+            DBDictionary dict = GetDict(tr, db, false);
+            string key = id.ToString("N");
+            if (dict != null && dict.Contains(key))
+                dict.Remove(key);
+        }
+
+        public static List<StairRecord> LoadAll(Transaction tr, Database db)
+        {
+            var list = new List<StairRecord>();
+            DBDictionary dict = GetDict(tr, db, false);
+            if (dict == null)
+                return list;
+            foreach (DBDictionaryEntry e in dict)
+            {
+                if (tr.GetObject(e.Value, OpenMode.ForRead) is Xrecord xrec)
+                {
+                    StairRecord r = Parse(xrec.Data);
+                    if (r != null)
+                        list.Add(r);
+                }
+            }
+            return list;
+        }
+
         private static StairRecord Parse(ResultBuffer rb)
         {
             if (rb == null)

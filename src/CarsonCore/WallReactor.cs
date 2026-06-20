@@ -26,8 +26,9 @@ namespace CarsonCore
         private static bool dirty;
         private static bool inUndoRedo;
         private static int suspendDepth;
-        // Openings whose symbol the user erased (Delete key) — removed on the next idle.
+        // Openings / stairs the user erased (Delete key) — records removed on the next idle.
         private static readonly HashSet<Guid> pendingDeletes = new HashSet<Guid>();
+        private static readonly HashSet<Guid> pendingStairDeletes = new HashSet<Guid>();
 
         /// <summary>True while a heal is in progress; events are ignored during this window.</summary>
         public static bool Suspended => suspendDepth > 0;
@@ -166,9 +167,11 @@ namespace CarsonCore
             {
                 if (!e.Erased || !(e.DBObject is Entity ent) || !WallXData.IsOurs(ent))
                     return;
-                // Delete key on a door/window symbol -> delete the whole opening + heal the wall.
+                // Delete key on a door/window symbol -> delete the opening; on a stair -> the stair.
                 if (WallXData.TryReadSymbolId(ent, out Guid openingId))
                     pendingDeletes.Add(openingId);
+                else if (WallXData.TryReadId(ent, WallXData.StairMarker, out Guid stairId))
+                    pendingStairDeletes.Add(stairId);
                 Mark();
             }
             catch { /* never throw out of an event handler */ }
@@ -194,16 +197,25 @@ namespace CarsonCore
             try { Application.Idle -= OnIdle; } catch { }
             idleHooked = false;
 
-            bool hasDeletes = pendingDeletes.Count > 0;
+            bool hasDeletes = pendingDeletes.Count > 0 || pendingStairDeletes.Count > 0;
             if (!dirty && !hasDeletes)
                 return;
             dirty = false;
 
             if (hasDeletes)
             {
-                var ids = new List<Guid>(pendingDeletes);
+                var ops = new List<Guid>(pendingDeletes);
+                var stairs = new List<Guid>(pendingStairDeletes);
                 pendingDeletes.Clear();
-                try { Txn.Run((tr, db) => { foreach (Guid id in ids) OpeningStore.Remove(tr, db, id); }); }
+                pendingStairDeletes.Clear();
+                try
+                {
+                    Txn.Run((tr, db) =>
+                    {
+                        foreach (Guid id in ops) OpeningStore.Remove(tr, db, id);
+                        foreach (Guid id in stairs) StairStore.Remove(tr, db, id);
+                    });
+                }
                 catch { }
             }
 
