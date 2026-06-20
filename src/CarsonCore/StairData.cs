@@ -18,8 +18,9 @@ namespace CarsonCore
         public double Going;
         public int Flight1Risers;
         public int Flight2Risers;
-        public int OpenSide;                          // rail side: +1/-1 one side, 0 = both
-        public List<Point3d> Path = new List<Point3d>(); // world flight path
+        public int Side = 1;                           // which side the width extends (+1/-1)
+        public int Rail = (int)RailMode.Auto;          // railing mode (RailMode)
+        public List<Point3d> Path = new List<Point3d>(); // world CORNER path (clicked)
 
         public static StairRecord From(StairSolution s)
         {
@@ -84,7 +85,8 @@ namespace CarsonCore
                 new TypedValue((int)DxfCode.Real, r.Going),
                 new TypedValue((int)DxfCode.Int32, r.Flight1Risers),
                 new TypedValue((int)DxfCode.Int32, r.Flight2Risers),
-                new TypedValue((int)DxfCode.Int16, (short)r.OpenSide),
+                new TypedValue((int)DxfCode.Int16, (short)r.Side),
+                new TypedValue((int)DxfCode.Int16, (short)r.Rail),
                 new TypedValue((int)DxfCode.Int32, r.Path.Count));
             foreach (Point3d p in r.Path)
                 rb.Add(new TypedValue((int)DxfCode.XCoordinate, p));
@@ -126,12 +128,13 @@ namespace CarsonCore
                     Flight1Risers = Convert.ToInt32(v[8].Value),
                     Flight2Risers = Convert.ToInt32(v[9].Value),
                 };
-                if (v.Length >= 12)
+                if (v.Length >= 13)
                 {
-                    rec.OpenSide = Convert.ToInt16(v[10].Value);
-                    int count = Convert.ToInt32(v[11].Value);
-                    for (int i = 0; i < count && 12 + i < v.Length; i++)
-                        rec.Path.Add((Point3d)v[12 + i].Value);
+                    rec.Side = Convert.ToInt16(v[10].Value);
+                    rec.Rail = Convert.ToInt16(v[11].Value);
+                    int count = Convert.ToInt32(v[12].Value);
+                    for (int i = 0; i < count && 13 + i < v.Length; i++)
+                        rec.Path.Add((Point3d)v[13 + i].Value);
                 }
                 return rec;
             }

@@ -130,6 +130,124 @@ namespace CarsonCore
             }
         }
 
+        /// <summary>
+        /// Stair property editor: floor-to-floor height, width, railing mode and width side, with a
+        /// live N/R/T readout and a section preview. Returns the new values on OK.
+        /// </summary>
+        public static bool EditStair(double h, double w, int rail, int side,
+            out double nh, out double nw, out int nrail, out int nside)
+        {
+            nh = h; nw = w; nrail = rail; nside = side;
+            int sideIn = side;
+
+            using (var form = new Form())
+            using (var lblH = new Label())
+            using (var txtH = new TextBox())
+            using (var lblW = new Label())
+            using (var txtW = new TextBox())
+            using (var lblR = new Label())
+            using (var cboR = new ComboBox())
+            using (var chkF = new CheckBox())
+            using (var info = new Label())
+            using (var preview = new Panel())
+            using (var ok = new Button())
+            using (var cancel = new Button())
+            {
+                form.Text = "Edit stair";
+                form.Width = 340; form.Height = 470;
+                form.FormBorderStyle = FormBorderStyle.FixedDialog;
+                form.StartPosition = FormStartPosition.CenterScreen;
+                form.MinimizeBox = false; form.MaximizeBox = false;
+
+                lblH.SetBounds(12, 15, 130, 20); lblH.Text = "Floor-to-floor H";
+                txtH.SetBounds(150, 12, 160, 22);
+                txtH.Text = h.ToString("0.###", CultureInfo.InvariantCulture);
+
+                lblW.SetBounds(12, 47, 130, 20); lblW.Text = "Width W";
+                txtW.SetBounds(150, 44, 160, 22);
+                txtW.Text = w.ToString("0.###", CultureInfo.InvariantCulture);
+
+                lblR.SetBounds(12, 79, 130, 20); lblR.Text = "Railing";
+                cboR.SetBounds(150, 76, 160, 22);
+                cboR.DropDownStyle = ComboBoxStyle.DropDownList;
+                cboR.Items.AddRange(new object[] { "None", "Left", "Right", "Both", "Auto (non-wall)" });
+                cboR.SelectedIndex = Math.Max(0, Math.Min(4, rail));
+
+                chkF.SetBounds(150, 104, 160, 22); chkF.Text = "Flip width side";
+
+                info.SetBounds(12, 132, 300, 20); info.Text = "";
+
+                preview.SetBounds(12, 158, 300, 230);
+                preview.BorderStyle = BorderStyle.FixedSingle;
+                preview.BackColor = Color.White;
+
+                void Recompute()
+                {
+                    StairSolution s = StairSolver.Solve(ParseOr(txtH, h), 0, ParseOr(txtW, w), "straight");
+                    info.Text = $"N={s.Risers}  R={s.Riser:0.#}  T={s.Going:0.#}  " +
+                                $"2R+T={2 * s.Riser + s.Going:0.#}  pitch={s.PitchDeg:0.#}°";
+                    preview.Invalidate();
+                }
+                txtH.TextChanged += (s, e) => Recompute();
+                txtW.TextChanged += (s, e) => Recompute();
+                preview.Paint += (s, e) =>
+                    DrawSectionPreview(e.Graphics, preview.ClientSize.Width, preview.ClientSize.Height,
+                        ParseOr(txtH, h), ParseOr(txtW, w));
+                Recompute();
+
+                ok.Text = "OK"; ok.DialogResult = DialogResult.OK; ok.SetBounds(150, 398, 75, 26);
+                cancel.Text = "Cancel"; cancel.DialogResult = DialogResult.Cancel; cancel.SetBounds(235, 398, 75, 26);
+
+                form.Controls.AddRange(new Control[] { lblH, txtH, lblW, txtW, lblR, cboR, chkF, info, preview, ok, cancel });
+                form.AcceptButton = ok; form.CancelButton = cancel;
+
+                if (AcAp.ShowModalDialog(form) != DialogResult.OK)
+                    return false;
+
+                nh = ParseOr(txtH, h);
+                nw = ParseOr(txtW, w);
+                nrail = cboR.SelectedIndex;
+                nside = chkF.Checked ? -sideIn : sideIn;
+                return true;
+            }
+        }
+
+        private static double ParseOr(TextBox t, double def)
+            => double.TryParse(t.Text, NumberStyles.Any, CultureInfo.InvariantCulture, out double v) && v > 0 ? v : def;
+
+        private static void DrawSectionPreview(Graphics g, int W, int H, double h, double w)
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Color.White);
+            StairSolution s = StairSolver.Solve(h, 0, w, "straight");
+            int n = Math.Max(1, s.Risers);
+            double R = s.Riser, T = s.Going, totalW = (n - 1) * T, totalH = n * R;
+            if (totalW <= 0 || totalH <= 0) return;
+
+            double m = 14;
+            double sc = Math.Min((W - 2 * m) / totalW, (H - 2 * m) / totalH);
+            PointF P(double x, double y) => new PointF((float)(m + x * sc), (float)(H - m - y * sc));
+
+            using (var pen = new Pen(Color.Black, 1.5f))
+            {
+                double x = 0;
+                PointF prev = P(0, 0);
+                for (int i = 1; i <= n; i++)
+                {
+                    PointF rt = P(x, i * R);
+                    g.DrawLine(pen, prev, rt);
+                    prev = rt;
+                    if (i < n)
+                    {
+                        x += T;
+                        PointF te = P(x, i * R);
+                        g.DrawLine(pen, prev, te);
+                        prev = te;
+                    }
+                }
+            }
+        }
+
         // ---- right-click context menu ----
 
         private static AcWin.ContextMenuExtension menu;
@@ -168,16 +286,26 @@ namespace CarsonCore
 
         private static void OnPopup(object sender, EventArgs e)
         {
-            bool show = !FirstSelectedOpening().IsNull;
+            FirstSelectedCarson(out _, out string kind);
             menu.MenuItems.Clear();
-            if (show)
+            if (kind != null)
                 menu.MenuItems.Add(editItem);
         }
 
         private static void OnEditClicked(object sender, EventArgs e)
         {
-            ObjectId oid = FirstSelectedOpening();
-            if (!oid.IsNull)
+            FirstSelectedCarson(out ObjectId oid, out string kind);
+            EditByKind(oid, kind);
+        }
+
+        /// <summary>Route an edit to the right property editor by object kind.</summary>
+        private static void EditByKind(ObjectId oid, string kind)
+        {
+            if (oid.IsNull || kind == null)
+                return;
+            if (kind == "stair")
+                StairCommands.EditStair(oid);
+            else
                 OpeningCommands.EditObject(oid);
         }
 
@@ -186,6 +314,7 @@ namespace CarsonCore
         private static bool dblHooked;
         private static bool editIdleHooked;
         private static ObjectId pendingEdit = ObjectId.Null;
+        private static string pendingKind;
 
         private static void RegisterDoubleClick()
         {
@@ -209,10 +338,11 @@ namespace CarsonCore
             // next idle so we don't open a dialog from inside the event.
             try
             {
-                ObjectId oid = FirstSelectedOpening();
-                if (oid.IsNull)
+                FirstSelectedCarson(out ObjectId oid, out string kind);
+                if (kind == null)
                     return;
                 pendingEdit = oid;
+                pendingKind = kind;
                 if (!editIdleHooked)
                 {
                     editIdleHooked = true;
@@ -227,38 +357,36 @@ namespace CarsonCore
             try { AcAp.Idle -= OnEditIdle; } catch { }
             editIdleHooked = false;
             ObjectId oid = pendingEdit;
+            string kind = pendingKind;
             pendingEdit = ObjectId.Null;
-            if (!oid.IsNull)
-                OpeningCommands.EditObject(oid);
+            pendingKind = null;
+            EditByKind(oid, kind);
         }
 
-        private static ObjectId FirstSelectedOpening()
+        /// <summary>First selected Carson object: kind = "opening" | "stair" | null.</summary>
+        private static void FirstSelectedCarson(out ObjectId oid, out string kind)
         {
+            oid = ObjectId.Null;
+            kind = null;
             var doc = AcAp.DocumentManager.MdiActiveDocument;
             if (doc == null)
-                return ObjectId.Null;
+                return;
 
             PromptSelectionResult psr = doc.Editor.SelectImplied();
             if (psr.Status != PromptStatus.OK || psr.Value == null)
-                return ObjectId.Null;
+                return;
 
-            ObjectId result = ObjectId.Null;
             using (Transaction tr = doc.Database.TransactionManager.StartTransaction())
             {
                 foreach (SelectedObject so in psr.Value)
                 {
-                    if (so == null)
+                    if (so == null || !(tr.GetObject(so.ObjectId, OpenMode.ForRead) is Entity ent))
                         continue;
-                    if (tr.GetObject(so.ObjectId, OpenMode.ForRead) is Entity ent
-                        && WallXData.TryReadSymbolId(ent, out _))
-                    {
-                        result = so.ObjectId;
-                        break;
-                    }
+                    if (WallXData.TryReadSymbolId(ent, out _)) { oid = so.ObjectId; kind = "opening"; break; }
+                    if (WallXData.TryReadId(ent, WallXData.StairMarker, out _)) { oid = so.ObjectId; kind = "stair"; break; }
                 }
                 tr.Commit();
             }
-            return result;
         }
     }
 }

@@ -22,7 +22,8 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCSWAP` | Pick an opening → dialog of its family's types (or command-line keyword) → regenerate in place keeping host/position/size. Also on right-click of an opening. |
 | `CCWIDTH` / `CCFLIP` | Change an opening's width / cycle its hand+swing; wall + symbol re-cut. |
 | `CCMOVEX` / `CCCOPYX` / `CCMIRRORX` / `CCDEL` | Repair-aware move / copy / mirror / delete — the old host heals and the new position is cut. |
-| `CCSTAIR` | Prompt H / W → solve riser/tread (Blondel, prints R/T/N + warnings, refuses impossible fits) → **drag the flight path** with a live ghost. The first run is aligned to a nearby wall; if the run won't fit, keep clicking points and the steps continue as more flights (freehand) with landings at the turns. Railings draw on the open side(s). |
+| `CCSTAIR` | Prompt H / W → solve riser/tread (Blondel, prints R/T/N + warnings) → **click CORNERS** (footprint edge, not centre) with a live ghost (treads, arrows, **live step count**, double-line railings). First flight locks parallel to a nearby wall; keep clicking turning points and steps continue as more flights with a **landing at each corner**; Enter to finish. `[Side]` flips the width side, `[Rail]` cycles railing (None/Left/Right/Both/Auto — Auto = open/non-wall side). |
+| *(double-click a stair)* | Opens a property editor — floor-to-floor height, width, railing mode, flip side — with a live N/R/T readout + section preview; regenerates in place. Also on right-click. |
 | `CCSTAIRSEC` | Draw the stair section (stepped riser/tread profile + landing) from the same stored params. |
 | `CCSTAIRNUM` | Auto-number every step along the flight path from the stored riser count. |
 
