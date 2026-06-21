@@ -50,6 +50,7 @@ namespace CarsonCore
             new LayerDef("A-FLOR-FIXT", 4, Continuous), // cyan         – plumbing fixtures
             new LayerDef("A-EQPM",    5, Continuous),   // blue         – appliances / equipment
             new LayerDef("A-SITE",    3, Continuous),   // green        – car / solar (external)
+            new LayerDef("A-AREA",    30, Continuous),  // orange       – room boundaries / area
         };
 
         /// <summary>All standard layer names, in declaration order.</summary>

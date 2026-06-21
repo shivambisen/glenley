@@ -36,6 +36,9 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCLIBIMPORT` | **Batch-import a whole block library** (`File` = a `.dwg/.dxf`; `Current` = the open drawing). Every block is **auto-routed by name** to a role (sofa, wc, bed, car…), its footprint measured, and registered as a learned preset. Plan symbols only — elevations, doors, stairs and annotation are skipped (drawn by their own tools). |
 | `CCLIBREPORT` | Dry-run of the auto-router over the current drawing's blocks — prints where each block *would* route (by role) and what's skipped, **without importing**. |
 | `CCCOMPONENTS` | List every component role, its procedural footprint + placement hint, and whether a learned preset is routed to it (★). |
+| `CCROOM` | Pick a point inside an enclosed space → traces the closed loop of CC walls around it → creates a **Room** (boundary polygon on `A-AREA`, optional name + type, and the openings on its boundary). |
+| `CCAREA` | Pick inside a room → place/refresh its **area + name/type tag** on `A-ANNO`. Re-running updates it. |
+| *(rooms auto-update)* | When a bounding wall moves, each room **re-traces its boundary** and the area/tag update (via the heal cycle). |
 | *(CCSWAP / double-click a component)* | Property editor with a **live plan preview** of the selected variant — switch between catalog variants (**learned preset ↔ procedural**) and edit **rotation** + **size %**; regenerated in place. |
 
 ## Doors & windows (procedural types + swap)
@@ -84,6 +87,19 @@ property editor shows a **live plan preview**: one symbol definition renders to 
 the GDI+ preview via an abstract pen (`ComponentPen` → `AcadPen` / `PreviewPen`), and a learned
 preset previews from its own block geometry (curves sampled).
 
+## Rooms (Stage 9)
+
+A **Room** is a first-class object: the closed boundary of the wall network around a picked point,
+with a name, a type (stub taxonomy — full set in Stage 10), and the openings on its boundary. It is
+the container the furnishing engine (Stage 11) will fill.
+
+- `CCROOM` traces the loop with the same boundary tracer `CCHATCH` uses (smallest closed loop around
+  the seed), draws the boundary polyline on `A-AREA`, and stores the room geometry-free in
+  `CARSON_ROOMS` (id, name, type, **seed point**, boundary points, boundary openings).
+- `CCAREA` computes the polygon area (shoelace) and places a name/type + `m²` label on `A-ANNO`.
+- **Reactive:** the heal cycle re-traces every room from its stored seed and redraws the boundary +
+  tag, so moving a bounding wall updates the room — boundary, area and boundary-door list all follow.
+
 ## Reactive walls
 
 The **centerline polyline is the editable master** (on the `CENTERLINE` layer, carrying
@@ -129,7 +145,10 @@ carson_2/
    ├─ PresetBackend.cs         # PresetBlockType + import/measure + persist + role routing
    ├─ PresetAutoRouter.cs      # name-based library auto-classifier + batch import
    ├─ ComponentPreview.cs      # PreviewPen + GDI plan-preview for the component editor
-   └─ ComponentCommands.cs     # CCPLACE / CCPRESETIMPORT / CCLIBIMPORT / CCCOMPONENTS / swap
+   ├─ ComponentCommands.cs     # CCPLACE / CCPRESETIMPORT / CCLIBIMPORT / CCCOMPONENTS / swap
+   ├─ RoomData.cs              # RoomRecord + CARSON_ROOMS store + RoomTypes stub + polygon math
+   ├─ RoomBuilder.cs           # boundary trace + draw + boundary doors + reactive refresh
+   └─ RoomCommands.cs          # CCROOM / CCAREA
 ```
 
 ## Build

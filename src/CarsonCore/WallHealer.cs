@@ -40,6 +40,9 @@ namespace CarsonCore
             try
             {
                 Txn.Run((tr, db) => HealAll(tr, db));
+                // Re-trace rooms against the now-committed walls (boundary tracing must run outside
+                // the heal transaction). Reactor stays suspended so the redraw doesn't re-trigger.
+                try { RoomBuilder.Refresh(doc); } catch { }
             }
             catch (Exception ex)
             {
