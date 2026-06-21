@@ -252,7 +252,9 @@ namespace CarsonCore
             { "couch", "sofa" }, { "settee", "sofa" },
             { "bed", "bed-double" }, { "double-bed", "bed-double" }, { "queen", "bed-double" },
             { "king", "bed-king" }, { "king-bed", "bed-king" }, { "single-bed", "bed-single" },
-            { "kitchen-counter", "kitchen-base" }, { "counter", "kitchen-base" }, { "base-cabinet", "kitchen-base" }, { "cabinet", "kitchen-base" },
+            // "kitchen-counter" is its own role (full counter-run layouts); a single cabinet is "kitchen-base".
+            { "counter", "kitchen-counter" }, { "kitchen-layout", "kitchen-counter" },
+            { "base-cabinet", "kitchen-base" }, { "cabinet", "kitchen-base" },
             { "overhead", "kitchen-overhead" }, { "wall-cabinet", "kitchen-overhead" }, { "overhead-cabinet", "kitchen-overhead" },
             { "cooktop", "hob" }, { "stove", "hob" }, { "range", "hob" },
             { "refrigerator", "fridge" }, { "freezer", "fridge" },

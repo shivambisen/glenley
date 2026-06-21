@@ -56,6 +56,9 @@ namespace CarsonCore
             bool corner = Has("CORNER") || Has("L_SHAPE") || Has("L-SHAPE");
             PlacementHint Wall() => corner ? PlacementHint.Corner : PlacementHint.AgainstWall;
 
+            // Whole kitchen counter runs (note the "kithen" misspelling in some libraries).
+            if (Has("KITCHEN") || Has("KITHEN")) return RouteResult.To("kitchen-counter", PlacementHint.AgainstWall, ComponentCatalog.Furn);
+
             if (Has("GYM") && Has("MACHINE")) return RouteResult.To("gym-equipment", PlacementHint.Free, ComponentCatalog.Eqpm);
             if (Has("WASHING_MACHINE"))       return RouteResult.To("washing-machine", PlacementHint.AgainstWall, ComponentCatalog.Eqpm);
             if (Has("URINAL"))                return RouteResult.To("urinal", PlacementHint.AgainstWall, ComponentCatalog.Fixt);
