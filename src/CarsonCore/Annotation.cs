@@ -31,7 +31,7 @@ namespace CarsonCore
 
             Txn.Run((tr, db) =>
             {
-                SetDimVars(db);
+                Annotation.ApplyDimVars(db);
                 LayerStandards.EnsureLayer(tr, db, "A-DIMS");
                 AddAligned(tr, db, p1.Value, p2.Value, loc.Value);
             });
@@ -46,7 +46,7 @@ namespace CarsonCore
                 Point3d cur = n.Value;
                 Txn.Run((tr, db) =>
                 {
-                    SetDimVars(db);
+                    Annotation.ApplyDimVars(db);
                     AddAligned(tr, db, prev, cur, loc.Value);
                 });
                 prev = cur;
@@ -134,8 +134,8 @@ namespace CarsonCore
             => new PromptPointOptions(msg) { UseBasePoint = true, BasePoint = basePt, AllowNone = true };
 
         /// <summary>Set the dimension sysvars so dims read at a sensible model size (templates often
-        /// default to tiny imperial values).</summary>
-        private static void SetDimVars(Database db)
+        /// default to tiny imperial values). Public so other commands (e.g. stair section) reuse it.</summary>
+        public static void ApplyDimVars(Database db)
         {
             db.Dimscale = Config.AnnotationScale; // overall feature scale (×)
             db.Dimtxt = 3.0;                      // text height (× Dimscale)
@@ -151,6 +151,7 @@ namespace CarsonCore
             var dim = new AlignedDimension(a, b, loc, string.Empty, db.Dimstyle);
             dim.SetDatabaseDefaults();
             dim.Dimscale = Config.AnnotationScale;
+            dim.Dimdec = 0; // whole millimetres
             dim.Layer = "A-DIMS";
             var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
             var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);

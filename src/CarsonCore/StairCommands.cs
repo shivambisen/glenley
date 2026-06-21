@@ -119,6 +119,8 @@ namespace CarsonCore
                 StairRecord rec = StairStore.Load(tr, db, id);
                 if (rec == null) { ed.WriteMessage("\nStair record not found."); return; }
                 EraseTagged(tr, db, WallXData.StairSecMarker, id);
+                Annotation.ApplyDimVars(db);
+                LayerStandards.EnsureLayer(tr, db, "A-DIMS");
 
                 List<Point3d> cl = StairPath.Centerline(rec.Path, rec.Width, rec.Side);
                 int landingAfter = 0;
@@ -128,21 +130,37 @@ namespace CarsonCore
                     landingAfter, rec.Width);
                 List<Point3d> fill = StairPath.SectionFill(Point3d.Origin, rec.Risers, rec.Riser, rec.Going,
                     landingAfter, rec.Width);
+
+                int treads = Math.Max(1, rec.Risers - 1);
+                double run = treads * rec.Going + (landingAfter > 0 ? rec.Width - rec.Going : 0);
+                double rise = rec.Risers * rec.Riser;
+                double th = Math.Max(2.5 * Config.AnnotationScale, 120.0);
+                double slabT = Math.Max(rec.Riser * 1.5, 150.0);
+                double fl = Math.Max(rec.Going, 400.0);
+
                 ObjectId btrId = CreateAnon(tr, db, btr =>
                 {
-                    AddSectionHatch(btr, tr, fill, Math.Max(rec.Riser, 50.0)); // behind the linework
                     foreach (StairSeg s in segs)
                     {
                         var ln = new Line(s.A, s.B) { Layer = "0" };
                         btr.AppendEntity(ln);
                         tr.AddNewlyCreatedDBObject(ln, true);
                     }
-                    double run = Math.Max(1, rec.Risers - 1) * rec.Going;
-                    double th = Math.Max(2.5 * Config.AnnotationScale, 120.0);
-                    AddText(btr, tr, new Point3d(run * 0.45, rec.Risers * rec.Riser * 0.55, 0), th,
+                    AddText(btr, tr, new Point3d(run * 0.45, rise * 0.55, 0), th,
                         $"Tread = {rec.Going:0}  Riser = {rec.Riser:0}");
+
+                    // Auto-dimensions: total height (left) + total run (below).
+                    AddSecDim(btr, tr, db,
+                        new Point3d(0, 0, 0), new Point3d(0, rise, 0),
+                        new Point3d(-fl - Math.Max(th * 3, 600), rise * 0.5, 0));
+                    AddSecDim(btr, tr, db,
+                        new Point3d(0, 0, 0), new Point3d(run, 0, 0),
+                        new Point3d(run * 0.5, -slabT - Math.Max(th * 3, 600), 0));
                 });
                 InsertAt(tr, db, sp.Value, btrId, WallXData.StairSecMarker, id, Layer);
+
+                // Concrete poché in MODEL SPACE (reliable), tagged to this stair, sent behind.
+                AddSectionHatchWorld(tr, db, fill, sp.Value, Math.Max(rec.Going * 2.0, 300.0), id);
             });
             ed.WriteMessage("\nSection drawn (same N, R, T as the plan).");
         }
@@ -304,34 +322,63 @@ namespace CarsonCore
             });
         }
 
-        /// <summary>Best-effort poché hatch of the section's solid material into a block.</summary>
-        private static void AddSectionHatch(BlockTableRecord btr, Transaction tr, List<Point3d> boundary, double scale)
+        /// <summary>Aligned dimension between two points (dim line through <paramref name="loc"/>) inside a block.</summary>
+        private static void AddSecDim(BlockTableRecord btr, Transaction tr, Database db, Point3d a, Point3d b, Point3d loc)
         {
-            if (boundary == null || boundary.Count < 3)
+            try
+            {
+                var dim = new AlignedDimension(a, b, loc, string.Empty, db.Dimstyle);
+                dim.SetDatabaseDefaults();
+                dim.Dimscale = Config.AnnotationScale;
+                dim.Dimdec = 0; // whole millimetres
+                dim.Layer = "A-DIMS";
+                btr.AppendEntity(dim);
+                tr.AddNewlyCreatedDBObject(dim, true);
+                try { dim.RecomputeDimensionBlock(true); } catch { }
+            }
+            catch { }
+        }
+
+        /// <summary>Concrete poché in model space from a local boundary translated to <paramref name="at"/>.
+        /// Tagged to the stair so it's erased/redrawn with the section; sent behind the linework.</summary>
+        private static void AddSectionHatchWorld(Transaction tr, Database db, List<Point3d> localBoundary,
+                                                 Point3d at, double scale, Guid id)
+        {
+            if (localBoundary == null || localBoundary.Count < 3)
                 return;
             try
             {
-                var hatch = new Hatch();
+                LayerStandards.EnsureLayer(tr, db, WallBuilder.HatchLayer);
+                var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+                var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+
+                var hatch = new Hatch { Layer = WallBuilder.HatchLayer };
                 hatch.SetDatabaseDefaults();
-                hatch.Layer = "0";
-                btr.AppendEntity(hatch);
+                hatch.Layer = WallBuilder.HatchLayer;
+                ms.AppendEntity(hatch);
                 tr.AddNewlyCreatedDBObject(hatch, true);
 
+                hatch.SetHatchPattern(HatchPatternType.PreDefined, "ANSI31");
                 hatch.PatternScale = scale <= 0 ? 1.0 : scale;
                 hatch.SetHatchPattern(HatchPatternType.PreDefined, "ANSI31");
+
                 var verts = new Point2dCollection();
                 var bulges = new DoubleCollection();
-                foreach (Point3d p in boundary)
+                foreach (Point3d p in localBoundary)
                 {
-                    verts.Add(new Point2d(p.X, p.Y));
+                    verts.Add(new Point2d(p.X + at.X, p.Y + at.Y));
                     bulges.Add(0.0);
                 }
                 hatch.AppendLoop(HatchLoopTypes.Polyline, verts, bulges);
                 hatch.EvaluateHatch(true);
+                hatch.XData = WallXData.IdXData(WallXData.StairSecMarker, id);
+
+                var dot = (DrawOrderTable)tr.GetObject(ms.DrawOrderTableId, OpenMode.ForWrite);
+                dot.MoveToBottom(new ObjectIdCollection { hatch.ObjectId });
             }
             catch
             {
-                // section still draws without the fill
+                // section still draws without the fill (e.g. a self-intersecting boundary)
             }
         }
 
