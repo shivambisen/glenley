@@ -38,7 +38,8 @@ namespace CarsonCore
             => marker == WallXData.CompMarker || marker == WallXData.RoomMarker
                || marker == WallXData.RoomTagMarker || marker == WallXData.FurnishMarker
                || marker == WallXData.BeamMarker || marker == WallXData.SlabMarker
-               || marker == WallXData.PlinthMarker || marker == WallXData.ParapetMarker;
+               || marker == WallXData.PlinthMarker || marker == WallXData.ParapetMarker
+               || marker == WallXData.SectionMarker;
 
         /// <summary>True while a heal is in progress; events are ignored during this window.</summary>
         public static bool Suspended => suspendDepth > 0;

@@ -39,6 +39,7 @@ namespace CarsonCore
         public const string SlabMarker = "SLAB";       // floor slab (boundary)
         public const string PlinthMarker = "PLINTH";   // plinth / foundation band
         public const string ParapetMarker = "PARAPET"; // parapet / terrace edge
+        public const string SectionMarker = "SECTION"; // derived section / elevation geometry
 
         public const string AxisLayer = "CENTERLINE";
 

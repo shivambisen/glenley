@@ -102,8 +102,27 @@ namespace CarsonCore
         {
             double best = double.MaxValue;
             for (int i = 0; i < p.Count; i++)
-                best = Math.Min(best, SegDist(p[i], p[(i + 1) % p.Count], q));
+                best = Math.Min(best, PointToSegment(p[i], p[(i + 1) % p.Count], q));
             return best;
+        }
+
+        public static double PointToSegment(Vec2 a, Vec2 b, Vec2 q) => SegDist(a, b, q);
+
+        /// <summary>Intersection of segments p0p1 and q0q1 (proper or endpoint); false if parallel/disjoint.</summary>
+        public static bool SegIntersectPoint(Vec2 p0, Vec2 p1, Vec2 q0, Vec2 q1, out Vec2 ip)
+        {
+            ip = default(Vec2);
+            Vec2 r = p1 - p0, s = q1 - q0;
+            double rxs = r.X * s.Y - r.Y * s.X;
+            if (Math.Abs(rxs) < 1e-9)
+                return false;
+            Vec2 qp = q0 - p0;
+            double t = (qp.X * s.Y - qp.Y * s.X) / rxs;
+            double u = (qp.X * r.Y - qp.Y * r.X) / rxs;
+            if (t < -1e-9 || t > 1 + 1e-9 || u < -1e-9 || u > 1 + 1e-9)
+                return false;
+            ip = p0 + r * t;
+            return true;
         }
 
         private static double SegDist(Vec2 a, Vec2 b, Vec2 q)

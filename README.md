@@ -47,6 +47,7 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCSLAB` | Draw a floor **slab** boundary at a level with thickness on `S-SLAB`. |
 | `CCPLINTH` / `CCPARAPET` | Slab-like **plinth/foundation** (`S-FNDN`) and **parapet/terrace** (`S-PARAPET`) bands, each with their own level + thickness/height. |
 | `CCSTRUCTINFO` | Read back a structural object: its marker, level (name + FFL), and derived levels (beam bottom / slab soffit / parapet top). |
+| `CCSECTION` | Pick a **cut line** in a reference plan + a placement point → generate a **combined full-height section** across all levels: walls/columns poché where cut, beams solid-black at slabs, slab/roof bands, stair stepped between FFLs, doors/windows at sill/head, plinth + earth hatch + parapet. Stored as a live `SectionView`. |
 | `CCFURNISH` | **Auto-furnish a room.** Pick inside a room → (confirm/assign type) → the solver places the template's furniture so everything fits **inside** and nothing overlaps walls / columns / stairs / door-swings / other furniture; counters run along walls and kitchen/bath get **floor tile hatch**; TV/mirror are **wall-mounted**. Shows a faded **ghost preview** — `Next` cycles alternate arrangements, `Accept` commits, `Cancel`/Esc draws nothing — and reports anything that didn't fit. |
 | *(rooms auto-update)* | When a bounding wall moves, each room **re-traces its boundary** and the area/tag update (via the heal cycle). |
 | *(CCSWAP / double-click a component)* | Property editor with a **live plan preview** of the selected variant — switch between catalog variants (**learned preset ↔ procedural**) and edit **rotation** + **size %**; regenerated in place. |
@@ -158,6 +159,19 @@ draws a path (dashed edge lines on `S-BEAM`, depth → "beam bottom" = FFL + hei
 a thickness'd boundary on `S-SLAB`; `CCPLINTH`/`CCPARAPET` slab-like bands on `S-FNDN`/`S-PARAPET`.
 They don't affect wall junctions, so the wall reactor ignores them.
 
+### Section generator (Stage 12C)
+
+`CCSECTION` turns **one cut line** into a **combined full-height section**. For each level,
+`SectionGenerator` maps the cut into that level's plan (`MapCutToLevel`), collects the crossed
+objects (walls, columns, beams, openings, stair — and plinth/parapet), projects them to real Z via
+the §2 height model, and stacks them by FFL. Section coordinates are `(X = distance along the cut,
+Y = real elevation)`, placed at the chosen point: walls/columns **poché** (FFL → slab soffit), beams
+**solid-black** under the slab, **slab/roof bands** at each FFL, the **stair stepped** between FFLs
+(with landing), **doors/windows** as elevation rectangles at sill→head, and a **ground line + earth
+hatch + foundation/parapet**. The result is a `SectionView` (cut in reference-plan coords + level set
++ placement + content hash) persisted in `CARSON_SECTIONS`, ready for live regeneration (12E). All
+emitted geometry is tagged `SECTION` so a rebuild erases + redraws.
+
 ## Reactive walls
 
 The **centerline polyline is the editable master** (on the `CENTERLINE` layer, carrying
@@ -214,7 +228,10 @@ carson_2/
    ├─ FurnishCommands.cs       # CCFURNISH: obstacles + solve + transient ghost + commit + tile
    ├─ BuildingModel.cs         # Levels + CARSON_BUILDING store + plan↔building transforms (12A)
    ├─ BuildingCommands.cs      # CCLEVEL / CCBUILDING / CCBUILDINGINFO
-   └─ StructuralCommands.cs    # CCBEAM / CCSLAB / CCPLINTH / CCPARAPET / CCSTRUCTINFO (12B)
+   ├─ StructuralCommands.cs    # CCBEAM / CCSLAB / CCPLINTH / CCPARAPET / CCSTRUCTINFO (12B)
+   ├─ SectionData.cs           # SectionView + CARSON_SECTIONS store + content hash (12C)
+   ├─ SectionGenerator.cs      # one cut -> stacked multi-floor section (12C)
+   └─ SectionCommands.cs       # CCSECTION (12C)
 ```
 
 ## Build
