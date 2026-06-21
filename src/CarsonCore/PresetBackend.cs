@@ -43,6 +43,39 @@ namespace CarsonCore
             FurnitureLayer = layer;
         }
 
+        /// <summary>Render the learned block's geometry to a pen (used by the preview): every
+        /// curve is sampled to a polyline in the local, centred frame.</summary>
+        public void PaintFrom(Transaction tr, Database db, ComponentPen pen)
+        {
+            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+            if (!bt.Has(BlockName))
+            {
+                pen.Outline();
+                return;
+            }
+            var def = (BlockTableRecord)tr.GetObject(bt[BlockName], OpenMode.ForRead);
+            foreach (ObjectId id in def)
+            {
+                if (!(tr.GetObject(id, OpenMode.ForRead) is Curve cv))
+                    continue;
+                try
+                {
+                    Autodesk.AutoCAD.Geometry.Curve3d ge = cv.GetGeCurve();
+                    Autodesk.AutoCAD.Geometry.Interval iv = ge.GetInterval();
+                    const int N = 24;
+                    var pts = new (double x, double y)[N + 1];
+                    for (int i = 0; i <= N; i++)
+                    {
+                        double t = iv.LowerBound + (iv.UpperBound - iv.LowerBound) * i / N;
+                        Point3d q = ge.EvaluatePoint(t);
+                        pts[i] = (q.X - OffsetX, q.Y - OffsetY);
+                    }
+                    pen.Poly(false, pts);
+                }
+                catch { /* skip un-sampleable geometry (text, etc.) */ }
+            }
+        }
+
         public void Draw(ObjectParams p, Transaction tr, BlockTableRecord btr)
         {
             Database db = btr.Database;
@@ -58,7 +91,7 @@ namespace CarsonCore
             {
                 // Block definition not present in this drawing — draw the measured footprint as a
                 // placeholder so placement + collision still work.
-                new ComponentPen(tr, btr, Footprint).Outline();
+                new AcadPen(tr, btr, Footprint).Outline();
             }
         }
     }

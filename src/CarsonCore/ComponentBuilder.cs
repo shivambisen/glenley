@@ -49,6 +49,9 @@ namespace CarsonCore
             // Insert at world position + rotation, tagged to the record.
             var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
             var br = new BlockReference(rec.Position, btrId) { Layer = layer, Rotation = rec.Rotation };
+            double sc = rec.Scale <= 0 ? 1.0 : rec.Scale;
+            if (Math.Abs(sc - 1.0) > 1e-9)
+                br.ScaleFactors = new Scale3d(sc);
             ms.AppendEntity(br);
             tr.AddNewlyCreatedDBObject(br, true);
             br.XData = WallXData.IdXData(WallXData.CompMarker, rec.Id);

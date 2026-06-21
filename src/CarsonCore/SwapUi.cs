@@ -131,6 +131,88 @@ namespace CarsonCore
         }
 
         /// <summary>
+        /// Component property editor: variant list (procedural ↔ learned presets) with a live PLAN
+        /// PREVIEW of the selected variant, plus rotation (degrees) and size (%). Returns the new
+        /// values on OK. <paramref name="previews"/> is keyed by type key (precomputed by the caller).
+        /// </summary>
+        public static bool EditComponent(string family, string curKey, double curRotDeg, double curScalePct,
+            List<IComponentType> types, Dictionary<string, ComponentPreview> previews,
+            out string key, out double rotDeg, out double scaleFactor)
+        {
+            key = curKey; rotDeg = curRotDeg; scaleFactor = curScalePct / 100.0;
+            if (types == null || types.Count == 0)
+                return false;
+
+            using (var form = new Form())
+            using (var list = new ListBox())
+            using (var preview = new Panel())
+            using (var lblR = new Label())
+            using (var txtR = new TextBox())
+            using (var lblS = new Label())
+            using (var txtS = new TextBox())
+            using (var info = new Label())
+            using (var ok = new Button())
+            using (var cancel = new Button())
+            {
+                form.Text = "Edit component — " + family;
+                form.Width = 344; form.Height = 540;
+                form.FormBorderStyle = FormBorderStyle.FixedDialog;
+                form.StartPosition = FormStartPosition.CenterScreen;
+                form.MinimizeBox = false; form.MaximizeBox = false;
+
+                list.SetBounds(12, 12, 312, 150);
+                foreach (IComponentType t in types)
+                    list.Items.Add(t.Display + (t.IsPreset ? "  [preset]" : ""));
+                int cur = types.FindIndex(t => string.Equals(t.Key, curKey, StringComparison.OrdinalIgnoreCase));
+                list.SelectedIndex = cur >= 0 ? cur : 0;
+
+                preview.SetBounds(12, 170, 312, 250);
+                preview.BorderStyle = BorderStyle.FixedSingle;
+                preview.BackColor = Color.White;
+                preview.Paint += (s, e) =>
+                {
+                    if (list.SelectedIndex < 0) return;
+                    IComponentType t = types[list.SelectedIndex];
+                    if (previews != null && previews.TryGetValue(t.Key, out ComponentPreview pv) && pv != null)
+                        pv.Draw(e.Graphics, preview.ClientSize.Width, preview.ClientSize.Height);
+                };
+
+                info.SetBounds(12, 424, 312, 18);
+                void ShowInfo()
+                {
+                    IComponentType t = types[list.SelectedIndex];
+                    info.Text = $"{t.Footprint.Width:0}×{t.Footprint.Depth:0} mm  ·  {t.Hint}  ·  {t.FurnitureLayer}";
+                }
+                list.SelectedIndexChanged += (s, e) => { preview.Invalidate(); ShowInfo(); };
+                ShowInfo();
+
+                lblR.SetBounds(12, 450, 70, 20); lblR.Text = "Rotation°";
+                txtR.SetBounds(84, 447, 70, 22);
+                txtR.Text = curRotDeg.ToString("0.#", CultureInfo.InvariantCulture);
+
+                lblS.SetBounds(170, 450, 50, 20); lblS.Text = "Size %";
+                txtS.SetBounds(222, 447, 70, 22);
+                txtS.Text = curScalePct.ToString("0.#", CultureInfo.InvariantCulture);
+
+                ok.Text = "OK"; ok.DialogResult = DialogResult.OK; ok.SetBounds(166, 478, 75, 26);
+                cancel.Text = "Cancel"; cancel.DialogResult = DialogResult.Cancel; cancel.SetBounds(249, 478, 75, 26);
+
+                form.Controls.AddRange(new Control[] { list, preview, info, lblR, txtR, lblS, txtS, ok, cancel });
+                form.AcceptButton = ok; form.CancelButton = cancel;
+
+                if (AcAp.ShowModalDialog(form) != DialogResult.OK || list.SelectedIndex < 0)
+                    return false;
+
+                key = types[list.SelectedIndex].Key;
+                if (double.TryParse(txtR.Text, NumberStyles.Any, CultureInfo.InvariantCulture, out double rd))
+                    rotDeg = rd;
+                if (double.TryParse(txtS.Text, NumberStyles.Any, CultureInfo.InvariantCulture, out double sp) && sp > 0)
+                    scaleFactor = sp / 100.0;
+                return true;
+            }
+        }
+
+        /// <summary>
         /// Stair property editor: floor-to-floor height, width, railing mode and width side, with a
         /// live N/R/T readout and a section preview. Returns the new values on OK.
         /// </summary>

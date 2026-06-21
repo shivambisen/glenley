@@ -222,47 +222,61 @@ namespace CarsonCore
 
         // ---------- swap (called by CCSWAP / double-click / right-click) ----------
 
-        /// <summary>Swap a placed component between its catalog variants (procedural ↔ presets).</summary>
+        /// <summary>Edit a placed component: swap variant (procedural ↔ presets) with a live plan
+        /// preview, and change rotation + size. Falls back to a command-line picker if no UI.</summary>
         public static void Swap(ObjectId oid)
         {
             Editor ed = Doc.Editor;
             EnsureCatalog();
 
             ComponentRecord rec = null;
+            var types = new List<IComponentType>();
+            var previews = new Dictionary<string, ComponentPreview>(StringComparer.OrdinalIgnoreCase);
             Txn.Run((tr, db) =>
             {
-                if (tr.GetObject(oid, OpenMode.ForRead) is Entity ent
-                    && WallXData.TryReadId(ent, WallXData.CompMarker, out Guid id))
+                if (!(tr.GetObject(oid, OpenMode.ForRead) is Entity ent)
+                    || !WallXData.TryReadId(ent, WallXData.CompMarker, out Guid id))
+                    return;
+                rec = ComponentStore.Load(tr, db, id);
+                if (rec == null)
+                    return;
+                // Respect a manual move/rotate/scale of the block before regenerating.
+                if (ent is BlockReference br)
                 {
-                    rec = ComponentStore.Load(tr, db, id);
-                    // Respect a manual move/rotate of the block before regenerating.
-                    if (rec != null && ent is BlockReference br)
-                    {
-                        rec.Position = br.Position;
-                        rec.Rotation = br.Rotation;
-                    }
+                    rec.Position = br.Position;
+                    rec.Rotation = br.Rotation;
+                    if (br.ScaleFactors.X > 0) rec.Scale = br.ScaleFactors.X;
+                }
+                foreach (IComponentType t in TypeCatalog.ForFamily(rec.Family).OfType<IComponentType>())
+                {
+                    types.Add(t);
+                    try { previews[t.Key] = ComponentPreview.For(t, tr, db); } catch { }
                 }
             });
-            if (rec == null)
-            {
-                ed.WriteMessage("\nNot a Carson component.");
-                return;
-            }
-
-            var types = TypeCatalog.ForFamily(rec.Family).OfType<IComponentType>().ToList();
-            if (types.Count < 2)
-            {
-                ed.WriteMessage($"\nOnly one '{rec.Family}' type available (import a preset with CCPRESETIMPORT to swap).");
-                return;
-            }
+            if (rec == null) { ed.WriteMessage("\nNot a Carson component."); return; }
+            if (types.Count == 0) { ed.WriteMessage($"\nNo catalog types for '{rec.Family}'."); return; }
 
             string key;
-            try { key = SwapUi.ChooseType(rec.Family, rec.TypeKey); }
-            catch { key = PromptComponentType(ed, rec.Family, rec.TypeKey); }
-            if (string.IsNullOrEmpty(key) || string.Equals(key, rec.TypeKey, StringComparison.OrdinalIgnoreCase))
+            double rotDeg, scale;
+            bool ok;
+            try
+            {
+                ok = SwapUi.EditComponent(rec.Family, rec.TypeKey, rec.Rotation * 180.0 / Math.PI,
+                    rec.Scale * 100.0, types, previews, out key, out rotDeg, out scale);
+            }
+            catch // headless / no UI
+            {
+                key = PromptComponentType(ed, rec.Family, rec.TypeKey);
+                rotDeg = rec.Rotation * 180.0 / Math.PI;
+                scale = rec.Scale;
+                ok = !string.IsNullOrEmpty(key);
+            }
+            if (!ok)
                 return;
 
             rec.TypeKey = key;
+            rec.Rotation = rotDeg * Math.PI / 180.0;
+            rec.Scale = scale <= 0 ? 1.0 : scale;
             IComponentType nt = TypeCatalog.Get(rec.Family, key) as IComponentType;
             if (nt != null)
                 rec.Layer = nt.FurnitureLayer;
@@ -271,7 +285,7 @@ namespace CarsonCore
                 ComponentStore.Save(tr, db, rec);
                 ComponentBuilder.Regenerate(tr, db, rec);
             });
-            ed.WriteMessage($"\nSwapped to {nt?.Display ?? key}.");
+            ed.WriteMessage($"\nUpdated {nt?.Display ?? key}: {rotDeg:0.#}°, {rec.Scale * 100:0}% size.");
         }
 
         // ---------- helpers ----------

@@ -36,7 +36,7 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCLIBIMPORT` | **Batch-import a whole block library** (`File` = a `.dwg/.dxf`; `Current` = the open drawing). Every block is **auto-routed by name** to a role (sofa, wc, bed, car…), its footprint measured, and registered as a learned preset. Plan symbols only — elevations, doors, stairs and annotation are skipped (drawn by their own tools). |
 | `CCLIBREPORT` | Dry-run of the auto-router over the current drawing's blocks — prints where each block *would* route (by role) and what's skipped, **without importing**. |
 | `CCCOMPONENTS` | List every component role, its procedural footprint + placement hint, and whether a learned preset is routed to it (★). |
-| *(CCSWAP / double-click a component)* | Switch a placed component between its catalog variants — **learned preset ↔ procedural** — regenerated in place. |
+| *(CCSWAP / double-click a component)* | Property editor with a **live plan preview** of the selected variant — switch between catalog variants (**learned preset ↔ procedural**) and edit **rotation** + **size %**; regenerated in place. |
 
 ## Doors & windows (procedural types + swap)
 
@@ -79,7 +79,10 @@ Type Catalog** as doors/windows, registered under its generic **role** as its `F
   `CCLIBREPORT` previews the routing without importing.
 
 A placed component is stored geometry-free in `CARSON_COMPONENTS` (role, type key, position,
-rotation, layer) and regenerated from the catalog — so a swap redraws it in place.
+rotation, scale, layer) and regenerated from the catalog — so a swap redraws it in place. The
+property editor shows a **live plan preview**: one symbol definition renders to both AutoCAD and
+the GDI+ preview via an abstract pen (`ComponentPen` → `AcadPen` / `PreviewPen`), and a learned
+preset previews from its own block geometry (curves sampled).
 
 ## Reactive walls
 
@@ -125,6 +128,7 @@ carson_2/
    ├─ ComponentBuilder.cs      # draw/erase/regenerate a placed component
    ├─ PresetBackend.cs         # PresetBlockType + import/measure + persist + role routing
    ├─ PresetAutoRouter.cs      # name-based library auto-classifier + batch import
+   ├─ ComponentPreview.cs      # PreviewPen + GDI plan-preview for the component editor
    └─ ComponentCommands.cs     # CCPLACE / CCPRESETIMPORT / CCLIBIMPORT / CCCOMPONENTS / swap
 ```
 

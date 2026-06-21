@@ -17,6 +17,7 @@ namespace CarsonCore
         public string TypeKey = ProceduralComponent.ProcKey;
         public Point3d Position;
         public double Rotation;                          // radians
+        public double Scale = 1.0;                        // uniform size multiplier
         public string Layer = Components.DefaultLayer;
     }
 
@@ -48,7 +49,8 @@ namespace CarsonCore
                 new TypedValue((int)DxfCode.Text, r.TypeKey),
                 new TypedValue((int)DxfCode.Text, r.Layer ?? Components.DefaultLayer),
                 new TypedValue((int)DxfCode.XCoordinate, r.Position),
-                new TypedValue((int)DxfCode.Real, r.Rotation));
+                new TypedValue((int)DxfCode.Real, r.Rotation),
+                new TypedValue((int)DxfCode.Real, r.Scale <= 0 ? 1.0 : r.Scale));
             var xrec = new Xrecord { Data = rb };
             dict.SetAt(r.Id.ToString("N"), xrec);
             tr.AddNewlyCreatedDBObject(xrec, true);
@@ -108,6 +110,7 @@ namespace CarsonCore
                     Layer = Convert.ToString(v[3].Value),
                     Position = (Point3d)v[4].Value,
                     Rotation = Convert.ToDouble(v[5].Value),
+                    Scale = v.Length >= 7 ? Convert.ToDouble(v[6].Value) : 1.0,
                 };
             }
             catch
