@@ -40,6 +40,7 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCAREA` | Pick inside a room → place/refresh its **area + name/type tag** on `A-ANNO`. Re-running updates it. |
 | `CCROOMTYPE` | Pick inside a room → set its **building type + room type** from the taxonomy (written into the room's data); prints the resolved furnishing template. |
 | `CCTEMPLATE` | Dump a room type's **furnishing template** (component + placement-rule list); Enter with no type lists all templates and validates that every component resolves to a catalog entry. |
+| `CCFURNISH` | **Auto-furnish a room.** Pick inside a room → (confirm/assign type) → the solver places the template's furniture so everything fits **inside** and nothing overlaps walls / columns / stairs / door-swings / other furniture; counters run along walls and kitchen/bath get **floor tile hatch**; TV/mirror are **wall-mounted**. Shows a faded **ghost preview** — `Next` cycles alternate arrangements, `Accept` commits, `Cancel`/Esc draws nothing — and reports anything that didn't fit. |
 | *(rooms auto-update)* | When a bounding wall moves, each room **re-traces its boundary** and the area/tag update (via the heal cycle). |
 | *(CCSWAP / double-click a component)* | Property editor with a **live plan preview** of the selected variant — switch between catalog variants (**learned preset ↔ procedural**) and edit **rotation** + **size %**; regenerated in place. |
 
@@ -113,8 +114,20 @@ conference, waiting, ICU, parking-lot, solar-grid…). Adding a type = adding a 
 WallMounted / CounterRun / GridUnit / Perimeter / Free — + priority, count, clearance, face-into,
 tile-hatch), under one of two strategies (**template arrangement** or **grid/array**). Authored:
 toilet, kitchen, bedroom, master-bed, living, dining, conference, ICU, waiting, workstations,
-parking-lot, solar-grid. Every role is validated against the catalog. The arrangement engine that
-consumes these is Stage 11.
+parking-lot, solar-grid. Every role is validated against the catalog.
+
+### Furnishing engine (Stage 11)
+
+`CCFURNISH` fills a room deterministically. `FurnishingSolver` is **pure** (its own `Vec2`/`Geo2`
+geometry — no AutoCAD, so the collision/containment math is unit-tested standalone): given the room
+boundary, the template's resolved components (each via the preset-preference map → measured
+footprint), and the obstacles (columns, stairs, other furniture, door-swing zones), it places
+high-priority items first so that **every footprint is contained** in the boundary and **nothing
+overlaps** an obstacle or another item (SAT), honouring AgainstWall / Corner / Centered /
+WallMounted / CounterRun / GridUnit / Perimeter snapping + clearances. Whatever can't fit is
+returned as **skipped** (never overlapped); `Next` cycles deterministic alternate arrangements. The
+command gathers obstacles, previews the result as faded **transient ghost** geometry, and on Accept
+commits real components (reusing the Stage-8 builder) + a floor **tile hatch** for wet rooms.
 
 ## Reactive walls
 
@@ -166,7 +179,10 @@ carson_2/
    ├─ RoomBuilder.cs           # boundary trace + draw + boundary doors + reactive refresh
    ├─ RoomTaxonomy.cs          # building→room-type taxonomy + common spaces (Stage 10)
    ├─ FurnishingTemplates.cs   # per-room-type component + placement-rule recipes (Stage 10)
-   └─ RoomCommands.cs          # CCROOM / CCAREA / CCROOMTYPE / CCTEMPLATE
+   ├─ RoomCommands.cs          # CCROOM / CCAREA / CCROOMTYPE / CCTEMPLATE
+   ├─ FurnishGeometry.cs       # pure Vec2 + Geo2 (SAT overlap, containment) — standalone-testable
+   ├─ FurnishingSolver.cs      # deterministic place/anti-collision solver (pure)
+   └─ FurnishCommands.cs       # CCFURNISH: obstacles + solve + transient ghost + commit + tile
 ```
 
 ## Build

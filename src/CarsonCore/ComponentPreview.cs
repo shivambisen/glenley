@@ -60,6 +60,9 @@ namespace CarsonCore
         public double W { get; }
         public double D { get; }
 
+        /// <summary>The captured symbol as local-frame polylines (used to build the furnish ghost).</summary>
+        public IReadOnlyList<(double x, double y)[]> Shapes => shapes;
+
         private ComponentPreview(List<(double, double)[]> shapes, double w, double d)
         {
             this.shapes = shapes;

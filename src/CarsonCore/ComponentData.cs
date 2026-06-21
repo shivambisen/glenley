@@ -19,6 +19,7 @@ namespace CarsonCore
         public double Rotation;                          // radians
         public double Scale = 1.0;                        // uniform size multiplier
         public string Layer = Components.DefaultLayer;
+        public Guid RoomId = Guid.Empty;                  // owning room (when placed by furnishing)
     }
 
     /// <summary>Named-object store of placed components, keyed by id.</summary>
@@ -50,7 +51,8 @@ namespace CarsonCore
                 new TypedValue((int)DxfCode.Text, r.Layer ?? Components.DefaultLayer),
                 new TypedValue((int)DxfCode.XCoordinate, r.Position),
                 new TypedValue((int)DxfCode.Real, r.Rotation),
-                new TypedValue((int)DxfCode.Real, r.Scale <= 0 ? 1.0 : r.Scale));
+                new TypedValue((int)DxfCode.Real, r.Scale <= 0 ? 1.0 : r.Scale),
+                new TypedValue((int)DxfCode.Text, r.RoomId.ToString("N"))); // appended (back-compatible)
             var xrec = new Xrecord { Data = rb };
             dict.SetAt(r.Id.ToString("N"), xrec);
             tr.AddNewlyCreatedDBObject(xrec, true);
@@ -111,6 +113,8 @@ namespace CarsonCore
                     Position = (Point3d)v[4].Value,
                     Rotation = Convert.ToDouble(v[5].Value),
                     Scale = v.Length >= 7 ? Convert.ToDouble(v[6].Value) : 1.0,
+                    RoomId = v.Length >= 8 && Guid.TryParseExact(Convert.ToString(v[7].Value), "N", out Guid rid)
+                        ? rid : Guid.Empty,
                 };
             }
             catch

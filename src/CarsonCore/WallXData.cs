@@ -34,6 +34,7 @@ namespace CarsonCore
         public const string CompMarker = "COMP";      // a placed furnishing component
         public const string RoomMarker = "ROOM";       // a room boundary polyline
         public const string RoomTagMarker = "ROOMTAG"; // a room name/area label
+        public const string FurnishMarker = "FURNISH"; // furnishing-derived fill (floor tile hatch)
 
         public const string AxisLayer = "CENTERLINE";
 
