@@ -40,6 +40,9 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCAREA` | Pick inside a room → place/refresh its **area + name/type tag** on `A-ANNO`. Re-running updates it. |
 | `CCROOMTYPE` | Pick inside a room → set its **building type + room type** from the taxonomy (written into the room's data); prints the resolved furnishing template. |
 | `CCTEMPLATE` | Dump a room type's **furnishing template** (component + placement-rule list); Enter with no type lists all templates and validates that every component resolves to a catalog entry. |
+| `CCLEVEL` | Define/edit a building **level**: index, name, FFL (real elevation), floor-to-floor height, slab thickness. FFL defaults to stacking on the level below. |
+| `CCBUILDING` | Register a level's **plan origin** (pick the base point of that floor's plan). Give typical floors the *same* origin to share one plan; distinct floors get distinct origins. |
+| `CCBUILDINGINFO` | Dump the building (each level's FFL / height / slab / soffit / origin) and map a picked plan point to its **building Z** per level. |
 | `CCFURNISH` | **Auto-furnish a room.** Pick inside a room → (confirm/assign type) → the solver places the template's furniture so everything fits **inside** and nothing overlaps walls / columns / stairs / door-swings / other furniture; counters run along walls and kitchen/bath get **floor tile hatch**; TV/mirror are **wall-mounted**. Shows a faded **ghost preview** — `Next` cycles alternate arrangements, `Accept` commits, `Cancel`/Esc draws nothing — and reports anything that didn't fit. |
 | *(rooms auto-update)* | When a bounding wall moves, each room **re-traces its boundary** and the area/tag update (via the heal cycle). |
 | *(CCSWAP / double-click a component)* | Property editor with a **live plan preview** of the selected variant — switch between catalog variants (**learned preset ↔ procedural**) and edit **rotation** + **size %**; regenerated in place. |
@@ -129,6 +132,19 @@ returned as **skipped** (never overlapped); `Next` cycles deterministic alternat
 command gathers obstacles, previews the result as faded **transient ghost** geometry, and on Accept
 commits real components (reusing the Stage-8 builder) + a floor **tile hatch** for wet rooms.
 
+## Building / Levels model (Stage 12A)
+
+The multi-floor foundation for sections/elevations. A **Building** is an ordered list of **Levels**
+`{ index, name, FFL, floor-to-floor height, slab thickness, planOrigin }`, persisted in
+`CARSON_BUILDING` (survives save/reload). Floor plans are drawn **separately**; each level records
+where its plan sits (`planOrigin`), so a single cut line drawn in one reference plan can be mapped
+into every level's plan and stacked by FFL into one combined section (Stage 12C).
+
+`BuildingModel` provides the transforms: `PlanToFootprint` / `FootprintToPlan` (shared building
+footprint), `PlanToBuilding` (footprint XY at the level's real Z), and `MapCutToLevel` (propagate a
+point from the reference plan into any level's plan). Distinct floors point to different plans;
+several levels may share one plan (typical-floor instancing) by reusing a `planOrigin`.
+
 ## Reactive walls
 
 The **centerline polyline is the editable master** (on the `CENTERLINE` layer, carrying
@@ -182,7 +198,9 @@ carson_2/
    ├─ RoomCommands.cs          # CCROOM / CCAREA / CCROOMTYPE / CCTEMPLATE
    ├─ FurnishGeometry.cs       # pure Vec2 + Geo2 (SAT overlap, containment) — standalone-testable
    ├─ FurnishingSolver.cs      # deterministic place/anti-collision solver (pure)
-   └─ FurnishCommands.cs       # CCFURNISH: obstacles + solve + transient ghost + commit + tile
+   ├─ FurnishCommands.cs       # CCFURNISH: obstacles + solve + transient ghost + commit + tile
+   ├─ BuildingModel.cs         # Levels + CARSON_BUILDING store + plan↔building transforms (12A)
+   └─ BuildingCommands.cs      # CCLEVEL / CCBUILDING / CCBUILDINGINFO
 ```
 
 ## Build
