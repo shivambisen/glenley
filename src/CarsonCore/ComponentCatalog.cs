@@ -42,6 +42,13 @@ namespace CarsonCore
             // ---- storage / work ----
             Reg("wardrobe", "Wardrobe", 1200, 600, PlacementHint.AgainstWall, Furn, Wardrobe);
             Reg("desk", "Desk", 1400, 700, PlacementHint.AgainstWall, Furn, Desk);
+            Reg("bedside-table", "Bedside table", 450, 400, PlacementHint.AgainstWall, Furn,
+                p => { p.Outline(); p.InsetRect(60); });
+            Reg("console", "Console table", 1200, 350, PlacementHint.AgainstWall, Furn,
+                p => { p.Outline(); p.Line(-p.HW, 0, p.HW, 0); });
+            Reg("mirror", "Mirror", 600, 40, PlacementHint.WallMounted, Furn,
+                p => { p.Outline(); p.Line(-p.HW, -p.HD, p.HW, p.HD); });
+            Reg("plant", "Plant", 600, 600, PlacementHint.Free, Furn, Plant);
 
             // ---- plumbing fixtures ----
             Reg("wc", "WC / toilet", 400, 680, PlacementHint.AgainstWall, Fixt, Wc);
@@ -186,6 +193,18 @@ namespace CarsonCore
                 (-bx * 0.6, by), (-bx, by * 0.6));
             p.Line(-bx, by * 0.15, bx, by * 0.15);             // windshield
             p.Line(-bx, -by * 0.45, bx, -by * 0.45);           // rear screen
+        }
+
+        private static void Plant(ComponentPen p)
+        {
+            double r = Math.Min(p.HW, p.HD);
+            p.Circle(0, 0, r);
+            p.Circle(0, 0, r * 0.45);
+            for (int i = 0; i < 8; i++)
+            {
+                double a = i * Math.PI / 4;
+                p.Line(r * 0.45 * Math.Cos(a), r * 0.45 * Math.Sin(a), r * Math.Cos(a), r * Math.Sin(a));
+            }
         }
 
         private static void SolarPanel(ComponentPen p)

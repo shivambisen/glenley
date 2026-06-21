@@ -38,6 +38,8 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCCOMPONENTS` | List every component role, its procedural footprint + placement hint, and whether a learned preset is routed to it (★). |
 | `CCROOM` | Pick a point inside an enclosed space → traces the closed loop of CC walls around it → creates a **Room** (boundary polygon on `A-AREA`, optional name + type, and the openings on its boundary). |
 | `CCAREA` | Pick inside a room → place/refresh its **area + name/type tag** on `A-ANNO`. Re-running updates it. |
+| `CCROOMTYPE` | Pick inside a room → set its **building type + room type** from the taxonomy (written into the room's data); prints the resolved furnishing template. |
+| `CCTEMPLATE` | Dump a room type's **furnishing template** (component + placement-rule list); Enter with no type lists all templates and validates that every component resolves to a catalog entry. |
 | *(rooms auto-update)* | When a bounding wall moves, each room **re-traces its boundary** and the area/tag update (via the heal cycle). |
 | *(CCSWAP / double-click a component)* | Property editor with a **live plan preview** of the selected variant — switch between catalog variants (**learned preset ↔ procedural**) and edit **rotation** + **size %**; regenerated in place. |
 
@@ -100,6 +102,20 @@ the container the furnishing engine (Stage 11) will fill.
 - **Reactive:** the heal cycle re-traces every room from its stored seed and redraws the boundary +
   tag, so moving a bounding wall updates the room — boundary, area and boundary-door list all follow.
 
+### Taxonomy + furnishing templates (Stage 10)
+
+`RoomTaxonomy` is the building-type → room-type registry plus the shared common-spaces set
+(residential / hotel / hospital / office / gym / retail / education / parking, + toilet, kitchen,
+conference, waiting, ICU, parking-lot, solar-grid…). Adding a type = adding a registry entry.
+
+`FurnishingTemplates` holds a **per-room-type recipe** as pure data: an ordered list of
+(Stage-8 component role + `PlacementRule` from the §3 vocabulary — AgainstWall / Corner / Centered /
+WallMounted / CounterRun / GridUnit / Perimeter / Free — + priority, count, clearance, face-into,
+tile-hatch), under one of two strategies (**template arrangement** or **grid/array**). Authored:
+toilet, kitchen, bedroom, master-bed, living, dining, conference, ICU, waiting, workstations,
+parking-lot, solar-grid. Every role is validated against the catalog. The arrangement engine that
+consumes these is Stage 11.
+
 ## Reactive walls
 
 The **centerline polyline is the editable master** (on the `CENTERLINE` layer, carrying
@@ -146,9 +162,11 @@ carson_2/
    ├─ PresetAutoRouter.cs      # name-based library auto-classifier + batch import
    ├─ ComponentPreview.cs      # PreviewPen + GDI plan-preview for the component editor
    ├─ ComponentCommands.cs     # CCPLACE / CCPRESETIMPORT / CCLIBIMPORT / CCCOMPONENTS / swap
-   ├─ RoomData.cs              # RoomRecord + CARSON_ROOMS store + RoomTypes stub + polygon math
+   ├─ RoomData.cs              # RoomRecord + CARSON_ROOMS store + polygon math
    ├─ RoomBuilder.cs           # boundary trace + draw + boundary doors + reactive refresh
-   └─ RoomCommands.cs          # CCROOM / CCAREA
+   ├─ RoomTaxonomy.cs          # building→room-type taxonomy + common spaces (Stage 10)
+   ├─ FurnishingTemplates.cs   # per-room-type component + placement-rule recipes (Stage 10)
+   └─ RoomCommands.cs          # CCROOM / CCAREA / CCROOMTYPE / CCTEMPLATE
 ```
 
 ## Build

@@ -27,15 +27,8 @@ namespace CarsonCore
             ("other", "Other"),
         };
 
-        public static string Display(string key)
-        {
-            if (string.IsNullOrEmpty(key))
-                return "";
-            foreach ((string k, string d) in Stub)
-                if (string.Equals(k, key, StringComparison.OrdinalIgnoreCase))
-                    return d;
-            return key;
-        }
+        /// <summary>Resolve any room-type key to its label via the full Stage-10 taxonomy.</summary>
+        public static string Display(string key) => RoomTaxonomy.Display(key);
     }
 
     /// <summary>Polygon helpers over a boundary (XY plane, mm).</summary>
@@ -128,7 +121,8 @@ namespace CarsonCore
     {
         public Guid Id;
         public string Name = "";
-        public string Type = "";                 // RoomTypes key
+        public string Building = "";             // RoomTaxonomy building key
+        public string Type = "";                 // RoomTypes / RoomTaxonomy room-type key
         public Point3d Seed;                     // pick point for re-detection
         public List<Point3d> Boundary = new List<Point3d>();
         public List<Guid> Doors = new List<Guid>();
@@ -173,6 +167,7 @@ namespace CarsonCore
             rb.Add(new TypedValue((int)DxfCode.Int32, r.Doors.Count));
             foreach (Guid d in r.Doors)
                 rb.Add(new TypedValue((int)DxfCode.Text, d.ToString("N")));
+            rb.Add(new TypedValue((int)DxfCode.Text, r.Building ?? "")); // appended (back-compatible)
 
             var xrec = new Xrecord { Data = rb };
             dict.SetAt(r.Id.ToString("N"), xrec);
@@ -233,6 +228,8 @@ namespace CarsonCore
                     for (int k = 0; k < dn && i < v.Length; k++, i++)
                         r.Doors.Add(Guid.ParseExact(Convert.ToString(v[i].Value), "N"));
                 }
+                if (i < v.Length) // Building appended after doors (older records omit it)
+                    r.Building = Convert.ToString(v[i].Value);
                 return r;
             }
             catch
