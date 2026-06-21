@@ -43,6 +43,10 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCLEVEL` | Define/edit a building **level**: index, name, FFL (real elevation), floor-to-floor height, slab thickness. FFL defaults to stacking on the level below. |
 | `CCBUILDING` | Register a level's **plan origin** (pick the base point of that floor's plan). Give typical floors the *same* origin to share one plan; distinct floors get distinct origins. |
 | `CCBUILDINGINFO` | Dump the building (each level's FFL / height / slab / soffit / origin) and map a picked plan point to its **building Z** per level. |
+| `CCBEAM` | Draw a **beam** along a path at a level (width + depth). Dashed double-line on `S-BEAM`; stores level + depth so its bottom level is derivable. |
+| `CCSLAB` | Draw a floor **slab** boundary at a level with thickness on `S-SLAB`. |
+| `CCPLINTH` / `CCPARAPET` | Slab-like **plinth/foundation** (`S-FNDN`) and **parapet/terrace** (`S-PARAPET`) bands, each with their own level + thickness/height. |
+| `CCSTRUCTINFO` | Read back a structural object: its marker, level (name + FFL), and derived levels (beam bottom / slab soffit / parapet top). |
 | `CCFURNISH` | **Auto-furnish a room.** Pick inside a room → (confirm/assign type) → the solver places the template's furniture so everything fits **inside** and nothing overlaps walls / columns / stairs / door-swings / other furniture; counters run along walls and kitchen/bath get **floor tile hatch**; TV/mirror are **wall-mounted**. Shows a faded **ghost preview** — `Next` cycles alternate arrangements, `Accept` commits, `Cancel`/Esc draws nothing — and reports anything that didn't fit. |
 | *(rooms auto-update)* | When a bounding wall moves, each room **re-traces its boundary** and the area/tag update (via the heal cycle). |
 | *(CCSWAP / double-click a component)* | Property editor with a **live plan preview** of the selected variant — switch between catalog variants (**learned preset ↔ procedural**) and edit **rotation** + **size %**; regenerated in place. |
@@ -145,6 +149,15 @@ footprint), `PlanToBuilding` (footprint XY at the level's real Z), and `MapCutTo
 point from the reference plan into any level's plan). Distinct floors point to different plans;
 several levels may share one plan (typical-floor instancing) by reusing a `planOrigin`.
 
+### Structural objects (Stage 12B)
+
+Beams, slabs, plinth and parapet are plan entities that carry their **Z data** in `CARSON_WALL`
+XData (`marker + level index + width/depth or thickness`), so the section generator (12C) derives
+their real elevation from the Building model and the section reactor (12E) can watch them. `CCBEAM`
+draws a path (dashed edge lines on `S-BEAM`, depth → "beam bottom" = FFL + height − depth); `CCSLAB`
+a thickness'd boundary on `S-SLAB`; `CCPLINTH`/`CCPARAPET` slab-like bands on `S-FNDN`/`S-PARAPET`.
+They don't affect wall junctions, so the wall reactor ignores them.
+
 ## Reactive walls
 
 The **centerline polyline is the editable master** (on the `CENTERLINE` layer, carrying
@@ -200,7 +213,8 @@ carson_2/
    ├─ FurnishingSolver.cs      # deterministic place/anti-collision solver (pure)
    ├─ FurnishCommands.cs       # CCFURNISH: obstacles + solve + transient ghost + commit + tile
    ├─ BuildingModel.cs         # Levels + CARSON_BUILDING store + plan↔building transforms (12A)
-   └─ BuildingCommands.cs      # CCLEVEL / CCBUILDING / CCBUILDINGINFO
+   ├─ BuildingCommands.cs      # CCLEVEL / CCBUILDING / CCBUILDINGINFO
+   └─ StructuralCommands.cs    # CCBEAM / CCSLAB / CCPLINTH / CCPARAPET / CCSTRUCTINFO (12B)
 ```
 
 ## Build

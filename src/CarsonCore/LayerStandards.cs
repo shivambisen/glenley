@@ -51,6 +51,10 @@ namespace CarsonCore
             new LayerDef("A-EQPM",    5, Continuous),   // blue         – appliances / equipment
             new LayerDef("A-SITE",    3, Continuous),   // green        – car / solar (external)
             new LayerDef("A-AREA",    30, Continuous),  // orange       – room boundaries / area
+            new LayerDef("S-BEAM",    30, "HIDDEN"),    // orange dashed – beams (overhead in plan)
+            new LayerDef("S-SLAB",    8,  Continuous),  // gray         – floor slabs
+            new LayerDef("S-FNDN",    2,  Continuous),  // yellow       – plinth / foundation
+            new LayerDef("S-PARAPET", 4,  Continuous),  // cyan         – parapet / terrace
         };
 
         /// <summary>All standard layer names, in declaration order.</summary>

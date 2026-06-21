@@ -35,6 +35,10 @@ namespace CarsonCore
         public const string RoomMarker = "ROOM";       // a room boundary polyline
         public const string RoomTagMarker = "ROOMTAG"; // a room name/area label
         public const string FurnishMarker = "FURNISH"; // furnishing-derived fill (floor tile hatch)
+        public const string BeamMarker = "BEAM";       // structural beam (path master)
+        public const string SlabMarker = "SLAB";       // floor slab (boundary)
+        public const string PlinthMarker = "PLINTH";   // plinth / foundation band
+        public const string ParapetMarker = "PARAPET"; // parapet / terrace edge
 
         public const string AxisLayer = "CENTERLINE";
 
@@ -184,6 +188,53 @@ namespace CarsonCore
                 openingId = Guid.ParseExact(Convert.ToString(v[2].Value), "N");
                 if (v.Length >= 4 && v[3].Value is Point3d p)
                     center = p;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // ---- structural (beam / slab / plinth / parapet) ----
+        // [1001]app [1000]marker [1000]id [1070]levelIndex [1040]w [1040]d
+        //   beam:    w = beam width,  d = beam depth
+        //   slab:    w = slab thickness, d = 0
+        //   plinth:  w = thickness,   d = 0
+        //   parapet: w = wall thickness, d = parapet height
+        // The entity's own polyline carries the path/boundary geometry.
+
+        public static ResultBuffer StructXData(string marker, Guid id, int level, double w, double d)
+        {
+            return new ResultBuffer(
+                new TypedValue((int)DxfCode.ExtendedDataRegAppName, AppName),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, marker),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, id.ToString("N")),
+                new TypedValue((int)DxfCode.ExtendedDataInteger16, (short)level),
+                new TypedValue((int)DxfCode.ExtendedDataReal, w),
+                new TypedValue((int)DxfCode.ExtendedDataReal, d));
+        }
+
+        /// <summary>Read a structural object's marker + params. True only for the structural markers.</summary>
+        public static bool ReadStruct(Entity e, out string marker, out Guid id, out int level, out double w, out double d)
+        {
+            marker = null; id = Guid.Empty; level = 0; w = 0; d = 0;
+            ResultBuffer rb = e.GetXDataForApplication(AppName);
+            if (rb == null)
+                return false;
+            try
+            {
+                TypedValue[] v = rb.AsArray();
+                if (v.Length < 6)
+                    return false;
+                string m = Convert.ToString(v[1].Value);
+                if (m != BeamMarker && m != SlabMarker && m != PlinthMarker && m != ParapetMarker)
+                    return false;
+                marker = m;
+                id = Guid.ParseExact(Convert.ToString(v[2].Value), "N");
+                level = Convert.ToInt16(v[3].Value);
+                w = Convert.ToDouble(v[4].Value);
+                d = Convert.ToDouble(v[5].Value);
                 return true;
             }
             catch
