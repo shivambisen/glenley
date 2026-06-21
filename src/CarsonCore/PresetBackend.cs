@@ -117,7 +117,7 @@ namespace CarsonCore
         }
 
         /// <summary>Footprint (W×D) and extents centre of a block definition, in its own coords.</summary>
-        private static void Measure(Transaction tr, BlockTableRecord def, out Footprint fp, out double cx, out double cy)
+        internal static void Measure(Transaction tr, BlockTableRecord def, out Footprint fp, out double cx, out double cy)
         {
             bool any = false;
             double minX = double.MaxValue, minY = double.MaxValue, maxX = double.MinValue, maxY = double.MinValue;

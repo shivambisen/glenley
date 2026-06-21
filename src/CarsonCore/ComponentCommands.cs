@@ -133,6 +133,74 @@ namespace CarsonCore
             }
         }
 
+        // ---------- batch library import (auto-routed) ----------
+
+        [CommandMethod("CCLIBIMPORT")]
+        public void CcLibImport()
+        {
+            Editor ed = Doc.Editor;
+            EnsureCatalog();
+
+            var k = new PromptKeywordOptions("\nImport block library from [File/Current drawing]: ");
+            k.Keywords.Add("File");
+            k.Keywords.Add("Current");
+            k.Keywords.Default = "File";
+            PromptResult kr = ed.GetKeywords(k);
+            if (kr.Status != PromptStatus.OK)
+                return;
+
+            LibImportResult res;
+            try
+            {
+                if (kr.StringResult == "Current")
+                {
+                    res = Txn.Run((tr, db) => PresetAutoRouter.ImportCurrent(tr, db, dryRun: false));
+                }
+                else
+                {
+                    PromptResult pr = ed.GetString("\nPath to library .dwg/.dxf: ");
+                    if (pr.Status != PromptStatus.OK || string.IsNullOrWhiteSpace(pr.StringResult))
+                        return;
+                    res = PresetAutoRouter.ImportFromFile(Doc, pr.StringResult.Trim().Trim('"'));
+                }
+            }
+            catch (System.Exception ex)
+            {
+                ed.WriteMessage($"\nLibrary import failed: {ex.Message}" +
+                                "\n(For a .dxf, try opening it in AutoCAD and running CCLIBIMPORT → Current, or resave as .dwg.)");
+                return;
+            }
+            Report(ed, res, imported: true);
+        }
+
+        [CommandMethod("CCLIBREPORT")]
+        public void CcLibReport()
+        {
+            Editor ed = Doc.Editor;
+            EnsureCatalog();
+            LibImportResult res = Txn.Run((tr, db) => PresetAutoRouter.ImportCurrent(tr, db, dryRun: true));
+            Report(ed, res, imported: false);
+        }
+
+        private static void Report(Editor ed, LibImportResult res, bool imported)
+        {
+            ed.WriteMessage($"\n{(imported ? "Imported" : "Would import")}: {res.Registered} routed, " +
+                            $"{res.Skipped} skipped" + (res.Failed > 0 ? $", {res.Failed} failed" : "") +
+                            $" (of {res.All.Count} blocks).");
+
+            var byRole = res.All.Where(x => x.Route.Place)
+                .GroupBy(x => PresetRouting.Canonical(x.Route.Role))
+                .OrderByDescending(g => g.Count());
+            foreach (var g in byRole)
+                ed.WriteMessage($"\n  {g.Key} ({g.Count()}): {string.Join(", ", g.Select(x => x.Name))}");
+
+            var skips = res.All.Where(x => !x.Route.Place)
+                .GroupBy(x => x.Route.Reason)
+                .OrderByDescending(g => g.Count());
+            foreach (var g in skips)
+                ed.WriteMessage($"\n  — skipped {g.Count()}: {g.Key}");
+        }
+
         // ---------- listing ----------
 
         [CommandMethod("CCCOMPONENTS")]

@@ -32,7 +32,9 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCCALLOUT` | Detail callout bubble (circle + detail/sheet) with a leader, on `A-ANNO`. |
 | `CCSCHED` | **Door / window / stair schedules counted from the model** — scans the stored CC objects, groups identical types, tallies counts, and draws AutoCAD tables. **Auto-updates** as you add/edit/delete doors, windows or stairs (re-tallied in place). |
 | `CCPLACE` | Place a furnishing **component** by role (bed-double, sofa, wc, car…): resolves the role to the best catalog entry (**learned preset first, procedural fallback**), pick insertion point + rotation, draws the plan symbol on its furniture layer. |
-| `CCPRESETIMPORT` | Learn a **preset block** into the catalog — pick an existing named block *or* a `.dwg/.dxf` file → **measures its footprint** → routes it to a role. `CCPLACE`/furnishing then prefer it over the procedural symbol. |
+| `CCPRESETIMPORT` | Learn a **single preset block** into the catalog — pick an existing named block *or* a `.dwg/.dxf` file → **measures its footprint** → routes it to a role. `CCPLACE`/furnishing then prefer it over the procedural symbol. |
+| `CCLIBIMPORT` | **Batch-import a whole block library** (`File` = a `.dwg/.dxf`; `Current` = the open drawing). Every block is **auto-routed by name** to a role (sofa, wc, bed, car…), its footprint measured, and registered as a learned preset. Plan symbols only — elevations, doors, stairs and annotation are skipped (drawn by their own tools). |
+| `CCLIBREPORT` | Dry-run of the auto-router over the current drawing's blocks — prints where each block *would* route (by role) and what's skipped, **without importing**. |
 | `CCCOMPONENTS` | List every component role, its procedural footprint + placement hint, and whether a learned preset is routed to it (★). |
 | *(CCSWAP / double-click a component)* | Switch a placed component between its catalog variants — **learned preset ↔ procedural** — regenerated in place. |
 
@@ -71,6 +73,10 @@ Type Catalog** as doors/windows, registered under its generic **role** as its `F
 - **Preset-preference routing** (`PresetRouting`) — maps a generic role (with synonyms, e.g.
   `toilet`→`wc`, `couch`→`sofa`) to the best catalog entry: a **learned preset first**, the
   procedural component as fallback. Furnishing resolves every template component through this.
+- **Auto-router** (`PresetAutoRouter`) — classifies a whole block library **by name** so the user
+  hands over a 100-block DWG/DXF and the plugin decides where each block goes, skipping the views it
+  draws itself (elevations / doors / stairs). `CCLIBIMPORT` batch-imports + measures + registers;
+  `CCLIBREPORT` previews the routing without importing.
 
 A placed component is stored geometry-free in `CARSON_COMPONENTS` (role, type key, position,
 rotation, layer) and regenerated from the catalog — so a swap redraws it in place.
@@ -118,7 +124,8 @@ carson_2/
    ├─ ComponentData.cs         # ComponentRecord + CARSON_COMPONENTS store
    ├─ ComponentBuilder.cs      # draw/erase/regenerate a placed component
    ├─ PresetBackend.cs         # PresetBlockType + import/measure + persist + role routing
-   └─ ComponentCommands.cs     # CCPLACE / CCPRESETIMPORT / CCCOMPONENTS / component swap
+   ├─ PresetAutoRouter.cs      # name-based library auto-classifier + batch import
+   └─ ComponentCommands.cs     # CCPLACE / CCPRESETIMPORT / CCLIBIMPORT / CCCOMPONENTS / swap
 ```
 
 ## Build
