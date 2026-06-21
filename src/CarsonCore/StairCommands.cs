@@ -111,6 +111,17 @@ namespace CarsonCore
         {
             Editor ed = Doc.Editor;
             if (!PickStair(ed, "\nSelect a stair for its section: ", out Guid id)) return;
+
+            // Full = developed (flights unrolled in a line with landings); Cut = as-built folded
+            // dog-leg (flights stacked the way a cut through the stairwell really looks).
+            var pko = new PromptKeywordOptions("\nSection type [Full/Cut] <Full>: ") { AllowNone = true };
+            pko.Keywords.Add("Full");
+            pko.Keywords.Add("Cut");
+            pko.Keywords.Default = "Full";
+            PromptResult mr = ed.GetKeywords(pko);
+            if (mr.Status != PromptStatus.OK && mr.Status != PromptStatus.None) return;
+            bool cut = mr.Status == PromptStatus.OK && mr.StringResult == "Cut";
+
             PromptPointResult sp = ed.GetPoint("\nSection insertion point: ");
             if (sp.Status != PromptStatus.OK) return;
 
@@ -123,20 +134,25 @@ namespace CarsonCore
                 LayerStandards.EnsureLayer(tr, db, "A-DIMS");
 
                 List<Point3d> cl = StairPath.Centerline(rec.Path, rec.Width, rec.Side);
-                int landingAfter = 0;
-                if (cl.Count >= 3)
-                    landingAfter = Math.Max(1, (int)(cl[0].DistanceTo(cl[1]) / rec.Going));
-                List<StairSeg> segs = StairPath.Section(Point3d.Origin, rec.Risers, rec.Riser, rec.Going,
-                    landingAfter, rec.Width);
-                List<Point3d> fill = StairPath.SectionFill(Point3d.Origin, rec.Risers, rec.Riser, rec.Going,
-                    landingAfter, rec.Width);
+                List<int> flights = StairPath.FlightRisers(cl, rec.Risers);
+                List<StairSeg> segs = cut
+                    ? StairPath.SectionStacked(Point3d.Origin, rec.Riser, rec.Going, flights, rec.Width)
+                    : StairPath.Section(Point3d.Origin, rec.Riser, rec.Going, flights, rec.Width);
 
-                int treads = Math.Max(1, rec.Risers - 1);
-                double run = treads * rec.Going + (landingAfter > 0 ? rec.Width - rec.Going : 0);
                 double rise = rec.Risers * rec.Riser;
+                double run = StairPath.DevelopedRun(rec.Going, flights, rec.Width);
                 double th = Math.Max(2.5 * Config.AnnotationScale, 120.0);
                 double slabT = Math.Max(rec.Riser * 1.5, 150.0);
                 double fl = Math.Max(rec.Going, 400.0);
+
+                // Bounding box of the drawn profile (for label + left datum of the height dim).
+                double minX = 0, maxX = 0, maxY = rise;
+                foreach (StairSeg s in segs)
+                {
+                    minX = Math.Min(minX, Math.Min(s.A.X, s.B.X));
+                    maxX = Math.Max(maxX, Math.Max(s.A.X, s.B.X));
+                    maxY = Math.Max(maxY, Math.Max(s.A.Y, s.B.Y));
+                }
 
                 ObjectId btrId = CreateAnon(tr, db, btr =>
                 {
@@ -146,23 +162,31 @@ namespace CarsonCore
                         btr.AppendEntity(ln);
                         tr.AddNewlyCreatedDBObject(ln, true);
                     }
-                    AddText(btr, tr, new Point3d(run * 0.45, rise * 0.55, 0), th,
-                        $"Tread = {rec.Going:0}  Riser = {rec.Riser:0}");
+                    AddText(btr, tr, new Point3d((minX + maxX) * 0.5, rise * 0.55, 0), th,
+                        $"Tread = {rec.Going:0}  Riser = {rec.Riser:0}  ({flights.Count} flight" +
+                        (flights.Count == 1 ? "" : "s") + ")");
 
-                    // Auto-dimensions: total height (left) + total run (below).
+                    // Total height dim on the left; total run below (developed only — folded run is ambiguous).
                     AddSecDim(btr, tr, db,
-                        new Point3d(0, 0, 0), new Point3d(0, rise, 0),
-                        new Point3d(-fl - Math.Max(th * 3, 600), rise * 0.5, 0));
-                    AddSecDim(btr, tr, db,
-                        new Point3d(0, 0, 0), new Point3d(run, 0, 0),
-                        new Point3d(run * 0.5, -slabT - Math.Max(th * 3, 600), 0));
+                        new Point3d(minX, 0, 0), new Point3d(minX, rise, 0),
+                        new Point3d(minX - fl - Math.Max(th * 3, 600), rise * 0.5, 0));
+                    if (!cut)
+                        AddSecDim(btr, tr, db,
+                            new Point3d(0, 0, 0), new Point3d(run, 0, 0),
+                            new Point3d(run * 0.5, -slabT - Math.Max(th * 3, 600), 0));
                 });
                 InsertAt(tr, db, sp.Value, btrId, WallXData.StairSecMarker, id, Layer);
 
-                // Concrete poché in MODEL SPACE (reliable), tagged to this stair, sent behind.
-                AddSectionHatchWorld(tr, db, fill, sp.Value, Math.Max(rec.Going * 2.0, 300.0), id);
+                // Concrete poché (developed only) in MODEL SPACE, tagged to this stair, sent behind.
+                if (!cut)
+                {
+                    List<Point3d> fill = StairPath.SectionFill(Point3d.Origin, rec.Riser, rec.Going, flights, rec.Width);
+                    AddSectionHatchWorld(tr, db, fill, sp.Value, Math.Max(rec.Going * 2.0, 300.0), id);
+                }
             });
-            ed.WriteMessage("\nSection drawn (same N, R, T as the plan).");
+            ed.WriteMessage(cut
+                ? "\nCut (as-built) stair section drawn — flights folded as they stack."
+                : "\nFull (developed) stair section drawn — flights unrolled with landings.");
         }
 
         [CommandMethod("CCSTAIRNUM")]
