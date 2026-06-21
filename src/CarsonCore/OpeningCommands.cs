@@ -86,16 +86,20 @@ namespace CarsonCore
             if (!TryPick(ed, msg, out ObjectId oid))
                 return;
 
-            // Stairs swap via their own path; openings use the edit panel.
-            bool isStair = false;
+            // Stairs swap via their own path; components have their own swap; openings use the panel.
+            string kind = "opening";
             Txn.Run((tr, db) =>
             {
-                if (tr.GetObject(oid, OpenMode.ForRead) is Entity ent
-                    && WallXData.TryReadId(ent, WallXData.StairMarker, out _))
-                    isStair = true;
+                if (tr.GetObject(oid, OpenMode.ForRead) is Entity ent)
+                {
+                    if (WallXData.TryReadId(ent, WallXData.StairMarker, out _)) kind = "stair";
+                    else if (WallXData.TryReadId(ent, WallXData.CompMarker, out _)) kind = "component";
+                }
             });
-            if (isStair)
+            if (kind == "stair")
                 StairCommands.SwapStair(oid);
+            else if (kind == "component")
+                ComponentCommands.Swap(oid);
             else
                 EditObject(oid);
         }

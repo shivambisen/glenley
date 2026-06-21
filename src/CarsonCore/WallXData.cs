@@ -31,6 +31,7 @@ namespace CarsonCore
         public const string StairSecMarker = "STAIRSEC"; // stair section geometry
         public const string StairNumMarker = "STAIRNUM"; // stair step numbers
         public const string SchedMarker = "SCHED";    // a generated schedule table
+        public const string CompMarker = "COMP";      // a placed furnishing component
 
         public const string AxisLayer = "CENTERLINE";
 

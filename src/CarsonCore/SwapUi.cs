@@ -305,6 +305,8 @@ namespace CarsonCore
                 return;
             if (kind == "stair")
                 StairCommands.EditStair(oid);
+            else if (kind == "component")
+                ComponentCommands.Swap(oid);
             else
                 OpeningCommands.EditObject(oid);
         }
@@ -384,6 +386,7 @@ namespace CarsonCore
                         continue;
                     if (WallXData.TryReadSymbolId(ent, out _)) { oid = so.ObjectId; kind = "opening"; break; }
                     if (WallXData.TryReadId(ent, WallXData.StairMarker, out _)) { oid = so.ObjectId; kind = "stair"; break; }
+                    if (WallXData.TryReadId(ent, WallXData.CompMarker, out _)) { oid = so.ObjectId; kind = "component"; break; }
                 }
                 tr.Commit();
             }

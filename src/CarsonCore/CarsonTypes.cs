@@ -28,6 +28,10 @@ namespace CarsonCore
             TypeCatalog.Register(new ProceduralWindowOpening());
 
             // Stairs are path-based (freehand flights); see StairPath / StairCommands.
+
+            // Furniture / fixture components (Stage 8). Family == generic role; learned presets
+            // register into the same families via the preset backend.
+            ComponentCatalog.RegisterAll();
         }
     }
 }

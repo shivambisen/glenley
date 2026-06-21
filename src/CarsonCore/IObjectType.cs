@@ -100,6 +100,9 @@ namespace CarsonCore
                 : Array.Empty<IObjectType>();
         }
 
+        /// <summary>All registered family keys (door, window, and every component role).</summary>
+        public static IEnumerable<string> Families() => ByFamily.Keys;
+
         public static IObjectType Get(string family, string key)
         {
             if (ByFamily.TryGetValue(family, out List<IObjectType> list))

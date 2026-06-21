@@ -31,6 +31,10 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCTAG` | Leader + text on `A-ANNO`. |
 | `CCCALLOUT` | Detail callout bubble (circle + detail/sheet) with a leader, on `A-ANNO`. |
 | `CCSCHED` | **Door / window / stair schedules counted from the model** — scans the stored CC objects, groups identical types, tallies counts, and draws AutoCAD tables. **Auto-updates** as you add/edit/delete doors, windows or stairs (re-tallied in place). |
+| `CCPLACE` | Place a furnishing **component** by role (bed-double, sofa, wc, car…): resolves the role to the best catalog entry (**learned preset first, procedural fallback**), pick insertion point + rotation, draws the plan symbol on its furniture layer. |
+| `CCPRESETIMPORT` | Learn a **preset block** into the catalog — pick an existing named block *or* a `.dwg/.dxf` file → **measures its footprint** → routes it to a role. `CCPLACE`/furnishing then prefer it over the procedural symbol. |
+| `CCCOMPONENTS` | List every component role, its procedural footprint + placement hint, and whether a learned preset is routed to it (★). |
+| *(CCSWAP / double-click a component)* | Switch a placed component between its catalog variants — **learned preset ↔ procedural** — regenerated in place. |
 
 ## Doors & windows (procedural types + swap)
 
@@ -46,6 +50,30 @@ from its host (so it **follows the wall** when the wall moves), **subtracts its 
 wall region (the break), and redraws the chosen type's symbol (tagged so a pick resolves back to the
 record). Every repair-aware edit just mutates the record and re-heals, which keeps wall + symbol
 consistent.
+
+## Components & preset blocks (Stage 8)
+
+The furniture / fixture library the furnishing engine (Stage 11) draws from. Every component — a
+procedural symbol *or* a learned preset block — is an `IComponentType : IObjectType` in the **same
+Type Catalog** as doors/windows, registered under its generic **role** as its `Family` (`wc`,
+`bed-double`, `sofa`, `car`…). So a role's procedural symbol and any preset blocks form one
+**swap group**, and `CCSWAP` / double-click switches between them with no new plumbing.
+
+- **Procedural components** (`ComponentCatalog`) — bed (single/double/king), sofa, coffee/dining/
+  conference table, chair, wardrobe, desk, WC, washbasin, shower, bathtub, kitchen base/overhead,
+  sink, hob, fridge, TV, car (parking stall), solar panel. Each declares a real-world
+  **footprint** (for collision) and a **placement hint** (`AgainstWall` / `Corner` / `Centered` /
+  `WallMounted` / `GridUnit` / `Free`) for the arrangement engine, and draws its plan symbol in a
+  local frame inside an anonymous block placed with rotation.
+- **Learned-preset backend** (`PresetBackend`) — `PresetBlockType` draws by inserting an imported
+  DWG/DXF block; the importer **measures the block's extents** so it has a footprint like any
+  component. Presets persist in a `CARSON_PRESETS` dictionary and re-register on reopening.
+- **Preset-preference routing** (`PresetRouting`) — maps a generic role (with synonyms, e.g.
+  `toilet`→`wc`, `couch`→`sofa`) to the best catalog entry: a **learned preset first**, the
+  procedural component as fallback. Furnishing resolves every template component through this.
+
+A placed component is stored geometry-free in `CARSON_COMPONENTS` (role, type key, position,
+rotation, layer) and regenerated from the catalog — so a swap redraws it in place.
 
 ## Reactive walls
 
@@ -83,7 +111,14 @@ carson_2/
    ├─ WallReactor.cs           # auto-heal reactor (modified/erased + Idle, guarded)
    ├─ WallCommands.cs          # CCWALL / CCWALLINFO / CCWALLHEAL / CCWALLEXPLODE
    ├─ Columns.cs               # CCCOL + column XData
-   └─ Grid.cs                  # CCGRID
+   ├─ Grid.cs                  # CCGRID
+   ├─ IObjectType.cs           # IObjectType + TypeCatalog (door/window/stair/component types)
+   ├─ Components.cs            # IComponentType + footprint/hint + ComponentPen + ProceduralComponent
+   ├─ ComponentCatalog.cs      # procedural furniture/fixture library (registrations)
+   ├─ ComponentData.cs         # ComponentRecord + CARSON_COMPONENTS store
+   ├─ ComponentBuilder.cs      # draw/erase/regenerate a placed component
+   ├─ PresetBackend.cs         # PresetBlockType + import/measure + persist + role routing
+   └─ ComponentCommands.cs     # CCPLACE / CCPRESETIMPORT / CCCOMPONENTS / component swap
 ```
 
 ## Build

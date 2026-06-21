@@ -1,0 +1,274 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using Autodesk.AutoCAD.ApplicationServices;
+using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.EditorInput;
+using Autodesk.AutoCAD.Geometry;
+using Autodesk.AutoCAD.Runtime;
+
+[assembly: CommandClass(typeof(CarsonCore.ComponentCommands))]
+
+namespace CarsonCore
+{
+    /// <summary>
+    /// Places furnishing components from the Type Catalog and imports learned-preset blocks into it.
+    /// A component resolves through preset-preference routing (learned preset first, procedural
+    /// fallback), is drawn from the catalog, and can be swapped between variants via CCSWAP.
+    /// </summary>
+    public class ComponentCommands
+    {
+        private static Document Doc => Application.DocumentManager.MdiActiveDocument;
+        private static string lastRole = "bed-double";
+
+        // ---------- placement ----------
+
+        [CommandMethod("CCPLACE")]
+        public void CcPlace()
+        {
+            Editor ed = Doc.Editor;
+            EnsureCatalog();
+
+            PromptResult role = ed.GetString($"\nComponent role <{lastRole}> (e.g. bed-double, sofa, wc, car): ");
+            if (role.Status != PromptStatus.OK)
+                return;
+            string roleStr = string.IsNullOrWhiteSpace(role.StringResult) ? lastRole : role.StringResult.Trim();
+
+            IComponentType type = PresetRouting.Resolve(roleStr);
+            if (type == null)
+            {
+                ed.WriteMessage($"\nNo component for role '{roleStr}'. Known roles: {string.Join(", ", PresetRouting.AllRoles())}");
+                return;
+            }
+            lastRole = type.Family;
+
+            PromptPointResult pp = ed.GetPoint($"\nInsertion point for {type.Display}: ");
+            if (pp.Status != PromptStatus.OK)
+                return;
+
+            var ao = new PromptAngleOptions("\nRotation <0>: ")
+            { UseBasePoint = true, BasePoint = pp.Value, DefaultValue = 0.0, UseDefaultValue = true };
+            PromptDoubleResult ar = ed.GetAngle(ao);
+            double rot = ar.Status == PromptStatus.OK ? ar.Value : 0.0;
+
+            var rec = new ComponentRecord
+            {
+                Id = Guid.NewGuid(),
+                Family = type.Family,
+                TypeKey = type.Key,
+                Position = pp.Value,
+                Rotation = rot,
+                Layer = type.FurnitureLayer,
+            };
+            Txn.Run((tr, db) =>
+            {
+                ComponentStore.Save(tr, db, rec);
+                ComponentBuilder.Draw(tr, db, rec);
+            });
+            ed.WriteMessage($"\nPlaced {type.Family} ({(type.IsPreset ? "preset block" : "procedural")}): " +
+                            $"{type.Display}, {type.Footprint.Width:0}×{type.Footprint.Depth:0} on {type.FurnitureLayer}.");
+        }
+
+        // ---------- preset import ----------
+
+        [CommandMethod("CCPRESETIMPORT")]
+        public void CcPresetImport()
+        {
+            Editor ed = Doc.Editor;
+            EnsureCatalog();
+
+            var src = new PromptKeywordOptions("\nLearn preset from [Existing block/File]: ");
+            src.Keywords.Add("Existing");
+            src.Keywords.Add("File");
+            src.Keywords.Default = "Existing";
+            PromptResult sr = ed.GetKeywords(src);
+            if (sr.Status != PromptStatus.OK)
+                return;
+            bool fromFile = sr.StringResult == "File";
+
+            ObjectId brId = ObjectId.Null;
+            string path = null;
+            if (fromFile)
+            {
+                PromptResult pr = ed.GetString("\nPath to .dwg/.dxf block file: ");
+                if (pr.Status != PromptStatus.OK || string.IsNullOrWhiteSpace(pr.StringResult))
+                    return;
+                path = pr.StringResult.Trim().Trim('"');
+            }
+            else
+            {
+                var peo = new PromptEntityOptions("\nPick the block to learn: ");
+                peo.SetRejectMessage("\nMust be a block reference.");
+                peo.AddAllowedClass(typeof(BlockReference), exactMatch: false);
+                PromptEntityResult per = ed.GetEntity(peo);
+                if (per.Status != PromptStatus.OK)
+                    return;
+                brId = per.ObjectId;
+            }
+
+            PromptResult roleP = ed.GetString("\nRoute to role (e.g. wc, sofa, bed-double, car): ");
+            if (roleP.Status != PromptStatus.OK || string.IsNullOrWhiteSpace(roleP.StringResult))
+                return;
+            string role = roleP.StringResult.Trim();
+
+            PlacementHint hint = PromptHint(ed);
+            string layer = PromptLayer(ed);
+
+            try
+            {
+                Txn.Run((tr, db) =>
+                {
+                    LayerStandards.EnsureLayer(tr, db, layer);
+                    PresetBlockType t = fromFile
+                        ? PresetImporter.ImportFromFile(tr, db, path, role, hint, layer)
+                        : PresetImporter.LearnFromBlockRef(tr, db, brId, role, hint, layer);
+                    ed.WriteMessage($"\nLearned '{t.BlockName}' → role '{t.Role}': " +
+                                    $"{t.Footprint.Width:0}×{t.Footprint.Depth:0} on {layer}. " +
+                                    $"CCPLACE {t.Role} now uses it (procedural as fallback).");
+                });
+            }
+            catch (System.Exception ex)
+            {
+                ed.WriteMessage($"\nImport failed: {ex.Message}");
+            }
+        }
+
+        // ---------- listing ----------
+
+        [CommandMethod("CCCOMPONENTS")]
+        public void CcComponents()
+        {
+            Editor ed = Doc.Editor;
+            EnsureCatalog();
+            List<string> roles = PresetRouting.AllRoles();
+            ed.WriteMessage($"\n{roles.Count} component roles (★ = has learned preset):");
+            foreach (string role in roles)
+            {
+                var entries = TypeCatalog.ForFamily(role).OfType<IComponentType>().ToList();
+                bool preset = entries.Any(t => t.IsPreset);
+                IComponentType proc = entries.FirstOrDefault(t => !t.IsPreset);
+                string fp = proc != null ? $"{proc.Footprint.Width:0}×{proc.Footprint.Depth:0}" : "—";
+                ed.WriteMessage($"\n  {(preset ? "★" : " ")} {role}  ({fp}, {(proc?.Hint.ToString() ?? "")})");
+            }
+        }
+
+        // ---------- swap (called by CCSWAP / double-click / right-click) ----------
+
+        /// <summary>Swap a placed component between its catalog variants (procedural ↔ presets).</summary>
+        public static void Swap(ObjectId oid)
+        {
+            Editor ed = Doc.Editor;
+            EnsureCatalog();
+
+            ComponentRecord rec = null;
+            Txn.Run((tr, db) =>
+            {
+                if (tr.GetObject(oid, OpenMode.ForRead) is Entity ent
+                    && WallXData.TryReadId(ent, WallXData.CompMarker, out Guid id))
+                {
+                    rec = ComponentStore.Load(tr, db, id);
+                    // Respect a manual move/rotate of the block before regenerating.
+                    if (rec != null && ent is BlockReference br)
+                    {
+                        rec.Position = br.Position;
+                        rec.Rotation = br.Rotation;
+                    }
+                }
+            });
+            if (rec == null)
+            {
+                ed.WriteMessage("\nNot a Carson component.");
+                return;
+            }
+
+            var types = TypeCatalog.ForFamily(rec.Family).OfType<IComponentType>().ToList();
+            if (types.Count < 2)
+            {
+                ed.WriteMessage($"\nOnly one '{rec.Family}' type available (import a preset with CCPRESETIMPORT to swap).");
+                return;
+            }
+
+            string key;
+            try { key = SwapUi.ChooseType(rec.Family, rec.TypeKey); }
+            catch { key = PromptComponentType(ed, rec.Family, rec.TypeKey); }
+            if (string.IsNullOrEmpty(key) || string.Equals(key, rec.TypeKey, StringComparison.OrdinalIgnoreCase))
+                return;
+
+            rec.TypeKey = key;
+            IComponentType nt = TypeCatalog.Get(rec.Family, key) as IComponentType;
+            if (nt != null)
+                rec.Layer = nt.FurnitureLayer;
+            Txn.Run((tr, db) =>
+            {
+                ComponentStore.Save(tr, db, rec);
+                ComponentBuilder.Regenerate(tr, db, rec);
+            });
+            ed.WriteMessage($"\nSwapped to {nt?.Display ?? key}.");
+        }
+
+        // ---------- helpers ----------
+
+        private static void EnsureCatalog()
+        {
+            CarsonTypes.RegisterAll();
+            try { Txn.Run((tr, db) => PresetStore.ReloadInto(tr, db)); }
+            catch { /* no presets yet / no doc */ }
+        }
+
+        private static PlacementHint PromptHint(Editor ed)
+        {
+            var pko = new PromptKeywordOptions("\nPlacement hint: ");
+            foreach (string n in Enum.GetNames(typeof(PlacementHint)))
+                pko.Keywords.Add(n);
+            pko.Keywords.Default = PlacementHint.Free.ToString();
+            PromptResult r = ed.GetKeywords(pko);
+            return r.Status == PromptStatus.OK && Enum.TryParse(r.StringResult, out PlacementHint h)
+                ? h : PlacementHint.Free;
+        }
+
+        private static string PromptLayer(Editor ed)
+        {
+            var pko = new PromptKeywordOptions($"\nFurniture layer [Furniture/Fixtures/Equipment/Site]: ");
+            pko.Keywords.Add("Furniture");
+            pko.Keywords.Add("Fixtures");
+            pko.Keywords.Add("Equipment");
+            pko.Keywords.Add("Site");
+            pko.Keywords.Default = "Furniture";
+            PromptResult r = ed.GetKeywords(pko);
+            if (r.Status != PromptStatus.OK)
+                return ComponentCatalog.Furn;
+            switch (r.StringResult)
+            {
+                case "Fixtures": return ComponentCatalog.Fixt;
+                case "Equipment": return ComponentCatalog.Eqpm;
+                case "Site": return ComponentCatalog.Site;
+                default: return ComponentCatalog.Furn;
+            }
+        }
+
+        /// <summary>Command-line component-type chooser (headless fallback for the dialog).</summary>
+        private static string PromptComponentType(Editor ed, string family, string current)
+        {
+            var types = TypeCatalog.ForFamily(family).OfType<IComponentType>().ToList();
+            if (types.Count == 0)
+                return current;
+            var pko = new PromptKeywordOptions($"\n{family} variant: ");
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (IComponentType t in types)
+            {
+                string kw = t.IsPreset ? "Preset_" + Sanitize(t.Key) : "Procedural";
+                if (!map.ContainsKey(kw)) { map[kw] = t.Key; pko.Keywords.Add(kw); }
+            }
+            PromptResult r = ed.GetKeywords(pko);
+            return r.Status == PromptStatus.OK && map.TryGetValue(r.StringResult, out string key) ? key : current;
+        }
+
+        private static string Sanitize(string s)
+        {
+            var sb = new System.Text.StringBuilder();
+            foreach (char c in s)
+                sb.Append(char.IsLetterOrDigit(c) ? c : '_');
+            return sb.ToString();
+        }
+    }
+}

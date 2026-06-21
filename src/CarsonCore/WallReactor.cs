@@ -29,6 +29,7 @@ namespace CarsonCore
         // Openings / stairs the user erased (Delete key) — records removed on the next idle.
         private static readonly HashSet<Guid> pendingDeletes = new HashSet<Guid>();
         private static readonly HashSet<Guid> pendingStairDeletes = new HashSet<Guid>();
+        private static readonly HashSet<Guid> pendingComponentDeletes = new HashSet<Guid>();
 
         /// <summary>True while a heal is in progress; events are ignored during this window.</summary>
         public static bool Suspended => suspendDepth > 0;
@@ -153,7 +154,9 @@ namespace CarsonCore
                 return;
             try
             {
-                if (WallXData.IsOurs(e.DBObject)) // react ONLY to our walls/columns
+                // React ONLY to our walls/columns/openings — a moved furnishing component
+                // doesn't affect wall junctions, so don't trigger a heal for it.
+                if (e.DBObject is Entity ent && WallXData.IsOurs(ent) && WallXData.Marker(ent) != WallXData.CompMarker)
                     Mark();
             }
             catch { /* never throw out of an event handler */ }
@@ -167,11 +170,14 @@ namespace CarsonCore
             {
                 if (!e.Erased || !(e.DBObject is Entity ent) || !WallXData.IsOurs(ent))
                     return;
-                // Delete key on a door/window symbol -> delete the opening; on a stair -> the stair.
+                // Delete key on a door/window symbol -> delete the opening; on a stair -> the stair;
+                // on a component -> its record.
                 if (WallXData.TryReadSymbolId(ent, out Guid openingId))
                     pendingDeletes.Add(openingId);
                 else if (WallXData.TryReadId(ent, WallXData.StairMarker, out Guid stairId))
                     pendingStairDeletes.Add(stairId);
+                else if (WallXData.TryReadId(ent, WallXData.CompMarker, out Guid compId))
+                    pendingComponentDeletes.Add(compId);
                 Mark();
             }
             catch { /* never throw out of an event handler */ }
@@ -197,7 +203,8 @@ namespace CarsonCore
             try { Application.Idle -= OnIdle; } catch { }
             idleHooked = false;
 
-            bool hasDeletes = pendingDeletes.Count > 0 || pendingStairDeletes.Count > 0;
+            bool hasDeletes = pendingDeletes.Count > 0 || pendingStairDeletes.Count > 0
+                              || pendingComponentDeletes.Count > 0;
             if (!dirty && !hasDeletes)
                 return;
             dirty = false;
@@ -206,14 +213,17 @@ namespace CarsonCore
             {
                 var ops = new List<Guid>(pendingDeletes);
                 var stairs = new List<Guid>(pendingStairDeletes);
+                var comps = new List<Guid>(pendingComponentDeletes);
                 pendingDeletes.Clear();
                 pendingStairDeletes.Clear();
+                pendingComponentDeletes.Clear();
                 try
                 {
                     Txn.Run((tr, db) =>
                     {
                         foreach (Guid id in ops) OpeningStore.Remove(tr, db, id);
                         foreach (Guid id in stairs) StairStore.Remove(tr, db, id);
+                        foreach (Guid id in comps) ComponentStore.Remove(tr, db, id);
                     });
                 }
                 catch { }

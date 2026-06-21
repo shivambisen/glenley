@@ -46,6 +46,10 @@ namespace CarsonCore
             new LayerDef("AXIS",      1, "CENTER"),     // red dash-dot – structural grid / axes
             new LayerDef("CENTERLINE", 8, "CENTER"),    // gray dash-dot – wall centerlines
             new LayerDef("COLS",      6, Continuous),   // magenta      – structural columns
+            new LayerDef("A-FURN",    3, Continuous),   // green        – furniture
+            new LayerDef("A-FLOR-FIXT", 4, Continuous), // cyan         – plumbing fixtures
+            new LayerDef("A-EQPM",    5, Continuous),   // blue         – appliances / equipment
+            new LayerDef("A-SITE",    3, Continuous),   // green        – car / solar (external)
         };
 
         /// <summary>All standard layer names, in declaration order.</summary>
