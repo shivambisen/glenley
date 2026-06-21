@@ -122,6 +122,18 @@ namespace CarsonCore
             if (mr.Status != PromptStatus.OK && mr.Status != PromptStatus.None) return;
             bool cut = mr.Status == PromptStatus.OK && mr.StringResult == "Cut";
 
+            // For a cut, the user draws the section line ON THE PLAN; only flights it crosses are cut.
+            Point3d cutA = Point3d.Origin, cutB = Point3d.Origin;
+            if (cut)
+            {
+                PromptPointResult ca = ed.GetPoint("\nSection (cut) line — first point on the stair plan: ");
+                if (ca.Status != PromptStatus.OK) return;
+                PromptPointResult cb = ed.GetPoint(new PromptPointOptions("\nSection line — second point: ")
+                { UseBasePoint = true, BasePoint = ca.Value });
+                if (cb.Status != PromptStatus.OK) return;
+                cutA = ca.Value; cutB = cb.Value;
+            }
+
             PromptPointResult sp = ed.GetPoint("\nSection insertion point: ");
             if (sp.Status != PromptStatus.OK) return;
 
@@ -136,8 +148,13 @@ namespace CarsonCore
                 List<Point3d> cl = StairPath.Centerline(rec.Path, rec.Width, rec.Side);
                 List<int> flights = StairPath.FlightRisers(cl, rec.Risers);
                 List<StairSeg> segs = cut
-                    ? StairPath.SectionStacked(Point3d.Origin, rec.Riser, rec.Going, flights, rec.Width)
+                    ? StairPath.CutSection(Point3d.Origin, cutA, cutB, cl, flights, rec.Riser, rec.Going, rec.Width)
                     : StairPath.Section(Point3d.Origin, rec.Riser, rec.Going, flights, rec.Width);
+                if (cut && segs.Count == 0)
+                {
+                    ed.WriteMessage("\nThe section line doesn't cross the stair — draw it through a flight.");
+                    return;
+                }
 
                 double rise = rec.Risers * rec.Riser;
                 double run = StairPath.DevelopedRun(rec.Going, flights, rec.Width);

@@ -295,47 +295,70 @@ namespace CarsonCore
         }
 
         /// <summary>
-        /// As-built (CUT) section: the flights FOLDED in alternating directions like the real
-        /// dog-leg — flight 1 ascends one way to the half-landing, flight 2 ascends back the other
-        /// way above it, etc. Simple stepped line (no concrete poché) so the U reads clearly.
+        /// CUT section along a user-drawn cut line: only the flights the cut line actually passes
+        /// through are sectioned, each drawn as a stepped profile at its REAL height (stacked by the
+        /// risers below it) and at its true position projected onto the cut. Flights the line misses
+        /// are not drawn. A cut down a dog-leg's well shows both flights at their two heights.
+        /// Section coords from <paramref name="origin"/>: X = distance along the cut, Y = height.
         /// </summary>
-        public static List<StairSeg> SectionStacked(Point3d origin, double riser, double going,
-                                                    IList<int> flightRisers, double landingLen)
+        public static List<StairSeg> CutSection(Point3d origin, Point3d cutA, Point3d cutB,
+            IList<Point3d> centerline, IList<int> flightRisers, double riser, double going, double width)
         {
             var segs = new List<StairSeg>();
-            double x = 0, y = 0;
-            int dir = 1;
-            Point3d prev = origin;
-            for (int f = 0; f < flightRisers.Count; f++)
+            if (centerline == null || centerline.Count < 2)
+                return segs;
+            Vec2 a = V(cutA), b = V(cutB), u = (b - a).Unit;
+            if (u.Length < 1e-9)
+                return segs;
+            double Along(Vec2 p) => (p - a).Dot(u);
+
+            int flights = Math.Min(flightRisers.Count, centerline.Count - 1);
+            int before = 0; // risers in flights below this one
+            for (int f = 0; f < flights; f++)
             {
                 int k = flightRisers[f];
-                for (int r = 1; r <= k; r++)
+                Vec2 sA = V(centerline[f]), sB = V(centerline[f + 1]);
+                Vec2 dir = (sB - sA).Unit, perp = dir.Perp;
+                var rect = new List<Vec2>
                 {
-                    y += riser;
-                    var riserTop = new Point3d(origin.X + x, origin.Y + y, 0);
-                    segs.Add(new StairSeg(prev, riserTop));
-                    prev = riserTop;
-                    bool finalTop = f == flightRisers.Count - 1 && r == k;
-                    if (finalTop) continue;
-                    if (r < k)
+                    sA + perp * (width / 2), sB + perp * (width / 2),
+                    sB - perp * (width / 2), sA - perp * (width / 2),
+                };
+                if (CutCrosses(a, b, rect))
+                {
+                    double z = before * riser;
+                    double prevAlong = Along(sA);
+                    Point3d prev = new Point3d(origin.X + prevAlong, origin.Y + z, 0);
+                    Point3d basePt = prev;
+                    for (int j = 1; j <= k; j++)
                     {
-                        x += dir * going;
-                        var treadEnd = new Point3d(origin.X + x, origin.Y + y, 0);
+                        z += riser;
+                        var riserTop = new Point3d(origin.X + prevAlong, origin.Y + z, 0);
+                        segs.Add(new StairSeg(prev, riserTop));
+                        double along = Along(sA + dir * (j * going));
+                        var treadEnd = new Point3d(origin.X + along, origin.Y + z, 0);
                         segs.Add(new StairSeg(riserTop, treadEnd));
                         prev = treadEnd;
+                        prevAlong = along;
                     }
-                    else // last riser of a flight: half-landing, then fold the next flight back
-                    {
-                        x += dir * landingLen;
-                        var landEnd = new Point3d(origin.X + x, origin.Y + y, 0);
-                        segs.Add(new StairSeg(riserTop, landEnd));
-                        prev = landEnd;
-                        dir = -dir;
-                    }
+                    segs.Add(new StairSeg(basePt, prev)); // soffit diagonal of this flight
                 }
+                before += k;
             }
             return segs;
         }
+
+        private static bool CutCrosses(Vec2 a, Vec2 b, List<Vec2> rect)
+        {
+            if (Geo2.PointInPoly(rect, a) || Geo2.PointInPoly(rect, b))
+                return true;
+            for (int i = 0; i < rect.Count; i++)
+                if (Geo2.SegIntersectPoint(a, b, rect[i], rect[(i + 1) % rect.Count], out _))
+                    return true;
+            return false;
+        }
+
+        private static Vec2 V(Point3d p) => new Vec2(p.X, p.Y);
 
         /// <summary>Numbered tread centres along the centerline (for CCSTAIRNUM).</summary>
         public static List<(Point3d Pos, int Num)> TreadCenters(IList<Point3d> centerline, double going,
