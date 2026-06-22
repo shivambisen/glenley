@@ -146,29 +146,63 @@ namespace CarsonCore
                 LayerStandards.EnsureLayer(tr, db, "A-DIMS");
 
                 List<Point3d> cl = StairPath.Centerline(rec.Path, rec.Width, rec.Side);
-                List<int> flights = StairPath.FlightRisers(cl, rec.Risers);
+                List<StairPath.StairRun> runs = StairPath.Runs(cl, rec.Risers, rec.Going, rec.Width);
+                int flightCount = 0;
+                foreach (StairPath.StairRun r in runs) if (!r.Landing) flightCount++;
+
+                double rise = rec.Risers * rec.Riser;
                 List<StairSeg> segs = cut
-                    ? StairPath.CutSection(Point3d.Origin, cutA, cutB, cl, flights, rec.Riser, rec.Going, rec.Width)
-                    : StairPath.Section(Point3d.Origin, rec.Riser, rec.Going, flights, rec.Width);
+                    ? StairPath.CutSection(Point3d.Origin, cutA, cutB, cl, rec.Riser, rec.Going, rec.Width, rec.Risers)
+                    : StairPath.Section(Point3d.Origin, rec.Riser, rec.Going, runs);
+
+                // Cut: also section any COLUMNS the cut line passes through (poché, full stair height).
+                var colRects = new List<List<Point3d>>();
+                if (cut)
+                {
+                    Vector3d cu = (cutB - cutA).GetNormal();
+                    var bt0 = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+                    var msr = (BlockTableRecord)tr.GetObject(bt0[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+                    var ca = new Vec2(cutA.X, cutA.Y);
+                    var cb = new Vec2(cutB.X, cutB.Y);
+                    foreach (ObjectId oid in msr)
+                    {
+                        if (!(tr.GetObject(oid, OpenMode.ForRead) is Entity ce)
+                            || WallXData.Marker(ce) != WallXData.ColMarker
+                            || !WallXData.ReadCol(ce, out _, out _, out double a, out _, out _))
+                            continue;
+                        Extents3d ext;
+                        try { ext = ce.GeometricExtents; } catch { continue; }
+                        var ctr = new Point3d((ext.MinPoint.X + ext.MaxPoint.X) / 2, (ext.MinPoint.Y + ext.MaxPoint.Y) / 2, 0);
+                        if (Geo2.PointToSegment(ca, cb, new Vec2(ctr.X, ctr.Y)) > a / 2 + 1)
+                            continue;
+                        double along = (ctr - cutA).DotProduct(cu);
+                        var rect = new List<Point3d>
+                        {
+                            new Point3d(along - a / 2, 0, 0), new Point3d(along + a / 2, 0, 0),
+                            new Point3d(along + a / 2, rise, 0), new Point3d(along - a / 2, rise, 0),
+                        };
+                        for (int k = 0; k < 4; k++) segs.Add(new StairSeg(rect[k], rect[(k + 1) % 4]));
+                        colRects.Add(rect);
+                    }
+                }
+
                 if (cut && segs.Count == 0)
                 {
                     ed.WriteMessage("\nThe section line doesn't cross the stair — draw it through a flight.");
                     return;
                 }
 
-                double rise = rec.Risers * rec.Riser;
-                double run = StairPath.DevelopedRun(rec.Going, flights, rec.Width);
+                double run = StairPath.DevelopedRun(rec.Riser, rec.Going, runs);
                 double th = Math.Max(2.5 * Config.AnnotationScale, 120.0);
                 double slabT = Math.Max(rec.Riser * 1.5, 150.0);
                 double fl = Math.Max(rec.Going, 400.0);
 
                 // Bounding box of the drawn profile (for label + left datum of the height dim).
-                double minX = 0, maxX = 0, maxY = rise;
+                double minX = 0, maxX = 0;
                 foreach (StairSeg s in segs)
                 {
                     minX = Math.Min(minX, Math.Min(s.A.X, s.B.X));
                     maxX = Math.Max(maxX, Math.Max(s.A.X, s.B.X));
-                    maxY = Math.Max(maxY, Math.Max(s.A.Y, s.B.Y));
                 }
 
                 ObjectId btrId = CreateAnon(tr, db, btr =>
@@ -180,10 +214,10 @@ namespace CarsonCore
                         tr.AddNewlyCreatedDBObject(ln, true);
                     }
                     AddText(btr, tr, new Point3d((minX + maxX) * 0.5, rise * 0.55, 0), th,
-                        $"Tread = {rec.Going:0}  Riser = {rec.Riser:0}  ({flights.Count} flight" +
-                        (flights.Count == 1 ? "" : "s") + ")");
+                        $"Tread = {rec.Going:0}  Riser = {rec.Riser:0}  ({flightCount} flight" +
+                        (flightCount == 1 ? "" : "s") + ")");
 
-                    // Total height dim on the left; total run below (developed only — folded run is ambiguous).
+                    // Total height dim on the left; total run below (developed only — cut span is partial).
                     AddSecDim(btr, tr, db,
                         new Point3d(minX, 0, 0), new Point3d(minX, rise, 0),
                         new Point3d(minX - fl - Math.Max(th * 3, 600), rise * 0.5, 0));
@@ -194,15 +228,17 @@ namespace CarsonCore
                 });
                 InsertAt(tr, db, sp.Value, btrId, WallXData.StairSecMarker, id, Layer);
 
-                // Concrete poché (developed only) in MODEL SPACE, tagged to this stair, sent behind.
+                // Concrete poché in MODEL SPACE, tagged to this stair, sent behind.
                 if (!cut)
                 {
-                    List<Point3d> fill = StairPath.SectionFill(Point3d.Origin, rec.Riser, rec.Going, flights, rec.Width);
+                    List<Point3d> fill = StairPath.SectionFill(Point3d.Origin, rec.Riser, rec.Going, runs);
                     AddSectionHatchWorld(tr, db, fill, sp.Value, Math.Max(rec.Going * 2.0, 300.0), id);
                 }
+                foreach (List<Point3d> rect in colRects) // column poché in the cut
+                    AddSectionHatchWorld(tr, db, rect, sp.Value, Math.Max(rec.Going * 0.5, 50.0), id);
             });
             ed.WriteMessage(cut
-                ? "\nCut (as-built) stair section drawn — flights folded as they stack."
+                ? "\nCut stair section drawn — only the flights (and columns) the line crosses."
                 : "\nFull (developed) stair section drawn — flights unrolled with landings.");
         }
 

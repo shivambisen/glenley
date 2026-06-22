@@ -115,125 +115,182 @@ namespace CarsonCore
         /// <summary>Structural waist (perpendicular slab thickness under the steps).</summary>
         private static double Waist(double riser) => Math.Max(riser * 1.3, 180.0);
 
-        /// <summary>
-        /// Split the total risers across the flights of a corner path, proportional to each flight's
-        /// (centerline-segment) length. One flight per segment; a landing sits between consecutive
-        /// flights. A straight stair (2-point path) → a single flight (no landing).
-        /// </summary>
-        public static List<int> FlightRisers(IList<Point3d> centerline, int totalRisers)
+        /// <summary>One run of a stair section: a FLIGHT (k risers) or a LANDING (flat platform).</summary>
+        public sealed class StairRun
         {
-            var flights = new List<int>();
-            if (centerline == null || centerline.Count < 3)
-            {
-                flights.Add(Math.Max(1, totalRisers)); // single flight
-                return flights;
-            }
-            int segCount = centerline.Count - 1;
-            var len = new double[segCount];
-            double sum = 0;
-            for (int i = 0; i < segCount; i++) { len[i] = centerline[i].DistanceTo(centerline[i + 1]); sum += len[i]; }
-            if (sum < 1e-6)
-            {
-                flights.Add(Math.Max(1, totalRisers));
-                return flights;
-            }
-            int assigned = 0;
-            for (int i = 0; i < segCount; i++)
-            {
-                int r = (int)Math.Round(totalRisers * len[i] / sum);
-                r = Math.Max(1, r);
-                flights.Add(r);
-                assigned += r;
-            }
-            // reconcile rounding to the exact total (adjust the longest flight)
-            int diff = totalRisers - assigned;
-            if (diff != 0)
-            {
-                int longest = 0;
-                for (int i = 1; i < flights.Count; i++) if (len[i] > len[longest]) longest = i;
-                flights[longest] = Math.Max(1, flights[longest] + diff);
-            }
-            return flights;
+            public bool Landing;
+            public int Risers;   // flight only (0 for a landing)
+            public double Length; // plan length (flight run / landing depth)
         }
 
-        /// <summary>The throat (slab-top pitch line) of a DEVELOPED multi-flight run: sloped under
-        /// each flight, FLAT under each landing.</summary>
-        private static List<Point3d> ThroatDeveloped(Point3d o, double riser, double going,
-                                                     IList<int> flightRisers, double landingLen)
+        /// <summary>Treads actually placed in each centerline SEGMENT by the plan (same walk as
+        /// <see cref="TreadPositions"/>, skipping the landing zones at interior corners) — the
+        /// ground truth for how many steps each flight shows.</summary>
+        private static int[] SegmentTreadCounts(IList<Point3d> cl, double going, double width)
         {
-            var pts = new List<Point3d> { o };
-            double x = 0, y = 0;
-            for (int f = 0; f < flightRisers.Count; f++)
+            int n = Math.Max(0, cl.Count - 1);
+            var counts = new int[n];
+            if (n < 1 || going <= 0) return counts;
+            double[] vd = CumulativeVertexDist(cl);
+            double total = vd[vd.Length - 1];
+            double landingHalf = width / 2.0;
+            for (int i = 1; i * going <= total + 1e-6; i++)
             {
-                int k = flightRisers[f];
-                x += (k - 1) * going; y += k * riser;
-                pts.Add(new Point3d(o.X + x, o.Y + y, 0)); // top of flight f
-                if (f < flightRisers.Count - 1)
+                double d = i * going;
+                if (InLanding(d, vd, landingHalf)) continue;
+                int seg = 0;
+                while (seg < n - 1 && d > vd[seg + 1]) seg++;
+                counts[seg]++;
+            }
+            return counts;
+        }
+
+        /// <summary>Classify each centerline SEGMENT as a flight (long) or a landing (short ≈ stair
+        /// width), and split the total risers across the FLIGHT segments only, proportional to the
+        /// TREADS THE PLAN ACTUALLY PLACES in each flight (so the section's per-flight step count
+        /// matches what's drawn). The landing segment never steals risers.</summary>
+        private static void ClassifySegments(IList<Point3d> cl, int totalRisers, double going, double width,
+                                             out bool[] isFlight, out int[] risers, out double[] len)
+        {
+            int n = Math.Max(0, cl.Count - 1);
+            isFlight = new bool[n];
+            risers = new int[n];
+            len = new double[n];
+            if (n == 0) return;
+            for (int i = 0; i < n; i++) len[i] = cl[i].DistanceTo(cl[i + 1]);
+
+            double landThresh = 1.5 * Math.Max(width, 1.0);
+            int fc = 0;
+            for (int i = 0; i < n; i++) { isFlight[i] = len[i] > landThresh; if (isFlight[i]) fc++; }
+            if (fc == 0) // all short: treat the longest as the single flight
+            {
+                int lng = 0;
+                for (int i = 1; i < n; i++) if (len[i] > len[lng]) lng = i;
+                isFlight[lng] = true;
+            }
+
+            // Match the plan EXACTLY: a flight that draws T tread lines has T+1 risers (T tread
+            // surfaces sit between T+1 risers). Then reconcile only any small discrepancy to the
+            // solved total so the section still climbs the full height H.
+            int[] treads = SegmentTreadCounts(cl, going, width);
+            int assigned = 0, biggest = -1;
+            for (int i = 0; i < n; i++)
+                if (isFlight[i])
                 {
-                    x += landingLen;
-                    pts.Add(new Point3d(o.X + x, o.Y + y, 0)); // landing flat
+                    risers[i] = Math.Max(1, treads[i] + 1);
+                    assigned += risers[i];
+                    if (biggest < 0 || treads[i] > treads[biggest]) biggest = i;
                 }
-            }
-            return pts;
-        }
-
-        /// <summary>The developed run's total horizontal length.</summary>
-        public static double DevelopedRun(double going, IList<int> flightRisers, double landingLen)
-        {
-            double x = 0;
-            for (int f = 0; f < flightRisers.Count; f++)
-            {
-                x += (flightRisers[f] - 1) * going;
-                if (f < flightRisers.Count - 1) x += landingLen;
-            }
-            return x;
+            if (biggest >= 0 && assigned != totalRisers)
+                risers[biggest] = Math.Max(1, risers[biggest] + (totalRisers - assigned));
         }
 
         /// <summary>
-        /// Detailed DEVELOPED (unrolled) concrete-stair section: every flight laid out in a line with
-        /// a FLAT LANDING between flights — stepped profile (double-line treads) on top, a parallel
+        /// The ordered runs of a stair: flights from the long path segments + a landing between
+        /// consecutive flights (whether the path drew the landing as its own short segment OR turned
+        /// at a bare vertex — a reserved landing of one stair-width is inserted there).
+        /// </summary>
+        public static List<StairRun> Runs(IList<Point3d> centerline, int totalRisers, double going, double width)
+        {
+            var runs = new List<StairRun>();
+            if (centerline == null || centerline.Count < 2)
+            {
+                runs.Add(new StairRun { Risers = Math.Max(1, totalRisers), Length = 0 });
+                return runs;
+            }
+            ClassifySegments(centerline, totalRisers, going, width, out bool[] isFlight, out int[] risers, out double[] len);
+            var seg = new List<StairRun>();
+            for (int i = 0; i < isFlight.Length; i++)
+                seg.Add(isFlight[i]
+                    ? new StairRun { Risers = risers[i], Length = len[i] }
+                    : new StairRun { Landing = true, Length = len[i] });
+
+            for (int i = 0; i < seg.Count; i++)
+            {
+                runs.Add(seg[i]);
+                if (!seg[i].Landing && i + 1 < seg.Count && !seg[i + 1].Landing)
+                    runs.Add(new StairRun { Landing = true, Length = Math.Max(width, 600) }); // reserved landing at a bare turn
+            }
+            return runs;
+        }
+
+        /// <summary>Walk the developed profile: the saw-tooth TOP points (with a per-segment
+        /// horizontal flag for double-line treads), the THROAT pitch line, the total run and risers.</summary>
+        private static void BuildProfile(Point3d o, double riser, double going, IList<StairRun> runs,
+            out List<Point3d> top, out List<bool> horiz, out List<Point3d> throat, out double run, out int totalRisers)
+        {
+            top = new List<Point3d> { o };
+            horiz = new List<bool>();
+            throat = new List<Point3d> { o };
+            double x = 0;
+            int idx = 0;
+            for (int ri = 0; ri < runs.Count; ri++)
+            {
+                StairRun rn = runs[ri];
+                if (rn.Landing)
+                {
+                    x += rn.Length;
+                    top.Add(new Point3d(o.X + x, o.Y + idx * riser, 0)); horiz.Add(true);
+                }
+                else
+                {
+                    for (int r = 1; r <= rn.Risers; r++)
+                    {
+                        idx++;
+                        top.Add(new Point3d(o.X + x, o.Y + idx * riser, 0)); horiz.Add(false); // riser
+                        bool finalOverall = ri == runs.Count - 1 && r == rn.Risers;
+                        if (finalOverall) break;
+                        bool addTread = r < rn.Risers || (ri + 1 < runs.Count && !runs[ri + 1].Landing);
+                        if (addTread)
+                        {
+                            x += going;
+                            top.Add(new Point3d(o.X + x, o.Y + idx * riser, 0)); horiz.Add(true); // tread
+                        }
+                    }
+                }
+                throat.Add(new Point3d(o.X + x, o.Y + idx * riser, 0)); // end of run
+            }
+            run = x;
+            totalRisers = idx;
+        }
+
+        /// <summary>Total developed run length.</summary>
+        public static double DevelopedRun(double riser, double going, IList<StairRun> runs)
+        {
+            BuildProfile(Point3d.Origin, riser, going, runs, out _, out _, out _, out double run, out _);
+            return run;
+        }
+
+        /// <summary>
+        /// Detailed DEVELOPED (unrolled) concrete-stair section: flights laid out in a line with a
+        /// FLAT LANDING between flights — stepped profile (double-line treads) on top, a parallel
         /// soffit (waist) below, floor slabs, handrail + balusters. +X run, +Y up from origin.
         /// </summary>
-        public static List<StairSeg> Section(Point3d origin, double riser, double going,
-                                             IList<int> flightRisers, double landingLen)
+        public static List<StairSeg> Section(Point3d origin, double riser, double going, IList<StairRun> runs)
         {
+            BuildProfile(origin, riser, going, runs, out List<Point3d> top, out List<bool> horiz,
+                out List<Point3d> throat, out double run, out int totalRisers);
             var segs = new List<StairSeg>();
             var nosings = new List<Point3d>();
-            int totalRisers = 0;
-            foreach (int k in flightRisers) totalRisers += k;
-
-            double x = 0;
             double td = Math.Max(40.0, riser * 0.25);
-            Point3d prev = origin;
-            int idx = 0;
-            for (int f = 0; f < flightRisers.Count; f++)
-            {
-                int k = flightRisers[f];
-                for (int r = 1; r <= k; r++)
-                {
-                    idx++;
-                    var riserTop = new Point3d(origin.X + x, origin.Y + idx * riser, 0);
-                    segs.Add(new StairSeg(prev, riserTop)); // riser
-                    prev = riserTop;
-                    nosings.Add(riserTop);
 
-                    bool finalTop = f == flightRisers.Count - 1 && r == k;
-                    if (finalTop) continue;
-                    double step = (r == k) ? landingLen : going; // landing after a flight's last riser
-                    x += step;
-                    var treadEnd = new Point3d(origin.X + x, origin.Y + idx * riser, 0);
-                    segs.Add(new StairSeg(prev, treadEnd)); // tread top
-                    segs.Add(new StairSeg(new Point3d(prev.X, prev.Y - td, 0),
-                                          new Point3d(treadEnd.X, treadEnd.Y - td, 0))); // underside
-                    segs.Add(new StairSeg(treadEnd, new Point3d(treadEnd.X, treadEnd.Y - td, 0))); // nosing
-                    prev = treadEnd;
+            for (int i = 0; i < top.Count - 1; i++)
+            {
+                segs.Add(new StairSeg(top[i], top[i + 1]));
+                if (horiz[i]) // tread / landing -> double-line (underside + nosing)
+                {
+                    segs.Add(new StairSeg(new Point3d(top[i].X, top[i].Y - td, 0),
+                                          new Point3d(top[i + 1].X, top[i + 1].Y - td, 0)));
+                    segs.Add(new StairSeg(top[i + 1], new Point3d(top[i + 1].X, top[i + 1].Y - td, 0)));
+                }
+                else
+                {
+                    nosings.Add(top[i + 1]); // top of a riser = a nosing (baluster point)
                 }
             }
 
-            double run = x, totalRise = totalRisers * riser;
-            var topNos = new Point3d(origin.X + run, origin.Y + totalRise, 0);
-
-            List<Point3d> throat = ThroatDeveloped(origin, riser, going, flightRisers, landingLen);
+            double totalRise = totalRisers * riser;
+            Point3d topNos = top[top.Count - 1];
             Point3d[] soffit = WallBuilder.VertexOffsets(throat, -Waist(riser));
             for (int i = 0; i < soffit.Length - 1; i++)
                 segs.Add(new StairSeg(soffit[i], soffit[i + 1]));
@@ -257,10 +314,10 @@ namespace CarsonCore
             bool first = true;
             foreach (Point3d nos in nosings)
             {
-                var top = new Point3d(nos.X, nos.Y + HandrailHeight, 0);
-                segs.Add(new StairSeg(nos, top));
-                if (!first) segs.Add(new StairSeg(railPrev, top));
-                railPrev = top;
+                var hr = new Point3d(nos.X, nos.Y + HandrailHeight, 0);
+                segs.Add(new StairSeg(nos, hr));
+                if (!first) segs.Add(new StairSeg(railPrev, hr));
+                railPrev = hr;
                 first = false;
             }
             return segs;
@@ -268,26 +325,11 @@ namespace CarsonCore
 
         /// <summary>Closed concrete-slab boundary of the developed section (top profile forward,
         /// soffit back) for the poché hatch.</summary>
-        public static List<Point3d> SectionFill(Point3d origin, double riser, double going,
-                                                IList<int> flightRisers, double landingLen)
+        public static List<Point3d> SectionFill(Point3d origin, double riser, double going, IList<StairRun> runs)
         {
-            var pts = new List<Point3d> { origin };
-            double x = 0;
-            int idx = 0;
-            for (int f = 0; f < flightRisers.Count; f++)
-            {
-                int k = flightRisers[f];
-                for (int r = 1; r <= k; r++)
-                {
-                    idx++;
-                    pts.Add(new Point3d(origin.X + x, origin.Y + idx * riser, 0)); // riser top
-                    bool finalTop = f == flightRisers.Count - 1 && r == k;
-                    if (finalTop) continue;
-                    x += (r == k) ? landingLen : going;
-                    pts.Add(new Point3d(origin.X + x, origin.Y + idx * riser, 0)); // tread / landing end
-                }
-            }
-            List<Point3d> throat = ThroatDeveloped(origin, riser, going, flightRisers, landingLen);
+            BuildProfile(origin, riser, going, runs, out List<Point3d> top, out _,
+                out List<Point3d> throat, out _, out _);
+            var pts = new List<Point3d>(top);
             Point3d[] soffit = WallBuilder.VertexOffsets(throat, -Waist(riser));
             for (int i = soffit.Length - 1; i >= 0; i--)
                 pts.Add(soffit[i]);
@@ -295,14 +337,13 @@ namespace CarsonCore
         }
 
         /// <summary>
-        /// CUT section along a user-drawn cut line: only the flights the cut line actually passes
-        /// through are sectioned, each drawn as a stepped profile at its REAL height (stacked by the
-        /// risers below it) and at its true position projected onto the cut. Flights the line misses
-        /// are not drawn. A cut down a dog-leg's well shows both flights at their two heights.
-        /// Section coords from <paramref name="origin"/>: X = distance along the cut, Y = height.
+        /// CUT section along a user-drawn cut line: only the flights the line passes through are
+        /// sectioned, each as a DETAILED stepped profile (double-line treads + parallel soffit) at
+        /// its REAL height (stacked by the risers below) and true projected position. A cut down a
+        /// dog-leg's well shows both flights at their two heights. X = along the cut, Y = height.
         /// </summary>
         public static List<StairSeg> CutSection(Point3d origin, Point3d cutA, Point3d cutB,
-            IList<Point3d> centerline, IList<int> flightRisers, double riser, double going, double width)
+            IList<Point3d> centerline, double riser, double going, double width, int totalRisers)
         {
             var segs = new List<StairSeg>();
             if (centerline == null || centerline.Count < 2)
@@ -311,25 +352,50 @@ namespace CarsonCore
             if (u.Length < 1e-9)
                 return segs;
             double Along(Vec2 p) => (p - a).Dot(u);
+            double td = Math.Max(40.0, riser * 0.25);
 
-            int flights = Math.Min(flightRisers.Count, centerline.Count - 1);
-            int before = 0; // risers in flights below this one
-            for (int f = 0; f < flights; f++)
+            ClassifySegments(centerline, totalRisers, going, width, out bool[] isFlight, out int[] risers, out _);
+
+            // Which flights does the line cut? (footprint crossed). If it crosses none — e.g. drawn
+            // down the open well — fall back to the single flight nearest the line, so Cut always
+            // yields the flight the user meant ("landing to landing").
+            int n = isFlight.Length;
+            var crossed = new bool[n];
+            bool any = false;
+            for (int i = 0; i < n; i++)
             {
-                int k = flightRisers[f];
-                Vec2 sA = V(centerline[f]), sB = V(centerline[f + 1]);
-                Vec2 dir = (sB - sA).Unit, perp = dir.Perp;
-                var rect = new List<Vec2>
+                if (!isFlight[i]) continue;
+                Vec2 sA0 = V(centerline[i]), sB0 = V(centerline[i + 1]);
+                Vec2 pp = (sB0 - sA0).Unit.Perp;
+                var rc = new List<Vec2> { sA0 + pp * (width / 2), sB0 + pp * (width / 2), sB0 - pp * (width / 2), sA0 - pp * (width / 2) };
+                if (CutCrosses(a, b, rc)) { crossed[i] = true; any = true; }
+            }
+            if (!any)
+            {
+                int near = -1; double best = double.MaxValue;
+                Vec2 mid = (a + b) * 0.5;
+                for (int i = 0; i < n; i++)
                 {
-                    sA + perp * (width / 2), sB + perp * (width / 2),
-                    sB - perp * (width / 2), sA - perp * (width / 2),
-                };
-                if (CutCrosses(a, b, rect))
+                    if (!isFlight[i]) continue;
+                    double dst = Geo2.PointToSegment(V(centerline[i]), V(centerline[i + 1]), mid);
+                    if (dst < best) { best = dst; near = i; }
+                }
+                if (near >= 0) crossed[near] = true;
+            }
+
+            int before = 0;
+            for (int i = 0; i < isFlight.Length; i++)
+            {
+                if (!isFlight[i]) { before += risers[i]; continue; }
+                int k = risers[i];
+                Vec2 sA = V(centerline[i]);
+                Vec2 dir = (V(centerline[i + 1]) - sA).Unit;
+                if (crossed[i])
                 {
                     double z = before * riser;
                     double prevAlong = Along(sA);
-                    Point3d prev = new Point3d(origin.X + prevAlong, origin.Y + z, 0);
-                    Point3d basePt = prev;
+                    Point3d basePt = new Point3d(origin.X + prevAlong, origin.Y + z, 0);
+                    Point3d prev = basePt;
                     for (int j = 1; j <= k; j++)
                     {
                         z += riser;
@@ -337,11 +403,18 @@ namespace CarsonCore
                         segs.Add(new StairSeg(prev, riserTop));
                         double along = Along(sA + dir * (j * going));
                         var treadEnd = new Point3d(origin.X + along, origin.Y + z, 0);
-                        segs.Add(new StairSeg(riserTop, treadEnd));
+                        segs.Add(new StairSeg(riserTop, treadEnd)); // tread top
+                        segs.Add(new StairSeg(new Point3d(origin.X + prevAlong, origin.Y + z - td, 0),
+                                              new Point3d(origin.X + along, origin.Y + z - td, 0))); // underside
+                        segs.Add(new StairSeg(treadEnd, new Point3d(origin.X + along, origin.Y + z - td, 0))); // nosing
                         prev = treadEnd;
                         prevAlong = along;
                     }
-                    segs.Add(new StairSeg(basePt, prev)); // soffit diagonal of this flight
+                    // Parallel soffit (slab gap) under this flight.
+                    Point3d[] soffit = WallBuilder.VertexOffsets(new List<Point3d> { basePt, prev }, -Waist(riser));
+                    segs.Add(new StairSeg(soffit[0], soffit[1]));
+                    segs.Add(new StairSeg(basePt, soffit[0]));
+                    segs.Add(new StairSeg(prev, soffit[1]));
                 }
                 before += k;
             }
