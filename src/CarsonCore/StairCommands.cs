@@ -88,6 +88,12 @@ namespace CarsonCore
             rec.Side = side;
             rec.Rail = (int)railMode;
             rec.Path = new List<Point3d>(corners);
+            // Capture the developed profile NOW, from the stair as actually drawn: the ordered
+            // flights (each with its placed step count) and the turns/landings between them — incl.
+            // any split landing (the risers that don't fit the flights become its intermediate
+            // steps). The section reads this back, so it can never drift from the plan.
+            rec.Profile = StairPath.Runs(centerline, rec.Risers, sol.Going, w);
+            rec.ComputeElevations();
 
             int placed = 0;
             Txn.Run((tr, db) =>
@@ -102,6 +108,7 @@ namespace CarsonCore
 
             ed.WriteMessage($"\nStair: {sol.Risers} risers, {placed}/{treads} treads, " +
                             $"{corners.Count - 1} flight(s), rail={railMode}.");
+            ed.WriteMessage("\nDeveloped profile: " + DescribeProfile(rec.Profile));
             if (placed < treads)
                 ed.WriteMessage($"\nOnly {placed}/{treads} treads fit — re-run and add more flights for the rest.");
         }
@@ -112,27 +119,31 @@ namespace CarsonCore
             Editor ed = Doc.Editor;
             if (!PickStair(ed, "\nSelect a stair for its section: ", out Guid id)) return;
 
-            // Full = developed (flights unrolled in a line with landings); Cut = as-built folded
-            // dog-leg (flights stacked the way a cut through the stairwell really looks).
-            var pko = new PromptKeywordOptions("\nSection type [Full/Cut] <Full>: ") { AllowNone = true };
+            // Which flight does the section CUT through? The cut flight is poché-hatched (solid); the
+            // flight beyond the cut is dashed (no hatch). Full = every flight hatched.
+            var pko = new PromptKeywordOptions("\nFlight cut by the section [Bottom/Upper/Full] <Bottom>: ");
+            pko.Keywords.Add("Bottom");
+            pko.Keywords.Add("Upper");
             pko.Keywords.Add("Full");
-            pko.Keywords.Add("Cut");
-            pko.Keywords.Default = "Full";
-            PromptResult mr = ed.GetKeywords(pko);
-            if (mr.Status != PromptStatus.OK && mr.Status != PromptStatus.None) return;
-            bool cut = mr.Status == PromptStatus.OK && mr.StringResult == "Cut";
+            pko.Keywords.Default = "Bottom";
+            pko.AllowNone = true;
+            PromptResult pkr = ed.GetKeywords(pko);
+            if (pkr.Status != PromptStatus.OK && pkr.Status != PromptStatus.None) return;
+            string cutSel = pkr.Status == PromptStatus.OK ? pkr.StringResult : "Bottom";
+            int cutFlight = cutSel == "Upper" ? -1 : cutSel == "Full" ? 0 : 1;
 
-            // For a cut, the user draws the section line ON THE PLAN; only flights it crosses are cut.
-            Point3d cutA = Point3d.Origin, cutB = Point3d.Origin;
-            if (cut)
-            {
-                PromptPointResult ca = ed.GetPoint("\nSection (cut) line — first point on the stair plan: ");
-                if (ca.Status != PromptStatus.OK) return;
-                PromptPointResult cb = ed.GetPoint(new PromptPointOptions("\nSection line — second point: ")
-                { UseBasePoint = true, BasePoint = ca.Value });
-                if (cb.Status != PromptStatus.OK) return;
-                cutA = ca.Value; cutB = cb.Value;
-            }
+            // Which way does the section face the UPPER flight? Toward (default) → the upper flight and the
+            // mid connector are in front of the plane, drawn SOLID + bold (visible). Against → they are
+            // behind it, drawn DASHED + bold (hidden). Rendering only; no geometry change.
+            var pkd = new PromptKeywordOptions("\nSection faces the upper flight [Toward/Against] <Toward>: ");
+            pkd.Keywords.Add("Toward");
+            pkd.Keywords.Add("Against");
+            pkd.Keywords.Default = "Toward";
+            pkd.AllowNone = true;
+            PromptResult pdr = ed.GetKeywords(pkd);
+            if (pdr.Status != PromptStatus.OK && pdr.Status != PromptStatus.None) return;
+            StairPath.SectionDir dir = (pdr.Status == PromptStatus.OK && pdr.StringResult == "Against")
+                ? StairPath.SectionDir.Against : StairPath.SectionDir.Toward;
 
             PromptPointResult sp = ed.GetPoint("\nSection insertion point: ");
             if (sp.Status != PromptStatus.OK) return;
@@ -144,102 +155,227 @@ namespace CarsonCore
                 EraseTagged(tr, db, WallXData.StairSecMarker, id);
                 Annotation.ApplyDimVars(db);
                 LayerStandards.EnsureLayer(tr, db, "A-DIMS");
+                LayerStandards.EnsureLayer(tr, db, WallBuilder.HatchLayer);   // concrete poché layer
 
+                // Re-derive the developed profile from the PATH every time, so the section always
+                // reflects the current geometry (true landing lengths, merged turns, folded layout) and
+                // can never drift from a stale stored profile. The connecting run between two landings is
+                // AUTO-DETECTED here (its step count = design risers − the steps the flights draw), so
+                // CCSTAIRSPLIT is not needed. A manual CCSTAIRSPLIT value is only used as a FALLBACK when
+                // the path has no two-landing turn for auto-detection to act on.
                 List<Point3d> cl = StairPath.Centerline(rec.Path, rec.Width, rec.Side);
                 List<StairPath.StairRun> runs = StairPath.Runs(cl, rec.Risers, rec.Going, rec.Width);
-                int flightCount = 0;
-                foreach (StairPath.StairRun r in runs) if (!r.Landing) flightCount++;
-
-                double rise = rec.Risers * rec.Riser;
-                List<StairSeg> segs = cut
-                    ? StairPath.CutSection(Point3d.Origin, cutA, cutB, cl, rec.Riser, rec.Going, rec.Width, rec.Risers)
-                    : StairPath.Section(Point3d.Origin, rec.Riser, rec.Going, runs);
-
-                // Cut: also section any COLUMNS the cut line passes through (poché, full stair height).
-                var colRects = new List<List<Point3d>>();
-                if (cut)
+                bool autoSplit = false;
+                foreach (StairPath.StairRun run in runs)
+                    if (run.Landing && run.Steps > 0) autoSplit = true;
+                if (!autoSplit)
                 {
-                    Vector3d cu = (cutB - cutA).GetNormal();
-                    var bt0 = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
-                    var msr = (BlockTableRecord)tr.GetObject(bt0[BlockTableRecord.ModelSpace], OpenMode.ForRead);
-                    var ca = new Vec2(cutA.X, cutA.Y);
-                    var cb = new Vec2(cutB.X, cutB.Y);
-                    foreach (ObjectId oid in msr)
-                    {
-                        if (!(tr.GetObject(oid, OpenMode.ForRead) is Entity ce)
-                            || WallXData.Marker(ce) != WallXData.ColMarker
-                            || !WallXData.ReadCol(ce, out _, out _, out double a, out _, out _))
-                            continue;
-                        Extents3d ext;
-                        try { ext = ce.GeometricExtents; } catch { continue; }
-                        var ctr = new Point3d((ext.MinPoint.X + ext.MaxPoint.X) / 2, (ext.MinPoint.Y + ext.MaxPoint.Y) / 2, 0);
-                        if (Geo2.PointToSegment(ca, cb, new Vec2(ctr.X, ctr.Y)) > a / 2 + 1)
-                            continue;
-                        double along = (ctr - cutA).DotProduct(cu);
-                        var rect = new List<Point3d>
-                        {
-                            new Point3d(along - a / 2, 0, 0), new Point3d(along + a / 2, 0, 0),
-                            new Point3d(along + a / 2, rise, 0), new Point3d(along - a / 2, rise, 0),
-                        };
-                        for (int k = 0; k < 4; k++) segs.Add(new StairSeg(rect[k], rect[(k + 1) % 4]));
-                        colRects.Add(rect);
-                    }
+                    int prevSplit = 0;
+                    if (rec.Profile != null)
+                        foreach (StairPath.StairRun run in rec.Profile)
+                            if (run.Landing && run.Steps > prevSplit) prevSplit = run.Steps;
+                    if (prevSplit > 0) StairPath.ApplySplit(runs, rec.Risers, prevSplit);
                 }
+                rec.Profile = runs;
+                rec.ComputeElevations();
+                StairStore.Save(tr, db, rec);
 
-                if (cut && segs.Count == 0)
-                {
-                    ed.WriteMessage("\nThe section line doesn't cross the stair — draw it through a flight.");
-                    return;
-                }
+                // Diagnostic: plan tread counts, segment axis, and each FLIGHT's signed travel direction
+                // (so a dog-leg should read +1 then -1). Paste with the profile line if still wrong.
+                List<int> tcDiag = StairPath.FlightTreadCounts(cl, rec.Going, rec.Width, Math.Max(1, rec.Risers - 1));
+                var fdirsDiag = new List<int>();
+                foreach (StairPath.StairRun rdg in runs) if (!rdg.Landing) fdirsDiag.Add(rdg.Dir);
+                ed.WriteMessage($"\n[diag] N={rec.Risers} segDirs={StairPath.SegmentAxisDebug(cl)} " +
+                                $"treadCounts=[{string.Join(",", tcDiag)}] flightDirs=[{string.Join(",", fdirsDiag)}]");
+                ed.WriteMessage("\nDeveloped profile: " + DescribeProfile(runs));
 
-                double run = StairPath.DevelopedRun(rec.Riser, rec.Going, runs);
+                // SWITCHBACK section: every CUT slab (the cut flight, its landing, its floor slab) is ONE
+                // closed polyline that is BOTH the outline AND the associative AR-CONC hatch boundary, drawn
+                // normal weight. Everything BEYOND the plane (the stacked mid connector, the upper flight, the
+                // far landing/floor) is BOLD and un-hatched: SOLID when facing Toward the upper flight, DASHED
+                // (HIDDEN linetype) when Against. Finish line + connector step nosings sit on top.
+                StairPath.FoldedResult sec = StairPath.Folded(Point3d.Origin, rec.Riser, rec.Going, rec.Width, runs, cutFlight, dir);
+                foreach (string t in sec.Trace) ed.WriteMessage("\n[render] " + t);
+
+                string boldLayer = EnsureBoldLayer(tr, db);   // ~0.30 mm; beyond geometry (solid or HIDDEN-dashed)
                 double th = Math.Max(2.5 * Config.AnnotationScale, 120.0);
-                double slabT = Math.Max(rec.Riser * 1.5, 150.0);
                 double fl = Math.Max(rec.Going, 400.0);
-
-                // Bounding box of the drawn profile (for label + left datum of the height dim).
-                double minX = 0, maxX = 0;
-                foreach (StairSeg s in segs)
-                {
-                    minX = Math.Min(minX, Math.Min(s.A.X, s.B.X));
-                    maxX = Math.Max(maxX, Math.Max(s.A.X, s.B.X));
-                }
+                double minX = sec.MinX, maxX = sec.MaxX, rise = sec.TotalRise;
+                double ltScale = Math.Max(rec.Going * 0.12, 12.0);   // HIDDEN dash size, tuned to the stair
+                double concScale = 0.5;                              // AR-CONC fine architectural concrete
 
                 ObjectId btrId = CreateAnon(tr, db, btr =>
                 {
-                    foreach (StairSeg s in segs)
+                    var hatchIds = new ObjectIdCollection();
+                    foreach (StairPath.StairBoundary b in sec.Boundaries)
                     {
-                        var ln = new Line(s.A, s.B) { Layer = "0" };
-                        btr.AppendEntity(ln);
-                        tr.AddNewlyCreatedDBObject(ln, true);
-                    }
-                    AddText(btr, tr, new Point3d((minX + maxX) * 0.5, rise * 0.55, 0), th,
-                        $"Tread = {rec.Going:0}  Riser = {rec.Riser:0}  ({flightCount} flight" +
-                        (flightCount == 1 ? "" : "s") + ")");
+                        if (b.Pts.Count < 3)
+                        {
+                            ed.WriteMessage($"\n[hatch] skip {b.Kind}: only {b.Pts.Count} vertices");
+                            continue;
+                        }
+                        if (!b.Hatch)                                // BEYOND the plane: bold elevation, no hatch
+                        {
+                            Polyline bp = BuildClosedPolyline(btr, tr, b.Pts, boldLayer);
+                            if (!b.Solid)                            // Against → HIDDEN (dashed); Toward → solid
+                            {
+                                try { bp.Linetype = "HIDDEN"; } catch { }
+                                bp.LinetypeScale = ltScale;
+                            }
+                            continue;
+                        }
+                        Polyline pl = BuildClosedPolyline(btr, tr, b.Pts, "0");   // cut slab outline (= hatch boundary)
 
-                    // Total height dim on the left; total run below (developed only — cut span is partial).
+                        // Validate the closed boundary before hatching only what the plane CUTS. The slab is
+                        // a single closed polyline, so consecutive segments share endpoints by construction;
+                        // the one failure mode is a zero-length edge (coincident vertices), which we detect,
+                        // report (which two vertices) and abort the fill on.
+                        int nv = pl.NumberOfVertices;
+                        double area = 0; try { area = pl.Area; } catch { }
+                        Point2d v0 = pl.GetPoint2dAt(0), vN = pl.GetPoint2dAt(nv - 1);
+                        const double tol = 1e-6;
+                        int badEdge = -1;
+                        for (int i = 0; i < nv; i++)
+                            if (pl.GetPoint2dAt(i).GetDistanceTo(pl.GetPoint2dAt((i + 1) % nv)) < tol) { badEdge = i; break; }
+                        ed.WriteMessage($"\n[hatch] {b.Kind}: vertices={nv} Closed={pl.Closed} Area={area:0} " +
+                                        $"GapTol={tol} DuplicateVertices={(badEdge < 0 ? 0 : 1)} " +
+                                        $"first=({v0.X:0},{v0.Y:0}) last=({vN.X:0},{vN.Y:0})");
+                        if (!pl.Closed || Math.Abs(area) < 1.0 || badEdge >= 0)
+                        {
+                            ed.WriteMessage(badEdge >= 0
+                                ? $"\n[hatch] ABORT {b.Kind}: edge {badEdge}->{(badEdge + 1) % nv} is zero-length (vertices coincide) — outline kept, no fill."
+                                : $"\n[hatch] ABORT {b.Kind}: boundary not closed or zero area — outline kept, no fill.");
+                            continue;
+                        }
+                        ObjectId hid = AddConcreteHatch(btr, tr, pl, concScale);
+                        if (!hid.IsNull) hatchIds.Add(hid);
+                    }
+                    // Send every concrete fill behind the linework so outlines and detail stay visible.
+                    if (hatchIds.Count > 0)
+                        try { ((DrawOrderTable)tr.GetObject(btr.DrawOrderTableId, OpenMode.ForWrite)).MoveToBottom(hatchIds); }
+                        catch { }
+
+                    foreach (StairSeg s in sec.FinishSegs)       // finish (2nd) line of the double-line steps
+                        AddLine(btr, tr, s.A, s.B, "0", 8);
+                    foreach (StairSeg s in sec.DetailSegs)       // connector step nosings — bold, on the elevation layer
+                        AddLine(btr, tr, s.A, s.B, boldLayer, 256);
+
+                    AddText(btr, tr, new Point3d((minX + maxX) * 0.5, rise * 0.55, 0), th,
+                        $"Tread = {rec.Going:0}  Riser = {rec.Riser:0}  ({sec.FlightCount} flight" +
+                        (sec.FlightCount == 1 ? "" : "s") + ")");
+
+                    // Total floor-to-floor height dim on the left.
                     AddSecDim(btr, tr, db,
                         new Point3d(minX, 0, 0), new Point3d(minX, rise, 0),
                         new Point3d(minX - fl - Math.Max(th * 3, 600), rise * 0.5, 0));
-                    if (!cut)
-                        AddSecDim(btr, tr, db,
-                            new Point3d(0, 0, 0), new Point3d(run, 0, 0),
-                            new Point3d(run * 0.5, -slabT - Math.Max(th * 3, 600), 0));
                 });
                 InsertAt(tr, db, sp.Value, btrId, WallXData.StairSecMarker, id, Layer);
-
-                // Concrete poché in MODEL SPACE, tagged to this stair, sent behind.
-                if (!cut)
-                {
-                    List<Point3d> fill = StairPath.SectionFill(Point3d.Origin, rec.Riser, rec.Going, runs);
-                    AddSectionHatchWorld(tr, db, fill, sp.Value, Math.Max(rec.Going * 2.0, 300.0), id);
-                }
-                foreach (List<Point3d> rect in colRects) // column poché in the cut
-                    AddSectionHatchWorld(tr, db, rect, sp.Value, Math.Max(rec.Going * 0.5, 50.0), id);
             });
-            ed.WriteMessage(cut
-                ? "\nCut stair section drawn — only the flights (and columns) the line crosses."
-                : "\nFull (developed) stair section drawn — flights unrolled with landings.");
+            ed.WriteMessage(cutFlight == 0
+                ? "\nFolded stair section drawn (Full) — every flight hatched."
+                : $"\nFolded stair section drawn — {(cutFlight < 0 ? "upper" : "bottom")} flight cut (hatched), the other flight dashed.");
+        }
+
+        /// <summary>One closed <see cref="Polyline"/> through <paramref name="pts"/> — the watertight slab
+        /// outline that also serves as the associative hatch boundary (every adjacent edge shares the exact
+        /// same vertex, so there are no microscopic gaps).</summary>
+        private static Polyline BuildClosedPolyline(BlockTableRecord btr, Transaction tr, IList<Point3d> pts, string layer)
+        {
+            var pl = new Polyline { Layer = layer, Closed = true };
+            for (int i = 0; i < pts.Count; i++)
+                pl.AddVertexAt(i, new Point2d(pts[i].X, pts[i].Y), 0, 0, 0);
+            btr.AppendEntity(pl);
+            tr.AddNewlyCreatedDBObject(pl, true);
+            return pl;
+        }
+
+        public const string BoldLayer = "A-STAIR-ELEV";
+
+        /// <summary>Ensure a dedicated BOLD layer for everything beyond the section plane (the mid connector,
+        /// the upper flight, far landings/floors): ~0.30 mm lineweight, CONTINUOUS by default (solid bold for
+        /// the visible "Toward" view). The AutoCAD HIDDEN linetype is also loaded so individual entities can
+        /// be switched to dashed for the "Against" (hidden) view. Lineweight display is turned on so the
+        /// weight shows. Returns the layer name.</summary>
+        private static string EnsureBoldLayer(Transaction tr, Database db)
+        {
+            var ltt = (LinetypeTable)tr.GetObject(db.LinetypeTableId, OpenMode.ForRead);
+            if (!ltt.Has("HIDDEN"))                            // make HIDDEN available for the dashed (Against) lines
+            {
+                foreach (string lin in new[] { "acadiso.lin", "acad.lin" })
+                    try { db.LoadLineTypeFile("HIDDEN", lin); break; } catch { }
+            }
+
+            var lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+            LayerTableRecord ltr;
+            if (!lt.Has(BoldLayer))
+            {
+                lt.UpgradeOpen();
+                ltr = new LayerTableRecord { Name = BoldLayer };
+                lt.Add(ltr);
+                tr.AddNewlyCreatedDBObject(ltr, true);
+            }
+            else
+            {
+                ltr = (LayerTableRecord)tr.GetObject(lt[BoldLayer], OpenMode.ForWrite);
+            }
+            ltr.LineWeight = LineWeight.LineWeight030;          // bold; CONTINUOUS linetype by default
+            try { db.LineWeightDisplay = true; } catch { }      // so the 0.30 mm weight actually shows
+            return BoldLayer;
+        }
+
+        /// <summary>AR-CONC concrete hatch clipped to the closed boundary polyline. Tries an ASSOCIATIVE
+        /// hatch (follows the boundary if it moves); if the platform refuses associativity in this context,
+        /// falls back to a non-associative polygon loop built from the SAME boundary vertices — still
+        /// watertight and clipped, never extending outside. Returns the hatch id (Null only if both fail).</summary>
+        private static ObjectId AddConcreteHatch(BlockTableRecord btr, Transaction tr, Polyline boundary, double scale)
+        {
+            ObjectId hid = TryHatch(btr, tr, scale, h =>
+            {
+                h.Associative = true;   // set before AppendLoop so the hatch is bound to the curve
+                h.AppendLoop(HatchLoopTypes.Outermost, new ObjectIdCollection { boundary.ObjectId });
+            });
+            if (!hid.IsNull) return hid;
+
+            var verts = new Point2dCollection();
+            var bulges = new DoubleCollection();
+            for (int i = 0; i < boundary.NumberOfVertices; i++) { verts.Add(boundary.GetPoint2dAt(i)); bulges.Add(0.0); }
+            return TryHatch(btr, tr, scale, h => h.AppendLoop(HatchLoopTypes.Polyline, verts, bulges));
+        }
+
+        /// <summary>Create an AR-CONC hatch on the poché layer and add ONE loop via <paramref name="addLoop"/>.
+        /// On any failure the half-built hatch is erased and Null returned (the outline still shows).</summary>
+        private static ObjectId TryHatch(BlockTableRecord btr, Transaction tr, double scale, Action<Hatch> addLoop)
+        {
+            Hatch hatch = null;
+            try
+            {
+                hatch = new Hatch { Layer = WallBuilder.HatchLayer };
+                hatch.SetDatabaseDefaults();
+                hatch.Layer = WallBuilder.HatchLayer;
+                btr.AppendEntity(hatch);
+                tr.AddNewlyCreatedDBObject(hatch, true);
+
+                hatch.SetHatchPattern(HatchPatternType.PreDefined, "AR-CONC");
+                hatch.PatternScale = scale <= 0 ? 1.0 : scale;
+                hatch.SetHatchPattern(HatchPatternType.PreDefined, "AR-CONC");   // re-apply so the scale takes
+                addLoop(hatch);
+                hatch.EvaluateHatch(true);
+                return hatch.ObjectId;
+            }
+            catch
+            {
+                try { hatch?.Erase(); } catch { }
+                return ObjectId.Null;
+            }
+        }
+
+        /// <summary>A single line in the block (colorIndex 256 = ByLayer).</summary>
+        private static void AddLine(BlockTableRecord btr, Transaction tr, Point3d a, Point3d b, string layer, int colorIndex)
+        {
+            var ln = new Line(a, b) { Layer = layer };
+            if (colorIndex != 256) ln.ColorIndex = colorIndex;
+            btr.AppendEntity(ln);
+            tr.AddNewlyCreatedDBObject(ln, true);
         }
 
         [CommandMethod("CCSTAIRNUM")]
@@ -265,6 +401,57 @@ namespace CarsonCore
                 InsertAtOrigin(tr, db, btrId, WallXData.StairNumMarker, id, "A-ANNO");
             });
             ed.WriteMessage("\nSteps numbered along the flight.");
+        }
+
+        /// <summary>
+        /// OPTIONAL manual override for the split (staggered) landing. CCSTAIRSEC now AUTO-DETECTS the
+        /// connecting run between two landings (its step count = design risers − the steps the flights
+        /// draw), so this command is normally unnecessary. Use it only to FORCE a count when the path
+        /// has no two-landing turn for auto-detection to act on; the section uses the auto value
+        /// whenever it finds a real connector, otherwise it falls back to the count set here.
+        /// </summary>
+        [CommandMethod("CCSTAIRSPLIT")]
+        public void CcStairSplit()
+        {
+            Editor ed = Doc.Editor;
+            if (!PickStair(ed, "\nSelect a stair to set its split (staggered) landing: ", out Guid id)) return;
+
+            var o = new PromptIntegerOptions("\nIntermediate steps at the mid-landing (0 = flat) <2>: ")
+            {
+                DefaultValue = 2, UseDefaultValue = true, AllowNegative = false,
+            };
+            PromptIntegerResult ir = ed.GetInteger(o);
+            if (ir.Status != PromptStatus.OK) return;
+            int steps = Math.Max(0, Math.Min(12, ir.Value));
+
+            bool hadSection = false, hasTurn = false;
+            Txn.Run((tr, db) =>
+            {
+                StairRecord rec = StairStore.Load(tr, db, id);
+                if (rec == null) { ed.WriteMessage("\nStair record not found."); return; }
+
+                List<Point3d> cl = StairPath.Centerline(rec.Path, rec.Width, rec.Side);
+                rec.Profile = StairPath.Runs(cl, rec.Risers, rec.Going, rec.Width);
+                StairPath.ApplySplit(rec.Profile, rec.Risers, steps);
+                rec.ComputeElevations();
+                StairStore.Save(tr, db, rec);
+
+                foreach (StairPath.StairRun run in rec.Profile) if (run.Landing) hasTurn = true;
+                hadSection = HasTagged(tr, db, WallXData.StairSecMarker, id);
+                ed.WriteMessage("\nDeveloped profile: " + DescribeProfile(rec.Profile));
+            });
+
+            if (steps > 0 && !hasTurn)
+                ed.WriteMessage("\nThis stair is a single straight flight — there's no mid-landing to split.");
+            else if (steps <= 0)
+                ed.WriteMessage("\nSplit cleared — the mid-landing is flat.");
+            else
+                ed.WriteMessage($"\nSplit landing set: {steps} intermediate step(s) — lower slab -> steps -> upper slab.");
+            ed.WriteMessage("\nNote: CCSTAIRSEC auto-detects the connector from the plan — this manual value " +
+                            "is only used if no two-landing turn is found.");
+            ed.WriteMessage(hadSection
+                ? "\nRe-run CCSTAIRSEC to redraw the section."
+                : "\nRun CCSTAIRSEC to draw the section.");
         }
 
         /// <summary>CCSWAP routes here for stairs (now freehand path-based).</summary>
@@ -304,6 +491,15 @@ namespace CarsonCore
             FindNearbyWall(rec.Path.Count > 0 ? rec.Path[0] : Point3d.Origin, out _, out int wallSide);
             RailMode finalRail = ResolveRail((RailMode)nrail, wallSide, nside);
             List<Point3d> cl = StairPath.Centerline(rec.Path, nw, nside);
+            // Re-capture the developed profile from the new params, so the section stays in sync —
+            // but preserve any explicit split (set via CCSTAIRSPLIT) across the geometry edit.
+            int prevSplit = 0;
+            if (rec.Profile != null)
+                foreach (StairPath.StairRun run in rec.Profile)
+                    if (run.Landing && run.Steps > prevSplit) prevSplit = run.Steps;
+            rec.Profile = StairPath.Runs(cl, rec.Risers, rec.Going, nw);
+            StairPath.ApplySplit(rec.Profile, rec.Risers, prevSplit);
+            rec.ComputeElevations();
 
             int placed = 0;
             bool hadNumbers = false, hadSection = false;
@@ -374,6 +570,32 @@ namespace CarsonCore
 
         // ---- drawing helpers ----
 
+        /// <summary>Human-readable developed profile with step counts and TRUE plan lengths, e.g.
+        /// "Flight 8r/1869mm -> Landing(L1=1100,L2=1100; split 2) -> Flight 6r/1335mm", echoed to the
+        /// command line so the detected flights/landings, their lengths and any split are visible at a
+        /// glance (and can be compared directly against the plan).</summary>
+        private static string DescribeProfile(IEnumerable<StairPath.StairRun> runs)
+        {
+            if (runs == null)
+                return "(none)";
+            var parts = new List<string>();
+            foreach (StairPath.StairRun r in runs)
+            {
+                if (!r.Landing)
+                {
+                    parts.Add($"Flight {r.Risers}r/{r.Length:0}mm");
+                }
+                else
+                {
+                    string len = r.Length2 > 0 ? $"L1={r.Length:0},L2={r.Length2:0}" : $"len={r.Length:0}";
+                    parts.Add(r.Steps > 0
+                        ? $"Landing({len}; split {r.Steps} step{(r.Steps == 1 ? "" : "s")})"
+                        : $"Landing({len})");
+                }
+            }
+            return parts.Count > 0 ? string.Join(" -> ", parts) : "(none)";
+        }
+
         private static (Point3d pos, double h, string s) UpText(List<Point3d> centerline, double going, double w)
         {
             if (!WallBuilder.PointAtDist(centerline, going * 0.5, out Point3d c, out Vector3d d))
@@ -414,49 +636,6 @@ namespace CarsonCore
                 try { dim.RecomputeDimensionBlock(true); } catch { }
             }
             catch { }
-        }
-
-        /// <summary>Concrete poché in model space from a local boundary translated to <paramref name="at"/>.
-        /// Tagged to the stair so it's erased/redrawn with the section; sent behind the linework.</summary>
-        private static void AddSectionHatchWorld(Transaction tr, Database db, List<Point3d> localBoundary,
-                                                 Point3d at, double scale, Guid id)
-        {
-            if (localBoundary == null || localBoundary.Count < 3)
-                return;
-            try
-            {
-                LayerStandards.EnsureLayer(tr, db, WallBuilder.HatchLayer);
-                var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
-                var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
-
-                var hatch = new Hatch { Layer = WallBuilder.HatchLayer };
-                hatch.SetDatabaseDefaults();
-                hatch.Layer = WallBuilder.HatchLayer;
-                ms.AppendEntity(hatch);
-                tr.AddNewlyCreatedDBObject(hatch, true);
-
-                hatch.SetHatchPattern(HatchPatternType.PreDefined, "ANSI31");
-                hatch.PatternScale = scale <= 0 ? 1.0 : scale;
-                hatch.SetHatchPattern(HatchPatternType.PreDefined, "ANSI31");
-
-                var verts = new Point2dCollection();
-                var bulges = new DoubleCollection();
-                foreach (Point3d p in localBoundary)
-                {
-                    verts.Add(new Point2d(p.X + at.X, p.Y + at.Y));
-                    bulges.Add(0.0);
-                }
-                hatch.AppendLoop(HatchLoopTypes.Polyline, verts, bulges);
-                hatch.EvaluateHatch(true);
-                hatch.XData = WallXData.IdXData(WallXData.StairSecMarker, id);
-
-                var dot = (DrawOrderTable)tr.GetObject(ms.DrawOrderTableId, OpenMode.ForWrite);
-                dot.MoveToBottom(new ObjectIdCollection { hatch.ObjectId });
-            }
-            catch
-            {
-                // section still draws without the fill (e.g. a self-intersecting boundary)
-            }
         }
 
         private static void AddText(BlockTableRecord btr, Transaction tr, Point3d pos, double height, string s)

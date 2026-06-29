@@ -22,6 +22,12 @@ namespace CarsonCore
         public int Rail = (int)RailMode.Auto;          // railing mode (RailMode)
         public List<Point3d> Path = new List<Point3d>(); // world CORNER path (clicked)
 
+        /// <summary>The developed profile captured when the stair was drawn: the ordered runs —
+        /// flights (each with its actual step count) and the landings/turns between them. The
+        /// section is drawn straight from this, so it always matches the plan. Empty for records
+        /// saved before this was added (the section then re-derives it from <see cref="Path"/>).</summary>
+        public List<StairPath.StairRun> Profile = new List<StairPath.StairRun>();
+
         public static StairRecord From(StairSolution s)
         {
             return new StairRecord
@@ -49,6 +55,22 @@ namespace CarsonCore
             p.Flight1Risers = Flight1Risers;
             p.Flight2Risers = Flight2Risers;
             p.Height = Height;
+        }
+
+        /// <summary>Walk the developed profile once and stamp each run's START elevation (Z). A flight
+        /// climbs Risers·Riser; a SPLIT landing climbs Steps·Riser (lower slab → upper slab); a flat
+        /// landing doesn't climb. Derived in a single pass so the per-landing Z can never drift from
+        /// the step counts that produce it — this is the "explicit Z of every landing" the section reads.</summary>
+        public void ComputeElevations()
+        {
+            double z = 0;
+            if (Profile == null)
+                return;
+            foreach (StairPath.StairRun run in Profile)
+            {
+                run.Z = z;
+                z += run.Rise * Riser;
+            }
         }
     }
 
@@ -90,6 +112,19 @@ namespace CarsonCore
                 new TypedValue((int)DxfCode.Int32, r.Path.Count));
             foreach (Point3d p in r.Path)
                 rb.Add(new TypedValue((int)DxfCode.XCoordinate, p));
+            // Developed profile (flights + turns) appended after the path; each run is
+            // [landing-flag, risers, length, steps, length2]. Older records simply omit this tail (or
+            // omit later fields — Parse keys off the stride).
+            rb.Add(new TypedValue((int)DxfCode.Int32, r.Profile?.Count ?? 0));
+            if (r.Profile != null)
+                foreach (StairPath.StairRun run in r.Profile)
+                {
+                    rb.Add(new TypedValue((int)DxfCode.Int16, (short)(run.Landing ? 1 : 0)));
+                    rb.Add(new TypedValue((int)DxfCode.Int32, run.Risers));
+                    rb.Add(new TypedValue((int)DxfCode.Real, run.Length));
+                    rb.Add(new TypedValue((int)DxfCode.Int32, run.Steps));   // split-landing intermediate risers
+                    rb.Add(new TypedValue((int)DxfCode.Real, run.Length2));  // second landing platform's depth (0 = single)
+                }
             var xrec = new Xrecord { Data = rb };
             dict.SetAt(r.Id.ToString("N"), xrec);
             tr.AddNewlyCreatedDBObject(xrec, true);
@@ -159,8 +194,33 @@ namespace CarsonCore
                     rec.Side = Convert.ToInt16(v[10].Value);
                     rec.Rail = Convert.ToInt16(v[11].Value);
                     int count = Convert.ToInt32(v[12].Value);
-                    for (int i = 0; i < count && 13 + i < v.Length; i++)
-                        rec.Path.Add((Point3d)v[13 + i].Value);
+                    int i = 13;
+                    for (int k = 0; k < count && i < v.Length; k++, i++)
+                        rec.Path.Add((Point3d)v[i].Value);
+                    // Developed profile tail (optional — absent in older records). The profile is the
+                    // last section written, so the remaining values are exactly count × stride: a
+                    // 5-wide run carries Steps + the second landing length; a 4-wide run has Steps only;
+                    // a 3-wide run is the oldest format (Steps = 0, Length2 = 0).
+                    if (i < v.Length)
+                    {
+                        int pc = Convert.ToInt32(v[i++].Value);
+                        int stride = 3;
+                        if (pc > 0)
+                        {
+                            if (v.Length - i == pc * 5) stride = 5;
+                            else if (v.Length - i == pc * 4) stride = 4;
+                        }
+                        for (int k = 0; k < pc && i + stride - 1 < v.Length; k++)
+                        {
+                            bool landing = Convert.ToInt16(v[i++].Value) != 0;
+                            int risers = Convert.ToInt32(v[i++].Value);
+                            double len = Convert.ToDouble(v[i++].Value);
+                            int steps = stride >= 4 ? Convert.ToInt32(v[i++].Value) : 0;
+                            double len2 = stride >= 5 ? Convert.ToDouble(v[i++].Value) : 0;
+                            rec.Profile.Add(new StairPath.StairRun
+                            { Landing = landing, Risers = risers, Length = len, Steps = steps, Length2 = len2 });
+                        }
+                    }
                 }
                 return rec;
             }

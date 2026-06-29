@@ -20,6 +20,11 @@
     <AcadDir>C:\Program Files\Autodesk\AutoCAD 2024\</AcadDir>
     <!-- Known folder the freshly built DLL is copied to for NETLOAD. -->
     <LoadDir>$(MSBuildProjectDirectory)\..\..\load\</LoadDir>
+
+    <!-- The post-build copy to the load folder (CopyToLoadFolder) can't overwrite load\CarsonCore.dll while
+         a running AutoCAD has it loaded — that lock is EXPECTED during a live session, not a build problem.
+         Demote MSB3021 to a message so the build stays warning-free; the target prints a clear note instead. -->
+    <MSBuildWarningsAsMessages>$(MSBuildWarningsAsMessages);MSB3021</MSBuildWarningsAsMessages>
   </PropertyGroup>
 
   <!-- WinForms (swap dialog) + Windows context menu — .NET Framework assemblies. -->
@@ -44,17 +49,24 @@
     </Reference>
   </ItemGroup>
 
-  <!-- Post-build: copy the DLL to the load folder. Warn (don't fail) if it's locked
-       because AutoCAD still has the previous build loaded. Retries="0" avoids a 10s
-       retry storm — fail fast to a single warning. -->
+  <!-- Post-build: refresh the NETLOAD copy in the load folder. While AutoCAD is running it holds
+       load\CarsonCore.dll locked, so the copy is skipped — that's expected (MSB3021 is demoted to a message
+       above), and we print a clear note telling the user to restart AutoCAD to pick up this build. When
+       AutoCAD is closed the copy succeeds. The canonical build output in bin\ is always produced regardless.
+       Retries="0" avoids a 10s retry storm. -->
   <Target Name="CopyToLoadFolder" AfterTargets="Build">
     <MakeDir Directories="$(LoadDir)" />
-    <Message Importance="high" Text="Load folder: $(LoadDir) (copy is skipped with a warning if AutoCAD holds the DLL)" />
     <Copy SourceFiles="$(TargetPath)"
-          DestinationFolder="$(LoadDir)"
+          DestinationFiles="$(LoadDir)CarsonCore.dll"
           OverwriteReadOnlyFiles="true"
           Retries="0"
-          ContinueOnError="WarnAndContinue" />
+          ContinueOnError="true">
+      <Output TaskParameter="CopiedFiles" ItemName="_CarsonLoaded" />
+    </Copy>
+    <Message Importance="high" Condition="'@(_CarsonLoaded)' != ''"
+             Text="Carson: updated $(LoadDir)CarsonCore.dll — NETLOAD it in AutoCAD." />
+    <Message Importance="high" Condition="'@(_CarsonLoaded)' == ''"
+             Text="Carson: load\CarsonCore.dll is locked by a running AutoCAD and was NOT updated. Restart AutoCAD to load this build (fresh DLL: $(TargetPath))." />
   </Target>
 
 </Project>
