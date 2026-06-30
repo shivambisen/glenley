@@ -58,6 +58,7 @@ namespace CarsonCore
         private const double MasonryScale = 12.0;   // masonry hatch scale (walls/parapet)
         private const double HiddenLt = 30.0;       // HIDDEN linetype dash scale for beyond/hidden lines
         private const string StairLayer = "A-SECT"; // stair drawn at normal weight here, never a bold layer
+        private const double StairBeamDepth = 350.0; // bearing beam under a stair landing/floor at a wall
 
         private SectionGenerator(Transaction tr, Database db, Guid id, Point3d place, ViewDir dir)
         {
@@ -386,21 +387,57 @@ namespace CarsonCore
         /// outline (HIDDEN linetype when hidden); finish + nosing detail at normal weight.</summary>
         private void DrawFolded(StairPath.FoldedResult sec, double along0, double ffl, double ltScale, bool beyond, int homeLevel, double stairWidth)
         {
-            List<(double lo, double hi)> walls = wallSpans.TryGetValue(homeLevel, out var ws) ? ws : null;
-            double reach = Math.Max(stairWidth * 2.0, 1200.0);   // how far a floor slab may stretch to a wall
-            var cutLoops = new List<Point3d[]>();
+            List<(double lo, double hi)> wallsA = wallSpans.TryGetValue(homeLevel, out var ws) ? ws : null;
+            double reach = Math.Max(stairWidth * 2.0, 1200.0);   // how far a slab may reach a wall to bear on it
 
+            // Walls in the SAME (world) coords as the emitted stair geometry, so bearing/clipping is correct
+            // regardless of where the section is placed (place.X can be non-zero).
+            var walls = new List<(double lo, double hi)>();
+            if (wallsA != null)
+                foreach ((double lo, double hi) w in wallsA)
+                    walls.Add((place.X + Math.Min(w.lo, w.hi), place.X + Math.Max(w.lo, w.hi)));
+
+            // Transform every slab boundary to world points up front.
+            var items = new List<(StairPath.StairBoundary B, Point3d[] Pts)>();
             foreach (StairPath.StairBoundary b in sec.Boundaries)
             {
                 if (b.Pts.Count < 3) continue;
                 var pts = new Point3d[b.Pts.Count];
                 for (int i = 0; i < b.Pts.Count; i++) pts[i] = SP(along0 + b.Pts[i].X, ffl + b.Pts[i].Y);
+                items.Add((b, pts));
+            }
+
+            // The mid flight must BEAR on the wall it runs into, not cross it. Find the wall the TURN (its
+            // landings + the stacked connector) reaches on its far side and clip every turn element to that
+            // wall's far face. Flights are left untouched — the upper flight legitimately runs out over a wall.
+            double turnMin = double.MaxValue, turnMax = double.MinValue;
+            foreach ((StairPath.StairBoundary B, Point3d[] Pts) it in items)
+                if (it.B.Kind == "Landing" || it.B.Kind == "Connector")
+                    foreach (Point3d p in it.Pts) { if (p.X < turnMin) turnMin = p.X; if (p.X > turnMax) turnMax = p.X; }
+
+            bool hasWall = false; double rightLimit = turnMax;
+            if (turnMax > double.MinValue)
+            {
+                double best = double.MaxValue;
+                foreach ((double lo, double hi) w in walls)
+                    if (w.hi <= turnMax + reach && w.hi >= turnMin - 1 && Math.Abs(w.hi - turnMax) < best)
+                    { best = Math.Abs(w.hi - turnMax); rightLimit = w.hi; hasWall = true; }
+            }
+            // Bearing edge (the band at turnMax) snaps to the wall's far face; anything past it is clipped off.
+            Func<double, double> clip = x => !hasWall ? x : (x >= turnMax - 1.0 || x > rightLimit ? rightLimit : x);
+
+            var cutLoops = new List<Point3d[]>();
+            foreach ((StairPath.StairBoundary b, Point3d[] pts) in items)
+            {
+                if (b.Kind == "Landing" || b.Kind == "Connector")
+                    for (int i = 0; i < pts.Length; i++) pts[i] = new Point3d(clip(pts[i].X), pts[i].Y, 0.0);
 
                 if (beyond) { StairOutline(pts, false, ltScale); continue; }    // whole stair beyond → hidden
                 if (b.Hatch)
                 {
-                    if (b.Kind == "Floor") EmbedFloorIntoWalls(pts, walls, reach);   // bear on the supporting wall
+                    if (b.Kind == "Floor") EmbedFloorIntoWalls(pts, walls, reach);   // floor stretches to its wall
                     cutLoops.Add(pts);                                                // merged below into one member
+                    BearingBeam(pts, walls, cutLoops);     // 350-deep beam where the slab bears on a wall
                     continue;
                 }
                 StairOutline(pts, b.Solid, ltScale);                            // beyond flight: normal, HIDDEN if hidden
@@ -412,15 +449,52 @@ namespace CarsonCore
             if (beyond)
             {
                 foreach (StairSeg sg in sec.DetailSegs)
-                    StairSegLine(along0, ffl, sg, dashed: true, ltScale);
+                    DrawClippedSeg(along0, ffl, sg, dashed: true, ltScale, clip);
                 return;
             }
             foreach (StairSeg sg in sec.FinishSegs) StairSegLine(along0, ffl, sg, dashed: false, ltScale);
-            foreach (StairSeg sg in sec.DetailSegs) StairSegLine(along0, ffl, sg, dashed: false, ltScale);
+            foreach (StairSeg sg in sec.DetailSegs) DrawClippedSeg(along0, ffl, sg, dashed: false, ltScale, clip);
+        }
+
+        /// <summary>Where a cut horizontal stair slab (landing or floor) bears on a wall, add a
+        /// <see cref="StairBeamDepth"/>-deep concrete beam at that wall — top flush with the slab top,
+        /// spanning the bearing (the wall ∩ slab) — merged into the stair's cut concrete. Detects an edge
+        /// sitting on a wall's far face OR the slab spanning over the wall.</summary>
+        private void BearingBeam(Point3d[] slab, List<(double lo, double hi)> walls, List<Point3d[]> cutLoops)
+        {
+            if (walls == null || walls.Count == 0 || slab.Length < 3) return;
+            double x0 = double.MaxValue, x1 = double.MinValue, topY = double.MinValue;
+            foreach (Point3d p in slab) { if (p.X < x0) x0 = p.X; if (p.X > x1) x1 = p.X; if (p.Y > topY) topY = p.Y; }
+            foreach ((double lo, double hi) w in walls)
+            {
+                bool bears = Math.Abs(x1 - w.hi) < 2.0 || Math.Abs(x0 - w.lo) < 2.0   // an edge on the wall's far face
+                          || (x0 <= w.lo + 1 && x1 >= w.hi - 1);                       // or the slab spans the wall
+                if (!bears) continue;
+                double lo = Math.Max(w.lo, x0), hi = Math.Min(w.hi, x1);   // beam over the bearing (wall ∩ slab)
+                if (hi - lo < 1) continue;
+                cutLoops.Add(new[]
+                {
+                    new Point3d(lo, topY - StairBeamDepth, 0), new Point3d(hi, topY - StairBeamDepth, 0),
+                    new Point3d(hi, topY, 0),                  new Point3d(lo, topY, 0),
+                });
+            }
+        }
+
+        /// <summary>Draw a stair overlay segment with its X clipped by <paramref name="clip"/> (so connector
+        /// step nosings stop at the bearing wall like the slabs they sit on).</summary>
+        private void DrawClippedSeg(double along0, double ffl, StairSeg sg, bool dashed, double ltScale, Func<double, double> clip)
+        {
+            LayerStandards.EnsureLayer(tr, db, StairLayer);
+            Point3d a = SP(along0 + sg.A.X, ffl + sg.A.Y), b = SP(along0 + sg.B.X, ffl + sg.B.Y);
+            a = new Point3d(clip(a.X), a.Y, 0); b = new Point3d(clip(b.X), b.Y, 0);
+            var ln = new Line(a, b) { Layer = StairLayer };
+            if (dashed) { try { ln.Linetype = "HIDDEN"; } catch { } ln.LinetypeScale = ltScale; }
+            ms.AppendEntity(ln); tr.AddNewlyCreatedDBObject(ln, true); Tag(ln);
         }
 
         /// <summary>Stretch a horizontal floor slab's vertical edge to embed into the nearest cut wall on
-        /// that side (within <paramref name="reach"/>), so the stair bears on the wall with no daylight.</summary>
+        /// that side (within <paramref name="reach"/>), so the stair bears on the wall with no daylight.
+        /// <paramref name="walls"/> are in the SAME (world) coords as <paramref name="rect"/>.</summary>
         private static void EmbedFloorIntoWalls(Point3d[] rect, List<(double lo, double hi)> walls, double reach)
         {
             if (walls == null || walls.Count == 0 || rect.Length < 4) return;

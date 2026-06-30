@@ -93,6 +93,35 @@ namespace CarsonCore
             return counts;
         }
 
+        /// <summary>Treads the plan places on the PERPENDICULAR connecting run — the mid flight of a
+        /// switchback that crosses the section. Counted by the SAME walk the plan uses (a tread every
+        /// <paramref name="going"/>, skipped within width/2 of an interior vertex — the landing zones),
+        /// but keeping ONLY the treads on segments PERPENDICULAR to the main flight axis. This is the
+        /// connector's true step count, so the section's stacked mid steps equal exactly what the plan
+        /// draws — instead of being reconstructed as a leftover (which could migrate a step from the mid
+        /// flight onto a main flight).</summary>
+        public static int ConnectorTreadCount(IList<Point3d> centerline, double going, double width, int maxTreads)
+        {
+            if (centerline == null || centerline.Count < 2 || going <= 0)
+                return 0;
+            double landingHalf = width / 2.0;
+            double[] vertexDist = CumulativeVertexDist(centerline);
+            double total = vertexDist[vertexDist.Length - 1];
+            bool[] parallel = SegmentsAlongAxis(centerline);
+            int count = 0;
+            for (int i = 1; i <= 100000 && count < maxTreads; i++)
+            {
+                double d = i * going;
+                if (d > total + 1e-6)
+                    break;
+                if (InLanding(d, vertexDist, landingHalf))
+                    continue;
+                if (!parallel[SegmentOf(d, vertexDist)])
+                    count++;   // a tread on the perpendicular connecting run
+            }
+            return count;
+        }
+
         /// <summary>Unit direction of the longest centerline segment — the main flight axis.</summary>
         private static Vector3d MainAxis(IList<Point3d> cl)
         {
@@ -318,29 +347,45 @@ namespace CarsonCore
             foreach (StairRun r in runs)
                 if (!r.Landing) r.Dir = fd < flightDirs.Count ? flightDirs[fd++] : +1;
 
-            // Account for EVERY riser of the design height, and AUTO-DETECT the connecting run with no
-            // user input: the risers the flights don't reach are the short connecting run between the
-            // two landings of a turn, so they become that turn's split steps — but ONLY when the turn
-            // really has TWO distinct plan landings (Length2 > 0). A plain single landing (or a straight
-            // run) instead takes the leftover into a flight, so a flat half-turn never gets a spurious
-            // step. This makes CCSTAIRSPLIT unnecessary for the normal case — the connector count comes
-            // straight from (design risers − the steps the flights draw).
-            int flightTotal = 0;
-            foreach (StairRun r in runs)
-                if (!r.Landing) flightTotal += r.Risers;
-            int extra = totalRisers - flightTotal;
-            if (extra > 0)
+            // The mid (connecting) run's steps come straight from the PLAN: count the treads the plan
+            // draws on the PERPENDICULAR connecting run and pin the turn to exactly that. This is what
+            // makes the section's stacked mid steps match the plan (e.g. a plan 6/4/6 reads 6/4/6, not
+            // 6/3/7). The old code reconstructed the connector as a leftover (design risers − the flight
+            // steps), which could quietly shift a step off the mid flight onto a main flight when the
+            // stored riser total and the drawn treads didn't perfectly reconcile.
+            int connectorTreads = ConnectorTreadCount(centerline, going, width, Math.Max(1, totalRisers));
+            StairRun connector = connectorTreads > 0 ? (InteriorSplitLanding(runs) ?? InteriorLanding(runs)) : null;
+            if (connector != null)
             {
-                // Auto-detect the connecting run: prefer a turn with TWO landings, but fall back to ANY
-                // interior turn (a normal half-turn with a single landing still gets the connector). Only
-                // a straight run with no turn at all sends the leftover into a flight.
-                StairRun split = InteriorSplitLanding(runs) ?? InteriorLanding(runs);
-                if (split != null) split.Steps = extra;        // auto connector steps (no CCSTAIRSPLIT needed)
-                else AddToLongestFlight(runs, extra);          // straight run, no turn: extend the flight
+                connector.Steps = connectorTreads;             // mid steps = exactly what the plan draws
+                // Reconcile to the design height by nudging ONLY the remainder (typically the single top
+                // riser that lands on the floor with no plan tread) onto the longest flight — the
+                // connector stays true to the plan.
+                int drawn = 0;
+                foreach (StairRun r in runs) drawn += r.Rise;
+                int extra = totalRisers - drawn;
+                if (extra != 0) AddToLongestFlight(runs, extra);
             }
-            else if (extra < 0)
+            else
             {
-                AddToLongestFlight(runs, extra);               // trim the overcount off the longest flight
+                // No perpendicular connecting run (a straight flight, or a flat/bare turn). Keep the
+                // leftover accounting: risers the flights don't reach become an interior turn's split
+                // steps when there is one, else extend/trim the longest flight. So a flat half-turn never
+                // gets a spurious step, and CCSTAIRSPLIT stays unnecessary for the normal case.
+                int flightTotal = 0;
+                foreach (StairRun r in runs)
+                    if (!r.Landing) flightTotal += r.Risers;
+                int extra = totalRisers - flightTotal;
+                if (extra > 0)
+                {
+                    StairRun split = InteriorSplitLanding(runs) ?? InteriorLanding(runs);
+                    if (split != null) split.Steps = extra;
+                    else AddToLongestFlight(runs, extra);
+                }
+                else if (extra < 0)
+                {
+                    AddToLongestFlight(runs, extra);
+                }
             }
             return runs;
         }
@@ -592,10 +637,15 @@ namespace CarsonCore
                     double lenB = rn.Length2 > 1.0 ? rn.Length2 : lenA;
                     double xNear = x, aFar = xNear + d * lenA;
                     double bl = Math.Min(xNear, aFar), br = Math.Max(xNear, aFar);
-                    bool landCut = cutFlight == 0 || flightOrdinal == cutOrdinal;   // Landing A belongs to the flight just below
+                    // The two landings of a turn belong to DIFFERENT flights: Landing A to the flight just
+                    // BELOW it (flightOrdinal), Landing B (the top landing) to the flight just ABOVE it
+                    // (flightOrdinal+1). Each is hatched only when ITS flight is the one cut — so sectioning
+                    // the lower flight cuts Landing A but leaves the top landing as a beyond elevation.
+                    bool landACut = cutFlight == 0 || flightOrdinal == cutOrdinal;
+                    bool landBCut = cutFlight == 0 || flightOrdinal + 1 == cutOrdinal;
 
                     // Landing A — the landing the incoming flight arrives at, at its measured length.
-                    AddLandingSlab(res, bl, br, y, slabT, hatch: landCut, solid: landCut || toward);
+                    AddLandingSlab(res, bl, br, y, slabT, hatch: landACut, solid: landACut || toward);
                     minX = Math.Min(minX, bl);
                     maxX = Math.Max(maxX, br);
 
@@ -619,7 +669,7 @@ namespace CarsonCore
 
                         double b2 = xNear + d * lenB;       // Landing B at its OWN measured length
                         double bbl = Math.Min(xNear, b2), bbr = Math.Max(xNear, b2);
-                        AddLandingSlab(res, bbl, bbr, yTop, slabT, hatch: landCut, solid: landCut || toward);
+                        AddLandingSlab(res, bbl, bbr, yTop, slabT, hatch: landBCut, solid: landBCut || toward);
                         res.Trace.Add($"Turn: LandingA[{bl:0},{br:0}]@{y:0} len={lenA:0}; Connector {m}r to {yTop:0}; LandingB[{bbl:0},{bbr:0}]@{yTop:0} len={lenB:0}");
                         y = yTop;
                         minX = Math.Min(minX, Math.Min(cbl, bbl));
@@ -628,7 +678,7 @@ namespace CarsonCore
                     }
                     else
                     {
-                        res.Trace.Add($"Landing [{bl:0},{br:0}] at y={y:0} len={lenA:0} hatch={landCut}");
+                        res.Trace.Add($"Landing [{bl:0},{br:0}] at y={y:0} len={lenA:0} hatch={landACut}");
                         x = aFar;
                     }
                     continue;
