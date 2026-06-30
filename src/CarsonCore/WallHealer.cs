@@ -30,7 +30,7 @@ namespace CarsonCore
         }
 
         /// <summary>Guarded, single-transaction entry. Used by CCWALLHEAL, CCWALL/CCCOL and the reactor.</summary>
-        public static void Heal()
+        public static void Heal(IReadOnlyList<Point3d> dirtyPoints = null)
         {
             Document doc = Application.DocumentManager.MdiActiveDocument;
             if (doc == null)
@@ -39,7 +39,7 @@ namespace CarsonCore
             WallReactor.Suspend();
             try
             {
-                Txn.Run((tr, db) => HealAll(tr, db));
+                Txn.Run((tr, db) => HealAll(tr, db, dirtyPoints));
                 // Re-trace rooms against the now-committed walls (boundary tracing must run outside
                 // the heal transaction). Reactor stays suspended so the redraw doesn't re-trigger.
                 try { RoomBuilder.Refresh(doc); } catch { }
@@ -56,10 +56,20 @@ namespace CarsonCore
 
         /// <summary>Regenerate all wall faces + opening symbols. Must run inside a transaction
         /// (and with the reactor suspended).</summary>
-        public static void HealAll(Transaction tr, Database db)
+        public static void HealAll(Transaction tr, Database db, IReadOnlyList<Point3d> dirtyPoints = null)
         {
             WallXData.EnsureRegApp(tr, db);
             CarsonTypes.RegisterAll(); // ensure the catalog is populated
+
+            // Copied plan geometry shares Carson identity (XData GUIDs duplicate on COPY), so the store/heal
+            // conflate the original and the copy — editing/deleting one then affects the other (the cross-plan
+            // undo, "delete one window → all vanish", the leftover hole). Give every duplicate its OWN identity
+            // first, so each wall/column/opening is independent. No-op when there are no duplicates.
+            DeduplicateIdentities(tr, db);
+
+            // Scope the heal to the edited plan(s) so editing/undo in one plan can't rewrite another.
+            // scope == null ⇒ heal everything (no levels, a single plan, or an edit that couldn't be localised).
+            Func<Point3d, bool> scope = BuildScope(tr, db, dirtyPoints);
 
             var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
             var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
@@ -85,7 +95,7 @@ namespace CarsonCore
                         if (WallXData.ReadAxis(ent, out Guid id, out string role, out double width, out _))
                         {
                             List<Point3d> pts = WallXData.ReadCenterline(ent);
-                            if (pts.Count >= 2)
+                            if (pts.Count >= 2 && (scope == null || scope(Avg(pts))))
                             {
                                 var ax = new Axis { Id = id, Centerline = pts, Width = width, Role = role };
                                 byId[id] = ax;
@@ -97,18 +107,23 @@ namespace CarsonCore
                         }
                         break;
                     case WallXData.ColMarker:
-                        columnIds.Add(oid);
+                        if (scope == null || scope(RepPoint(ent)))
+                            columnIds.Add(oid);
                         break;
                     case WallXData.FaceMarker:
-                        faceIds.Add(oid);
+                        if (scope == null || scope(RepPoint(ent)))
+                            faceIds.Add(oid);
                         break;
                     case WallXData.SymMarker:
-                        symIds.Add(oid);
-                        if (ent is BlockReference br)
+                        if (scope == null || scope(RepPoint(ent)))
                         {
-                            oldSymDefIds.Add(br.BlockTableRecord);
-                            if (WallXData.TryReadSymbolId(br, out Guid sid))
-                                existingRefPos[sid] = br.Position;
+                            symIds.Add(oid);
+                            if (ent is BlockReference br)
+                            {
+                                oldSymDefIds.Add(br.BlockTableRecord);
+                                if (WallXData.TryReadSymbolId(br, out Guid sid))
+                                    existingRefPos[sid] = br.Position;
+                            }
                         }
                         break;
                 }
@@ -196,6 +211,118 @@ namespace CarsonCore
 
             // Keep any placed schedule in sync with the model.
             try { Schedules.Refresh(tr, db); } catch { }
+        }
+
+        // ---- identity de-dup + per-plan scoping (so copies are independent and edits stay local) ----
+
+        /// <summary>Give a fresh identity to any Carson object whose XData GUID duplicates one already seen
+        /// (the result of an AutoCAD COPY of plan geometry). Walls and columns get a new id in place; a copied
+        /// opening symbol gets its OWN <see cref="OpeningRecord"/> (retargeted to the wall under it) and its
+        /// XData repointed — so the original and the copy are fully independent. No-op without duplicates.</summary>
+        private static void DeduplicateIdentities(Transaction tr, Database db)
+        {
+            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+            var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+            var seenAxis = new HashSet<Guid>();
+            var seenCol = new HashSet<Guid>();
+            var seenSym = new HashSet<Guid>();
+
+            // Pass 1: walls + columns. Must run BEFORE symbols, because a copied symbol is retargeted to the
+            // wall under it (FindHostWall returns the wall's CURRENT id) — so walls need their fresh ids first.
+            foreach (ObjectId oid in ms)
+            {
+                if (!(tr.GetObject(oid, OpenMode.ForRead) is Entity ent))
+                    continue;
+                if (WallXData.Marker(ent) == WallXData.AxisMarker)
+                {
+                    if (WallXData.ReadAxis(ent, out Guid aid, out string role, out double w, out bool fill) && !seenAxis.Add(aid))
+                    {
+                        ent.UpgradeOpen();
+                        ent.XData = WallXData.AxisXData(Guid.NewGuid(), role, w, fill);
+                    }
+                }
+                else if (WallXData.Marker(ent) == WallXData.ColMarker)
+                {
+                    if (WallXData.ReadCol(ent, out Guid cid, out string shape, out double ca, out double cb, out bool poche) && !seenCol.Add(cid))
+                    {
+                        ent.UpgradeOpen();
+                        ent.XData = WallXData.ColXData(Guid.NewGuid(), shape, ca, cb, poche);
+                    }
+                }
+            }
+
+            // Pass 2: opening symbols. A duplicate gets its OWN record, retargeted to the (now correctly
+            // id'd) wall under it, and its XData repointed.
+            foreach (ObjectId oid in ms)
+            {
+                if (tr.GetObject(oid, OpenMode.ForRead) is BlockReference br
+                    && WallXData.Marker(br) == WallXData.SymMarker
+                    && WallXData.TryReadSymbolId(br, out Guid sid) && !seenSym.Add(sid))
+                {
+                    OpeningRecord orig = OpeningStore.Load(tr, db, sid);
+                    if (orig == null)
+                        continue;
+                    var copy = new OpeningRecord
+                    {
+                        Id = Guid.NewGuid(), Family = orig.Family, TypeKey = orig.TypeKey,
+                        HostId = orig.HostId, PosDist = orig.PosDist, Width = orig.Width, Hand = orig.Hand,
+                    };
+                    if (OpeningStore.FindHostWall(tr, db, br.Position, out Guid h, out double pd, out double _, out string _))
+                    { copy.HostId = h; copy.PosDist = pd; }
+                    OpeningStore.Save(tr, db, copy);
+                    br.UpgradeOpen();
+                    br.XData = WallXData.SymbolXData(copy.Id, br.Position);
+                }
+            }
+        }
+
+        /// <summary>Build the per-plan scope predicate from the touched points. Returns null (heal
+        /// everything) when there are no points, no building levels, or a single plan origin.</summary>
+        private static Func<Point3d, bool> BuildScope(Transaction tr, Database db, IReadOnlyList<Point3d> dirtyPoints)
+        {
+            if (dirtyPoints == null || dirtyPoints.Count == 0)
+                return null;
+            var origins = new List<Point3d>();
+            foreach (Level l in BuildingModel.Load(tr, db))
+            {
+                bool dup = false;
+                foreach (Point3d o in origins) if (o.DistanceTo(l.PlanOrigin) < 1.0) { dup = true; break; }
+                if (!dup) origins.Add(l.PlanOrigin);
+            }
+            if (origins.Count <= 1)
+                return null;   // single plan → nothing to scope
+            var dirty = new HashSet<int>();
+            foreach (Point3d p in dirtyPoints) dirty.Add(NearestOriginIndex(p, origins));
+            return rep => dirty.Contains(NearestOriginIndex(rep, origins));
+        }
+
+        private static int NearestOriginIndex(Point3d p, List<Point3d> origins)
+        {
+            int best = 0; double bd = double.MaxValue;
+            for (int i = 0; i < origins.Count; i++)
+            {
+                double d = origins[i].DistanceTo(p);
+                if (d < bd) { bd = d; best = i; }
+            }
+            return best;
+        }
+
+        private static Point3d RepPoint(Entity e)
+        {
+            try
+            {
+                Extents3d ex = e.GeometricExtents;
+                return new Point3d((ex.MinPoint.X + ex.MaxPoint.X) / 2, (ex.MinPoint.Y + ex.MaxPoint.Y) / 2, 0);
+            }
+            catch { return Point3d.Origin; }
+        }
+
+        private static Point3d Avg(List<Point3d> pts)
+        {
+            double x = 0, y = 0;
+            foreach (Point3d p in pts) { x += p.X; y += p.Y; }
+            int n = Math.Max(1, pts.Count);
+            return new Point3d(x / n, y / n, 0);
         }
 
         private struct Placement

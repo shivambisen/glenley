@@ -295,8 +295,9 @@ namespace CarsonCore
         /// the upper flight, far landings/floors): ~0.30 mm lineweight, CONTINUOUS by default (solid bold for
         /// the visible "Toward" view). The AutoCAD HIDDEN linetype is also loaded so individual entities can
         /// be switched to dashed for the "Against" (hidden) view. Lineweight display is turned on so the
-        /// weight shows. Returns the layer name.</summary>
-        private static string EnsureBoldLayer(Transaction tr, Database db)
+        /// weight shows. Returns the layer name. Public so the building section (CCSECTION) reuses the
+        /// same bold/HIDDEN convention for its beyond/hidden geometry.</summary>
+        public static string EnsureBoldLayer(Transaction tr, Database db)
         {
             var ltt = (LinetypeTable)tr.GetObject(db.LinetypeTableId, OpenMode.ForRead);
             if (!ltt.Has("HIDDEN"))                            // make HIDDEN available for the dashed (Against) lines

@@ -4,12 +4,19 @@ This explains exactly how `CCSTAIRSEC` builds a stair **section** from a stair d
 `CCSTAIR`, and in particular **how it knows the number of steps in each flight** and the
 mid‑flight connecting run, with no manual input.
 
-The whole pipeline lives in two files:
+The whole pipeline lives in these files:
 
 - `src/CarsonCore/StairSolver.cs` — pure step math (riser / going / count).
 - `src/CarsonCore/StairPath.cs` — geometry: tread placement, flight/landing detection, the
-  developed section (`Folded`).
-- `src/CarsonCore/StairCommands.cs` — the `CCSTAIR` / `CCSTAIRSEC` commands that drive it.
+  developed section (`Runs` → `Folded`).
+- `src/CarsonCore/StairData.cs` — the stored `StairRecord` (path + profile) and
+  `ComputeElevations` (per‑run start heights).
+- `src/CarsonCore/StairCommands.cs` — the `CCSTAIR` / `CCSTAIRSEC` / `CCSTAIRSPLIT` commands that drive it.
+
+The same `StairPath.Runs → StairPath.Folded` engine is reused **verbatim** by the whole‑building
+section (`CCSECTION`, `SectionGenerator.cs`) whenever its cut plane crosses a stair — so a stair in a
+building section and the same stair drawn with `CCSTAIRSEC` share identical geometry and line
+conventions by construction (see §8).
 
 ---
 
@@ -35,9 +42,10 @@ H (floor-to-floor)            clicked CORNER path
             StairRecord.ComputeElevations  → each run's start height Z   (stored profile)
                        │
                        ▼
-              StairPath.Folded  → SWITCHBACK section (faces Toward/Against the upper flight): the cut
-                                  flight + its landing/floor = AR-CONC hatch (normal wt); the beyond side
-                                  (stacked connector + upper flight) = bold, solid (Toward) / dashed (Against).
+              StairPath.Folded  → SWITCHBACK section (cut = Bottom/Upper/Full; faces Toward/Against the
+                                  upper flight): the cut flight + its landing/floor = AR-CONC hatch (normal
+                                  wt); the beyond side (stacked connector + upper flight) = bold, solid
+                                  (Toward) / dashed (Against).
 ```
 
 Everything downstream is derived; nothing is hand-entered. The connector (mid‑flight) step
@@ -206,6 +214,19 @@ sides:
 - **Beyond side** — everything past the plane: the mid **connector** (the stacked steps), the **upper
   flight**, the far landing/floor. Drawn **BOLD** and **not hatched** — SOLID (Toward) or DASHED (Against).
 
+**Which flight does the plane cut?** `CCSTAIRSEC` asks `Flight cut by the section [Bottom/Upper/Full]
+<Bottom>`, which sets `Folded`'s `cutFlight` argument:
+
+| Choice | `cutFlight` | Cut side (hatched) | Beyond side (bold) |
+|---|---|---|---|
+| **Bottom** (default) | `1` | first flight + its landing/floor | upper flight + its landing/floor |
+| **Upper** | `-1` | last flight + its landing/floor | bottom flight + its landing/floor |
+| **Full** | `0` | **every** flight, landing and floor | (nothing beyond) |
+
+The cut‑side landing and floor slabs **follow the cut flight** (`landCut`/`botCut`/`topCut` in `Folded`):
+picking *Bottom* hatches only the bottom‑side landing and floor, never the upper one. **Full** is the
+fully‑developed section — all concrete cut and hatched, nothing drawn beyond the plane.
+
 ```
                                      ┌────────┐  ← upper flight (beyond → BOLD)
                           ┌────────┐ │  stacked
@@ -239,6 +260,11 @@ Either way the beyond side is **bold** (~0.30 mm) so it stays distinct from cons
 | **Connector** (mid flight, stacked) | Solid + bold + step nosings | Dashed + bold, no nosings |
 | **Upper flight + far landing/floor** | Solid + bold | Dashed + bold |
 
+(The table is for **Bottom**; **Upper** just swaps which flight is the cut row and which is beyond.)
+Under **Full** (`cutFlight = 0`) every flight, landing and floor is on the cut side — all AR‑CONC
+hatched at normal weight — so nothing is drawn beyond the plane and the Toward/Against choice has no
+visible effect.
+
 Every slab is emitted as **one closed boundary polygon** (`FoldedResult.Boundaries`), tagged `Hatch`
 (cut → AR‑CONC) and `Solid` (solid vs dashed). The renderer draws each as a **single closed `Polyline`** —
 the watertight outline. Cut slabs are normal weight with an **associative `AR-CONC` hatch** (PatternScale
@@ -249,26 +275,59 @@ fill** (keeping the outline) on a degenerate loop.
 
 ### 7d. The connector (middle flight) — the stacked steps
 
-The connector carries the level change between Landing 1 (at `y`) and Landing 2 (at `y + m·R`). It is
-**never cut**, so it is drawn as the **stacked steps** (a front‑elevation block across the stair width):
-landing 2 sits directly above landing 1 (no horizontal advance), so the upper flight folds back over the
-lower one. `m = N − Σ(flight steps)` (§5); block width `= max(width, going)`; depth `slabT = max(1.5·R, 150)`.
+The connector carries the level change between **Landing A** (at `y`, the landing the flight arrives at)
+and **Landing B** (at `y + m·R`, the landing the upper flight leaves from). It is **never cut**, so it is
+drawn as the **stacked steps** (a front‑elevation block): `m = N − Σ(flight steps)` (§5); rise `m·R`; the
+connector block spans `max(lenA, lenB)`; depth `slabT = max(1.5·R, 150)`.
 
-**How `Folded` draws it.** A single closed boundary `(bl, y) (br, y) (br, y+m·R) (bl, y+m·R)` on the bold
-beyond layer — SOLID (Toward) with a horizontal step nosing at each `y + i·R`, or DASHED (Against, HIDDEN
-linetype, no nosings). Landing 1 below it is a separate slab, **hatched only when its flight is the cut
-one** (so picking *Bottom* leaves the upper landing un‑hatched).
+**Each landing keeps its OWN measured plan length.** Landing A's horizontal length is `Length` and Landing
+B's is `Length2`, taken straight from the collapsed turn (§4) — they are **never** normalised to the stair
+width or a default, so the section overlays the plan horizontally (every landing edge aligns with the
+plan). Only the landings' *horizontal* lengths come from the plan; all vertical geometry (rise, slope,
+waist, `slabT` thickness) is independent of them.
+
+**How `Folded` draws it.** Landing A `(bl, y)…` and Landing B `(bbl, y+m·R)…` are separate closed slabs at
+their own lengths; the connector is one closed boundary `(cbl, y) (cbr, y) (cbr, y+m·R) (cbl, y+m·R)` —
+SOLID (Toward) with a horizontal step nosing at each `y + i·R`, or DASHED (Against, HIDDEN linetype, no
+nosings). Each landing is **hatched only when its flight is the cut one** (so picking *Bottom* leaves the
+upper landing un‑hatched).
 
 ```
-   connector (m = 2), stacked:    Toward: solid + nosings      Against: dashed block (no nosings)
-   ┌───────────────┐  Landing 2   ┌───────────────┐            ┌ ─ ─ ─ ─ ─ ─ ─ ┐
-   │───────────────│  ← nosing    │───────────────│            ┊               ┊
-   └───────────────┘  Landing 1   └───────────────┘            └ ─ ─ ─ ─ ─ ─ ─ ┘
+   each landing at its own plan length (e.g. A = 850, B = 1450), connector m = 2 between them:
+   ┌────────────────────────────┐   Landing B  (len = Length2 = 1450)
+   │────────────────────────────│   ← connector step nosings (rise m·R), block = max(lenA,lenB)
+   └───────────────┘                Landing A  (len = Length = 850)
 ```
 
 ---
 
-## 8. Why earlier versions miscounted (history / gotchas)
+## 8. The same engine draws stairs in the building section
+
+`CCSTAIRSEC` is the **member** section — one stair, drawn on its own. The whole‑building section
+(`CCSECTION`, documented in [`floor-section-generation.md`](floor-section-generation.md)) does **not**
+re‑implement any of the math above: when its cut plane crosses a stair, `SectionGenerator.DrawStair`
+calls the exact same two functions —
+
+```
+StairPath.Runs(centerline, risers, going, width)                      // developed profile (§3–§5)
+StairPath.Folded(origin, riser, going, width, runs, cutFlight, dir)   // switchback geometry (§7)
+```
+
+— then `DrawFolded` paints the returned `Boundaries` into the building section at the stair's
+`(along, FFL)`:
+
+- **Cut slabs** (`Hatch = true`) merge into the building section's structure with its concrete fill.
+- **Beyond slabs** go on the **shared bold layer** (`StairCommands.EnsureBoldLayer`, made `public` for
+  exactly this reuse): SOLID when the storey's view faces the flight, **HIDDEN** (dashed) when it faces
+  away — the same convention `CCSTAIRSEC` uses for Toward/Against.
+
+The `cutFlight` and `dir` are **derived from the building cut**: which flight the cut line crosses and
+which way the section looks. So a stair in a building section and the same stair drawn standalone with
+`CCSTAIRSEC` are pixel‑for‑pixel the same drawing — there is one stair‑section engine, not two.
+
+---
+
+## 9. Why earlier versions miscounted (history / gotchas)
 
 - **Counting steps from segment length** (`round(len/going)+1`) over‑counted, because it ignored
   the landing zones the plan actually skips. Fixed by counting with the *same* tread walk as the
@@ -297,7 +356,7 @@ one** (so picking *Bottom* leaves the upper landing un‑hatched).
 
 ---
 
-## 9. One‑line summary
+## 10. One‑line summary
 
 > **Steps per flight = the treads the plan drops along the centerline (one every `going`, skipping
 > landing zones and perpendicular runs). The connector = `N − Σ flight steps`. Heights accumulate

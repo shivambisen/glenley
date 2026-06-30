@@ -38,6 +38,22 @@ namespace CarsonCore
             PromptPointResult b = ed.GetPoint(new PromptPointOptions("\nCut line — second point: ")
             { UseBasePoint = true, BasePoint = a.Value });
             if (b.Status != PromptStatus.OK) return;
+
+            // Viewing direction — which way the plane looks. Picks which side of the cut is the visible
+            // elevation and which becomes hidden (e.g. a stair's upper flight reads solid one way, dashed
+            // the other). Rendering only; the model is untouched.
+            var pkd = new PromptKeywordOptions("\nViewing direction [North/South/East/West] <South>: ");
+            pkd.Keywords.Add("North"); pkd.Keywords.Add("South");
+            pkd.Keywords.Add("East"); pkd.Keywords.Add("West");
+            pkd.Keywords.Default = "South";
+            pkd.AllowNone = true;
+            PromptResult dr = ed.GetKeywords(pkd);
+            if (dr.Status != PromptStatus.OK && dr.Status != PromptStatus.None) return;
+            ViewDir vdir =
+                (dr.Status == PromptStatus.OK && dr.StringResult == "North") ? ViewDir.North :
+                (dr.Status == PromptStatus.OK && dr.StringResult == "East") ? ViewDir.East :
+                (dr.Status == PromptStatus.OK && dr.StringResult == "West") ? ViewDir.West : ViewDir.South;
+
             PromptPointResult p = ed.GetPoint("\nSection placement point (clear area): ");
             if (p.Status != PromptStatus.OK) return;
 
@@ -53,6 +69,7 @@ namespace CarsonCore
                 RefLevel = refLevel,
                 Placement = p.Value,
                 Scale = 1.0,
+                Dir = vdir,
             };
 
             Txn.Run((tr, db) =>

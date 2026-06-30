@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.Geometry;
 
 namespace CarsonCore
 {
@@ -31,6 +32,11 @@ namespace CarsonCore
         private static readonly HashSet<Guid> pendingStairDeletes = new HashSet<Guid>();
         private static readonly HashSet<Guid> pendingComponentDeletes = new HashSet<Guid>();
         private static readonly HashSet<Guid> pendingRoomDeletes = new HashSet<Guid>();
+        // Plan regions touched since the last heal (edited entities' extents centres). Lets the heal scope
+        // itself to the edited plan instead of regenerating every plan in the drawing. globalDirty forces a
+        // full heal when an edit can't be localised, so we never under-heal.
+        private static readonly List<Point3d> dirtyPoints = new List<Point3d>();
+        private static bool globalDirty;
 
         /// <summary>Markers whose own movement must NOT trigger a wall heal — derived geometry we
         /// regenerate, plus structural objects (beams/slabs/…) that don't affect wall junctions.</summary>
@@ -167,7 +173,10 @@ namespace CarsonCore
                 // React ONLY to walls/columns/openings — a moved component or room label is derived
                 // and doesn't affect wall junctions, so don't trigger a heal for it.
                 if (e.DBObject is Entity ent && WallXData.IsOurs(ent) && !IsDerived(WallXData.Marker(ent)))
+                {
+                    NotePoint(ent);
                     Mark();
+                }
             }
             catch { /* never throw out of an event handler */ }
         }
@@ -190,13 +199,26 @@ namespace CarsonCore
                     pendingComponentDeletes.Add(compId);
                 else if (WallXData.TryReadId(ent, WallXData.RoomMarker, out Guid roomId))
                     pendingRoomDeletes.Add(roomId);
+                NotePoint(ent);   // re-heal the deleted object's plan (so e.g. a removed opening closes its wall)
                 Mark();
             }
             catch { /* never throw out of an event handler */ }
         }
 
-        /// <summary>Ask for a re-heal on the next idle (used by the slide grip).</summary>
-        public static void RequestHeal() => Mark();
+        /// <summary>Ask for a re-heal on the next idle (used by the slide grip). Unlocalised → full heal.</summary>
+        public static void RequestHeal() { globalDirty = true; Mark(); }
+
+        /// <summary>Record the plan region an edited/erased entity sits in, so the heal can scope to it.
+        /// If its position can't be read, fall back to a full heal (never under-heal).</summary>
+        private static void NotePoint(Entity e)
+        {
+            try
+            {
+                Extents3d ex = e.GeometricExtents;
+                dirtyPoints.Add(new Point3d((ex.MinPoint.X + ex.MaxPoint.X) / 2, (ex.MinPoint.Y + ex.MaxPoint.Y) / 2, 0));
+            }
+            catch { globalDirty = true; }
+        }
 
         private static void Mark()
         {
@@ -244,7 +266,11 @@ namespace CarsonCore
                 catch { }
             }
 
-            try { WallHealer.Heal(); } catch { }
+            // Heal only the plan(s) that were edited; an unlocalisable edit forces a full heal.
+            List<Point3d> dirtyPts = globalDirty ? null : new List<Point3d>(dirtyPoints);
+            dirtyPoints.Clear();
+            globalDirty = false;
+            try { WallHealer.Heal(dirtyPts); } catch { }
         }
     }
 }

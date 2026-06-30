@@ -7,12 +7,23 @@ using Autodesk.AutoCAD.Geometry;
 namespace CarsonCore
 {
     /// <summary>
-    /// Builds a combined full-height section from ONE cut line: for each level it maps the cut into
-    /// that level's plan, collects the crossed objects (walls, columns, beams, openings, stair),
-    /// projects them to real Z via the Building height model (§2), and stacks them by FFL into one
-    /// drawing at the section's placement point. Section coords are (X = distance along the cut,
-    /// Y = real elevation). All emitted geometry is tagged SECTION+id so a regen erases + redraws.
-    /// Annotation (grids/datums/dims) is Stage 12D.
+    /// Object-based building section. ONE cut line is propagated to every <see cref="Level"/> (re-based
+    /// by the level's plan origin) and the building is COMPOSED from the model: every wall, column, beam,
+    /// slab, opening and stair is read from its own object, classified against the cutting plane, and
+    /// rendered. Nothing structural is fabricated and the source drawing is never mutated (all emitted
+    /// geometry is NEW and tagged SECTION+id).
+    ///
+    /// Composition rules (the renderer's only job — what's cut, what's beyond, where to project it):
+    ///   • Foundation/plinth, walls, columns, beams, slabs, parapet  → CUT concrete/masonry poché of the
+    ///     REAL sliced extent, hatched by MATERIAL (walls/parapet = masonry, the rest = AR-CONC concrete).
+    ///   • A beam sitting over a wall SUBTRACTS its volume from the wall (the wall stops at the beam
+    ///     underside) — no wall lines behind a beam.
+    ///   • Doors/windows: CUT → section void; VISIBLE-BEYOND → elevation; else nothing.
+    ///   • Stair: inserted ONCE from the CCSTAIRSEC engine at the stair centerline ∩ section line, at a
+    ///     single consistent normal lineweight (no bold outline, no duplicate, no extra offset).
+    ///
+    /// Draw order: foundation → walls → columns → beams → slabs → stair → openings, with all hatches sent
+    /// behind the linework. Section coords are (X = distance along the cut, Y = real elevation).
     /// </summary>
     public sealed class SectionGenerator
     {
@@ -21,20 +32,50 @@ namespace CarsonCore
         private readonly BlockTableRecord ms;
         private readonly Guid id;
         private readonly Point3d place;
+        private readonly Vec2 viewVec;   // which way the plane looks (picks visible vs hidden side)
 
-        private SectionGenerator(Transaction tr, Database db, Guid id, Point3d place)
+        /// <summary>Cut material — drives which hatch a cut element gets.</summary>
+        private enum Material { Masonry, Concrete }
+
+        // Cut element OUTLINES are drawn INLINE (in draw order) on their own layer; their hatches are
+        // deferred and applied at the very end so every fill sits BEHIND the linework.
+        private readonly List<(Polyline outline, Material mat)> cuts = new List<(Polyline, Material)>();
+
+        // The model, collected ONCE. Structural objects carry an explicit level; the rest carry the plan
+        // origin they belong to, so the per-level slice only touches objects that belong to that level.
+        private List<(WallMaster M, Vec2 Origin)> walls;
+        private List<(Vec2 C, double A, double B, Vec2 Origin)> cols;
+        private List<(string Marker, int Level, List<Point3d> Path, double W, double D)> structs;
+        private Dictionary<Guid, List<OpeningRecord>> opsByHost;
+        private List<(OpeningRecord O, Vec2 Center, Vec2 Origin)> ops;
+        private List<(StairRecord S, Vec2 Origin)> stairs;
+        private List<Vec2> origins;   // distinct level plan origins
+        // Cut-wall along-spans per level, so a stair's floor slab can embed into the wall that supports it.
+        private readonly Dictionary<int, List<(double lo, double hi)>> wallSpans = new Dictionary<int, List<(double, double)>>();
+
+        private const double ConcScale = 0.5;       // AR-CONC poché scale (concrete members)
+        private const string MasonryPattern = "ANSI31";
+        private const double MasonryScale = 12.0;   // masonry hatch scale (walls/parapet)
+        private const double HiddenLt = 30.0;       // HIDDEN linetype dash scale for beyond/hidden lines
+        private const string StairLayer = "A-SECT"; // stair drawn at normal weight here, never a bold layer
+
+        private SectionGenerator(Transaction tr, Database db, Guid id, Point3d place, ViewDir dir)
         {
             this.tr = tr;
             this.db = db;
             this.id = id;
             this.place = place;
+            viewVec =
+                dir == ViewDir.North ? new Vec2(0, 1) :
+                dir == ViewDir.South ? new Vec2(0, -1) :
+                dir == ViewDir.East ? new Vec2(1, 0) : new Vec2(-1, 0);
             var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
             ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
         }
 
         public static void Build(Transaction tr, Database db, SectionView view)
         {
-            var g = new SectionGenerator(tr, db, view.Id, view.Placement);
+            var g = new SectionGenerator(tr, db, view.Id, view.Placement, view.Dir);
             g.EraseOld();
 
             List<Level> levels = BuildingModel.Load(tr, db);
@@ -42,7 +83,6 @@ namespace CarsonCore
                 return;
             Level refLvl = levels.FirstOrDefault(l => l.Index == view.RefLevel) ?? levels[0];
 
-            // Footprint-relative cut (drop the reference plan's origin), and the constant direction/length.
             Vec2 fA = V(view.CutA) - V(refLvl.PlanOrigin);
             Vec2 fB = V(view.CutB) - V(refLvl.PlanOrigin);
             Vec2 u = (fB - fA).Unit;
@@ -50,159 +90,842 @@ namespace CarsonCore
             if (len < 1.0)
                 return;
 
+            g.Collect(levels);
+
+            // Draw order: foundation (site) → walls/columns/beams/slabs per level → stair → openings.
+            g.DrawSite(levels, len);
             foreach (Level L in levels)
             {
-                Vec2 cutA = fA + V(L.PlanOrigin);
-                Vec2 cutB = fB + V(L.PlanOrigin);
-                g.SliceLevel(L, cutA, cutB, u, len);
+                var pl = new Plane { A = fA + V(L.PlanOrigin), U = u, N = u.Perp, Len = len };
+                g.SliceLevel(L, pl);
             }
-            g.DrawShell(levels, len);
+            g.DrawStairs(levels, fA, u, len);   // exactly once each, via the CCSTAIRSEC engine
+            g.HatchCuts();                      // all hatches LAST, sent behind the linework
+            g.Annotate(levels, view, u, len);   // grids / level ladder / dim chains / room labels (on top)
         }
 
-        // ---- per-level slice ----
+        // ---- collection (once) + level assignment ----
 
-        private void SliceLevel(Level L, Vec2 cutA, Vec2 cutB, Vec2 u, double len)
+        private void Collect(List<Level> levels)
         {
-            double ffl = L.FFL, top = L.FFL + L.Height, soffit = L.SlabSoffit;
-            double Along(Vec2 p) => (p - cutA).Dot(u);
-
-            // Walls — poché where the cut crosses the centerline (FFL -> slab soffit).
-            foreach (WallMaster m in WallBuilder.EnumerateMasters(tr, db))
+            origins = new List<Vec2>();
+            foreach (Level L in levels)
             {
-                string layer = string.Equals(m.Role, "INT-WALLS", StringComparison.OrdinalIgnoreCase) ? "INT-WALLS" : "EXT-WALLS";
-                for (int i = 0; i < m.Centerline.Count - 1; i++)
-                    if (Geo2.SegIntersectPoint(cutA, cutB, V(m.Centerline[i]), V(m.Centerline[i + 1]), out Vec2 ip))
-                        Poche(Along(ip), m.Width, ffl, soffit, layer);
+                Vec2 o = V(L.PlanOrigin);
+                if (!origins.Any(x => (x - o).Length < 1.0)) origins.Add(o);
             }
+            if (origins.Count == 0) origins.Add(new Vec2(0, 0));
 
-            // Columns — poché where the cut passes within the column footprint.
+            walls = WallBuilder.EnumerateMasters(tr, db)
+                .Select(m => (M: m, Origin: NearestOrigin(Centroid(m.Centerline)))).ToList();
+
+            cols = new List<(Vec2, double, double, Vec2)>();
             foreach (Entity ent in Entities())
-            {
-                if (WallXData.Marker(ent) != WallXData.ColMarker || !WallXData.ReadCol(ent, out _, out _, out double a, out _, out _))
-                    continue;
-                Vec2 c = ExtentsCenter(ent);
-                if (c.X == double.MinValue) continue;
-                if (Geo2.PointToSegment(cutA, cutB, c) <= a / 2 + 1)
-                    Poche(Along(c), a, ffl, soffit, "COLS");
-            }
+                if (WallXData.Marker(ent) == WallXData.ColMarker
+                    && WallXData.ReadCol(ent, out _, out _, out double a, out double b, out _))
+                {
+                    Vec2 c = ExtentsCenter(ent);
+                    if (c.X != double.MinValue) cols.Add((c, a, b, NearestOrigin(c)));
+                }
 
-            // Beams — solid-black rect under the slab (top -> top-depth).
-            foreach ((List<Point3d> path, double w, double d) in Structural(WallXData.BeamMarker))
-                for (int i = 0; i < path.Count - 1; i++)
-                    if (Geo2.SegIntersectPoint(cutA, cutB, V(path[i]), V(path[i + 1]), out Vec2 ip))
-                        SolidRect(Along(ip), w, top - d, top, "S-BEAM");
+            structs = new List<(string, int, List<Point3d>, double, double)>();
+            foreach (Entity ent in Entities())
+                if (WallXData.ReadStruct(ent, out string m, out _, out int level, out double w, out double d))
+                {
+                    List<Point3d> pts = WallXData.ReadCenterline(ent);
+                    if (pts.Count >= 2) structs.Add((m, level, pts, w, d));
+                }
 
-            // Parapet (above this level's roof) / plinth (below this floor).
-            foreach ((List<Point3d> path, double w, double d) in Structural(WallXData.ParapetMarker))
-                for (int i = 0; i < path.Count - 1; i++)
-                    if (Geo2.SegIntersectPoint(cutA, cutB, V(path[i]), V(path[i + 1]), out Vec2 ip))
-                        Poche(Along(ip), w, top, top + d, "S-PARAPET");
-            foreach ((List<Point3d> path, double w, double d) in Structural(WallXData.PlinthMarker))
-                for (int i = 0; i < path.Count; i++)
-                    if (Geo2.SegIntersectPoint(cutA, cutB, V(path[i]), V(path[(i + 1) % path.Count]), out Vec2 ip))
-                        Poche(Along(ip), Math.Max(w, 300), ffl - w, ffl, "S-FNDN");
-
-            // Openings on a cut wall — elevation rect at sill -> head.
+            opsByHost = new Dictionary<Guid, List<OpeningRecord>>();
+            ops = new List<(OpeningRecord, Vec2, Vec2)>();
             foreach (OpeningRecord o in OpeningStore.LoadAll(tr, db))
             {
+                if (!opsByHost.TryGetValue(o.HostId, out List<OpeningRecord> list))
+                    opsByHost[o.HostId] = list = new List<OpeningRecord>();
+                list.Add(o);
+
                 WallMaster host = WallBuilder.GetMaster(tr, db, o.HostId);
-                if (host == null || !WallBuilder.PointAtDist(host.Centerline, o.PosDist, out Point3d c3, out _))
-                    continue;
-                Vec2 cv = V(c3);
-                if (Geo2.PointToSegment(cutA, cutB, cv) > Math.Max(host.Width, 200))
-                    continue;
-                (double sill, double head) = Aperture(o.Family);
-                OpeningRect(Along(cv), o.Width, ffl + sill, ffl + head,
-                    string.Equals(o.Family, "window", StringComparison.OrdinalIgnoreCase) ? "A-GLAZ" : "A-DOOR");
+                if (host != null && WallBuilder.PointAtDist(host.Centerline, o.PosDist, out Point3d c3, out _))
+                    ops.Add((o, V(c3), NearestOrigin(V(c3))));
             }
 
-            // Stair spanning this storey (FFL -> FFL + height).
-            foreach (StairRecord s in StairStore.LoadAll(tr, db))
-            {
-                if (s.Path == null || s.Path.Count < 2) continue;
-                Vec2? hit = null;
-                for (int i = 0; i < s.Path.Count - 1 && hit == null; i++)
-                    if (Geo2.SegIntersectPoint(cutA, cutB, V(s.Path[i]), V(s.Path[i + 1]), out Vec2 ip))
-                        hit = ip;
-                if (hit != null)
-                    DrawStair(s, Along(hit.Value), ffl);
-            }
-
-            // This level's floor slab band, full cut width.
-            SlabBand(0, len, ffl, L.SlabThickness);
+            stairs = StairStore.LoadAll(tr, db)
+                .Where(s => s.Path != null && s.Path.Count >= 2)
+                .Select(s => (S: s, Origin: NearestOrigin(Centroid(s.Path)))).ToList();
         }
 
-        // ---- shell: roof slab + ground/earth ----
-
-        private void DrawShell(List<Level> levels, double len)
+        private Vec2 NearestOrigin(Vec2 rep)
         {
-            Level top = levels[levels.Count - 1];
-            double roof = top.FFL + top.Height;
-            SlabBand(0, len, roof, top.SlabThickness); // roof slab
+            Vec2 best = origins[0]; double bd = double.MaxValue;
+            foreach (Vec2 o in origins) { double d = (rep - o).Length; if (d < bd) { bd = d; best = o; } }
+            return best;
+        }
 
-            Level ground = levels[0];
-            double g = ground.FFL;
+        private static bool Belongs(Vec2 objOrigin, Level L) => (objOrigin - V(L.PlanOrigin)).Length < 1.0;
+
+        // ---- the section plane ----
+
+        private struct Plane
+        {
+            public Vec2 A, U, N;
+            public double Len;
+            public double Along(Vec2 p) => (p - A).Dot(U);
+            public double Depth(Vec2 p) => (p - A).Dot(N);
+        }
+
+        private enum Rel { Cut, VisibleBeyond, Hidden, NotVisible }
+
+        private bool Front(Plane pl, Vec2 p)
+        {
+            double od = pl.Depth(p), vd = viewVec.Dot(pl.N);
+            if (Math.Abs(od) < 1e-6) return true;
+            return Math.Sign(od) == Math.Sign(vd);
+        }
+
+        // ---- per-level slice (draw order: foundation, walls, columns, beams, slabs, parapet, openings) ----
+
+        private void SliceLevel(Level L, Plane pl)
+        {
+            double ffl = L.FFL, top = L.FFL + L.Height, soffit = L.SlabSoffit;
+            var cutOpenings = new HashSet<Guid>();
+
+            // FOUNDATION / plinth (concrete).
+            foreach ((string marker, int level, List<Point3d> path, double w, double d) in structs)
+                if (level == L.Index && marker == WallXData.PlinthMarker)
+                    foreach ((double a0, double a1) in CutSpans(ToVec(path), pl))
+                        Cut(Rect(a0, a1, ffl - Math.Max(w, 300), ffl), Material.Concrete, "S-FNDN");
+
+            // WALLS (masonry) — only the sliced portion, SUBTRACTING any beam that sits over the wall
+            // (the wall stops at the beam underside) and SPLIT around any opening the plane crosses.
+            foreach ((WallMaster m, Vec2 origin) in walls)
+            {
+                if (!Belongs(origin, L)) continue;
+                string layer = string.Equals(m.Role, "INT-WALLS", StringComparison.OrdinalIgnoreCase) ? "INT-WALLS" : "EXT-WALLS";
+                opsByHost.TryGetValue(m.Id, out List<OpeningRecord> wallOps);
+                foreach ((double a0, double a1) in LinearCutSpans(m.Centerline, m.Width, pl))
+                {
+                    RecordWallSpan(L.Index, a0, a1);   // so a stair floor slab can embed into this wall
+                    Vec2 mid = pl.A + pl.U * ((a0 + a1) * 0.5);
+                    OpeningRecord co = CutOpeningAt(wallOps, m.Centerline, mid);
+                    double coAlong = double.NaN;
+                    if (co != null)
+                    {
+                        cutOpenings.Add(co.Id);
+                        if (WallBuilder.PointAtDist(m.Centerline, co.PosDist, out Point3d cc, out _)) coAlong = pl.Along(V(cc));
+                    }
+                    // Beam-subtraction: split the span where beams sit over it and lower the top to the
+                    // beam underside there, so no wall is drawn behind a beam.
+                    foreach ((double x0, double x1, double topZ) in WallTopProfile(a0, a1, soffit, top, L.Index, pl))
+                    {
+                        bool hasOp = co != null && !double.IsNaN(coAlong) && coAlong >= x0 - 1 && coAlong <= x1 + 1;
+                        EmitWallPiece(x0, x1, ffl, topZ, hasOp ? co : null, layer);
+                    }
+                }
+            }
+
+            // COLUMNS (concrete) — sliced footprint, FFL up to the TRUE underside of the beam/slab above.
+            foreach ((Vec2 c, double a, double b, Vec2 origin) in cols)
+            {
+                if (!Belongs(origin, L)) continue;
+                double z1 = ColumnTopZ(c, L.Index, top);
+                foreach ((double a0, double a1) in CutSpans(ColumnFootprint(c, a, b), pl))
+                    Cut(Rect(a0, a1, ffl, z1), Material.Concrete, "COLS");
+            }
+
+            // BEAMS (concrete) — only the real sliced portion of the beam path.
+            foreach ((string marker, int level, List<Point3d> path, double w, double d) in structs)
+                if (level == L.Index && marker == WallXData.BeamMarker)
+                    foreach ((double a0, double a1) in LinearCutSpans(path, w, pl))
+                        Cut(Rect(a0, a1, top - d, top), Material.Concrete, "S-BEAM");
+
+            // SLABS (concrete) — every slab object the cut crosses, at its true edges (cantilevers kept).
+            foreach ((string marker, int level, List<Point3d> path, double w, double d) in structs)
+                if (level == L.Index && marker == WallXData.SlabMarker)
+                    foreach ((double a0, double a1) in CutSpans(ToVec(path), pl))
+                        Cut(Rect(a0, a1, ffl - w, ffl), Material.Concrete, "S-SLAB");
+
+            // PARAPET (masonry).
+            foreach ((string marker, int level, List<Point3d> path, double w, double d) in structs)
+                if (level == L.Index && marker == WallXData.ParapetMarker)
+                    foreach ((double a0, double a1) in LinearCutSpans(path, w, pl))
+                        Cut(Rect(a0, a1, top, top + d), Material.Masonry, "S-PARAPET");
+
+            // OPENINGS not cut → an elevation only when VISIBLE-BEYOND; hidden / off-view → nothing.
+            foreach ((OpeningRecord o, Vec2 center, Vec2 origin) in ops)
+            {
+                if (!Belongs(origin, L) || cutOpenings.Contains(o.Id)) continue;
+                if (ClassifyPoint(pl, center, o.Width) != Rel.VisibleBeyond) continue;
+                (double sill, double head) = Aperture(o.Family);
+                DrawBeyondOpening(pl.Along(center), o.Width, ffl + sill, ffl + head, o.Family, pl.Len);
+            }
+        }
+
+        /// <summary>Split [a0,a1] where beams sit over the wall and lower the top to the beam underside
+        /// there (a Boolean subtraction of the beam volume from the wall). Without beams it's one piece at
+        /// the slab soffit.</summary>
+        private List<(double x0, double x1, double top)> WallTopProfile(double a0, double a1, double soffit, double levelTop, int levelIndex, Plane pl)
+        {
+            var beams = new List<(double lo, double hi, double bottom)>();
+            foreach ((string marker, int level, List<Point3d> path, double w, double d) in structs)
+            {
+                if (level != levelIndex || marker != WallXData.BeamMarker) continue;
+                foreach ((double b0, double b1) in LinearCutSpans(path, w, pl))
+                {
+                    double lo = Math.Max(a0, b0), hi = Math.Min(a1, b1);
+                    if (hi - lo > 1) beams.Add((lo, hi, levelTop - d));
+                }
+            }
+            if (beams.Count == 0)
+                return new List<(double, double, double)> { (a0, a1, soffit) };
+
+            var xs = new List<double> { a0, a1 };
+            foreach ((double lo, double hi, double _) in beams) { xs.Add(lo); xs.Add(hi); }
+            xs.Sort();
+            var outp = new List<(double, double, double)>();
+            for (int i = 0; i + 1 < xs.Count; i++)
+            {
+                double x0 = xs[i], x1 = xs[i + 1];
+                if (x1 - x0 < 1) continue;
+                double m = (x0 + x1) * 0.5, topZ = soffit;
+                foreach ((double lo, double hi, double bottom) in beams)
+                    if (m >= lo && m <= hi) topZ = Math.Min(topZ, bottom);
+                outp.Add((x0, x1, topZ));
+            }
+            return outp;
+        }
+
+        /// <summary>One wall piece [a0,a1] up to <paramref name="topZ"/>: solid masonry, or split into
+        /// below-sill + lintel with a framed void when an opening sits here.</summary>
+        private void EmitWallPiece(double a0, double a1, double ffl, double topZ, OpeningRecord op, string layer)
+        {
+            if (topZ - ffl < 1) return;
+            if (op == null) { Cut(Rect(a0, a1, ffl, topZ), Material.Masonry, layer); return; }
+            (double sill, double head) = Aperture(op.Family);
+            double s = ffl + sill, h = ffl + head;
+            if (s - ffl > 1) Cut(Rect(a0, a1, ffl, s), Material.Masonry, layer);          // wall below a window sill
+            if (topZ - h > 1) Cut(Rect(a0, a1, h, topZ), Material.Masonry, layer);         // lintel up to the (clipped) top
+            Point3d[] frame = { SP(a0, s), SP(a1, s), SP(a1, h), SP(a0, h) };
+            Outline(frame, op.Layer);
+            if (string.Equals(op.Family, "window", StringComparison.OrdinalIgnoreCase))
+                Line(SP((a0 + a1) / 2, s), SP((a0 + a1) / 2, h), op.Layer);
+        }
+
+        private double ColumnTopZ(Vec2 c, int levelIndex, double top)
+        {
+            double z1 = top; bool beamOver = false;
+            foreach ((string marker, int level, List<Point3d> path, double w, double d) in structs)
+            {
+                if (level != levelIndex || marker != WallXData.BeamMarker) continue;
+                for (int i = 0; i < path.Count - 1; i++)
+                    if (Geo2.PointInPoly(SegRect(V(path[i]), V(path[i + 1]), w), c))
+                    { z1 = Math.Min(z1, top - d); beamOver = true; }
+            }
+            return beamOver ? z1 : top;
+        }
+
+        private Rel ClassifyPoint(Plane pl, Vec2 p, double width)
+        {
+            if (!Front(pl, p)) return Rel.Hidden;
+            double a = pl.Along(p);
+            if (a < -width || a > pl.Len + width) return Rel.NotVisible;
+            return Rel.VisibleBeyond;
+        }
+
+        // ---- stairs: the CCSTAIRSEC engine, inserted ONCE at its true position, normal weight ----
+
+        /// <summary>Render each stair EXACTLY ONCE via the CCSTAIRSEC engine, inserted at the stair
+        /// centerline ∩ section line (no min-projected shift, no extra offset). One consistent normal
+        /// lineweight — no bold outline (issues #1, #4). CUT → cut flight hatched + beyond flight normal/
+        /// HIDDEN; VISIBLE-BEYOND → dashed elevation; otherwise nothing.</summary>
+        private void DrawStairs(List<Level> levels, Vec2 fA, Vec2 u, double len)
+        {
+            foreach ((StairRecord s, Vec2 origin) in stairs)
+            {
+                Level home = levels.Where(l => Belongs(origin, l)).OrderBy(l => l.FFL).FirstOrDefault()
+                             ?? levels.OrderBy(l => l.FFL).First();
+                var pl = new Plane { A = fA + V(home.PlanOrigin), U = u, N = u.Perp, Len = len };
+                Vec2 cutA = pl.A, cutB = pl.A + pl.U * pl.Len;
+
+                // Insertion X comes from where the section line crosses the stair centerline.
+                List<Point3d> cl = StairPath.Centerline(s.Path, s.Width, s.Side);
+                int segHit = -1; double along0 = 0;
+                for (int i = 0; i < cl.Count - 1 && segHit < 0; i++)
+                    if (Geo2.SegIntersectPoint(cutA, cutB, V(cl[i]), V(cl[i + 1]), out Vec2 ip)
+                        && pl.Along(ip) >= -1 && pl.Along(ip) <= pl.Len + 1)
+                    { segHit = i; along0 = pl.Along(ip); }
+
+                if (segHit >= 0)
+                {
+                    int nseg = cl.Count - 1;
+                    int cutFlight = segHit < nseg / 2.0 ? 1 : -1;
+                    Vec2 beyondRep = cutFlight == -1 ? V(cl[0]) : V(cl[cl.Count - 1]);
+                    StairPath.SectionDir sdir = Front(pl, beyondRep) ? StairPath.SectionDir.Toward : StairPath.SectionDir.Against;
+                    DrawStair(s, along0, home.FFL, home.Index, cutFlight, sdir, beyond: false);
+                }
+                else if (Front(pl, Centroid(s.Path)))
+                {
+                    double amin = cl.Min(p => pl.Along(V(p))), amax = cl.Max(p => pl.Along(V(p)));
+                    if (amax >= 0 && amin <= pl.Len)
+                        DrawStair(s, pl.Along(Centroid(cl)), home.FFL, home.Index, 0, StairPath.SectionDir.Toward, beyond: true);
+                }
+            }
+        }
+
+        private void DrawStair(StairRecord s, double along0, double ffl, int homeLevel, int cutFlight, StairPath.SectionDir dir, bool beyond)
+        {
+            List<Point3d> cl = StairPath.Centerline(s.Path, s.Width, s.Side);
+            List<StairPath.StairRun> runs = StairPath.Runs(cl, s.Risers, s.Going, s.Width);
+            StairPath.FoldedResult sec = StairPath.Folded(Point3d.Origin, s.Riser, s.Going, s.Width, runs, cutFlight, dir);
+            DrawFolded(sec, along0, ffl, Math.Max(s.Going * 0.12, 12.0), beyond, homeLevel, s.Width);
+        }
+
+        /// <summary>Insert a stair <see cref="StairPath.FoldedResult"/> at (along0, ffl) — ONE consistent
+        /// NORMAL lineweight (no bold layer). The cut concrete (waist + landing + floor) is UNIONED into a
+        /// single member with one continuous AR-CONC hatch and a clean closed outline (no internal seams),
+        /// with its floor slabs EMBEDDED into the wall that supports them. The beyond flight is a normal
+        /// outline (HIDDEN linetype when hidden); finish + nosing detail at normal weight.</summary>
+        private void DrawFolded(StairPath.FoldedResult sec, double along0, double ffl, double ltScale, bool beyond, int homeLevel, double stairWidth)
+        {
+            List<(double lo, double hi)> walls = wallSpans.TryGetValue(homeLevel, out var ws) ? ws : null;
+            double reach = Math.Max(stairWidth * 2.0, 1200.0);   // how far a floor slab may stretch to a wall
+            var cutLoops = new List<Point3d[]>();
+
+            foreach (StairPath.StairBoundary b in sec.Boundaries)
+            {
+                if (b.Pts.Count < 3) continue;
+                var pts = new Point3d[b.Pts.Count];
+                for (int i = 0; i < b.Pts.Count; i++) pts[i] = SP(along0 + b.Pts[i].X, ffl + b.Pts[i].Y);
+
+                if (beyond) { StairOutline(pts, false, ltScale); continue; }    // whole stair beyond → hidden
+                if (b.Hatch)
+                {
+                    if (b.Kind == "Floor") EmbedFloorIntoWalls(pts, walls, reach);   // bear on the supporting wall
+                    cutLoops.Add(pts);                                                // merged below into one member
+                    continue;
+                }
+                StairOutline(pts, b.Solid, ltScale);                            // beyond flight: normal, HIDDEN if hidden
+            }
+
+            if (!beyond)
+                DrawStairConcrete(cutLoops);   // ONE continuous member: union → outline + continuous hatch
+
+            if (beyond)
+            {
+                foreach (StairSeg sg in sec.DetailSegs)
+                    StairSegLine(along0, ffl, sg, dashed: true, ltScale);
+                return;
+            }
+            foreach (StairSeg sg in sec.FinishSegs) StairSegLine(along0, ffl, sg, dashed: false, ltScale);
+            foreach (StairSeg sg in sec.DetailSegs) StairSegLine(along0, ffl, sg, dashed: false, ltScale);
+        }
+
+        /// <summary>Stretch a horizontal floor slab's vertical edge to embed into the nearest cut wall on
+        /// that side (within <paramref name="reach"/>), so the stair bears on the wall with no daylight.</summary>
+        private static void EmbedFloorIntoWalls(Point3d[] rect, List<(double lo, double hi)> walls, double reach)
+        {
+            if (walls == null || walls.Count == 0 || rect.Length < 4) return;
+            double x0 = rect.Min(p => p.X), x1 = rect.Max(p => p.X);
+            double nx0 = x0, nx1 = x1;
+            foreach ((double lo, double hi) in walls)
+            {
+                if (hi <= x0 + 1 && x0 - hi <= reach) nx0 = Math.Min(nx0, lo);   // wall to the left → embed to its far face
+                if (lo >= x1 - 1 && lo - x1 <= reach) nx1 = Math.Max(nx1, hi);   // wall to the right → embed to its far face
+            }
+            for (int i = 0; i < rect.Length; i++)
+            {
+                if (Math.Abs(rect[i].X - x0) < 1) rect[i] = new Point3d(nx0, rect[i].Y, 0);
+                else if (Math.Abs(rect[i].X - x1) < 1) rect[i] = new Point3d(nx1, rect[i].Y, 0);
+            }
+        }
+
+        /// <summary>Draw the stair's cut concrete as ONE member: union the loops into a single region and
+        /// draw its merged outline + one continuous AR-CONC hatch (behind). Falls back to per-member outline
+        /// + hatch only if the union can't be formed, so the stair is never left unfilled.</summary>
+        private void DrawStairConcrete(List<Point3d[]> loops)
+        {
+            if (loops.Count == 0) return;
+            Region merged = UnionLoops(loops);
+            if (merged != null)
+            {
+                merged.Layer = StairLayer;
+                ms.AppendEntity(merged); tr.AddNewlyCreatedDBObject(merged, true); Tag(merged);
+                if (HatchRegion(merged, "AR-CONC", ConcScale)) return;
+                try { merged.Erase(); } catch { }
+            }
+            foreach (Point3d[] loop in loops) Cut(loop, Material.Concrete, StairLayer);   // fallback
+        }
+
+        private void StairOutline(Point3d[] pts, bool solid, double ltScale)
+        {
+            LayerStandards.EnsureLayer(tr, db, StairLayer);
+            var pl = new Polyline { Layer = StairLayer, Closed = true };
+            for (int i = 0; i < pts.Length; i++) pl.AddVertexAt(i, new Point2d(pts[i].X, pts[i].Y), 0, 0, 0);
+            if (!solid) { try { pl.Linetype = "HIDDEN"; } catch { } pl.LinetypeScale = ltScale; }
+            ms.AppendEntity(pl); tr.AddNewlyCreatedDBObject(pl, true); Tag(pl);
+        }
+
+        private void StairSegLine(double along0, double ffl, StairSeg sg, bool dashed, double ltScale)
+        {
+            LayerStandards.EnsureLayer(tr, db, StairLayer);
+            var ln = new Line(SP(along0 + sg.A.X, ffl + sg.A.Y), SP(along0 + sg.B.X, ffl + sg.B.Y)) { Layer = StairLayer };
+            if (dashed) { try { ln.Linetype = "HIDDEN"; } catch { } ln.LinetypeScale = ltScale; }
+            ms.AppendEntity(ln); tr.AddNewlyCreatedDBObject(ln, true); Tag(ln);
+        }
+
+        // ---- site context (ground + earth) ----
+
+        private void DrawSite(List<Level> levels, double len)
+        {
+            double g = levels[0].FFL;
             double margin = Math.Max(len * 0.08, 500);
             Line(SP(-margin, g), SP(len + margin, g)); // ground line
-            // earth hatch below ground
             double depth = 1500;
             Point3d[] earth = { SP(-margin, g), SP(len + margin, g), SP(len + margin, g - depth), SP(-margin, g - depth) };
             FillHatch(earth, "ANSI31", Math.Max(len * 0.02, 60), "S-FNDN", 0);
             Outline(earth, "S-FNDN");
         }
 
-        // ---- element drawing (section coords; place applied via SP) ----
+        // ---- 12D annotation (grids / level ladder / dim chains / room labels) ----
+        // All derived from the Building model + plan grid + rooms, and tagged SECTION+id, so it can't
+        // drift from the model and a regen erases + redraws it with the rest of the section.
 
-        private void Poche(double along, double w, double z0, double z1, string layer)
+        private void Annotate(List<Level> levels, SectionView view, Vec2 u, double len)
         {
-            if (w <= 0 || Math.Abs(z1 - z0) < 1) return;
-            Point3d[] r = { SP(along - w / 2, z0), SP(along + w / 2, z0), SP(along + w / 2, z1), SP(along - w / 2, z1) };
-            Outline(r, layer);
-            FillHatch(r, "ANSI31", Math.Max(w * 0.12, 15), "A-HATCH", 0);
+            double th = Math.Max(2.5 * Config.AnnotationScale, 100.0);
+            Level top = levels[levels.Count - 1];
+            double roof = top.FFL + top.Height;
+            double parapet = roof + Config.ParapetHeight;
+            double botElev = Math.Min(0.0, levels[0].FFL) - 1500.0;     // road / earth bottom
+
+            Annotation.ApplyDimVars(db);
+            LayerStandards.EnsureLayer(tr, db, "A-GRID");
+            LayerStandards.EnsureLayer(tr, db, "A-DIMS");
+            LayerStandards.EnsureLayer(tr, db, "A-ANNO");
+
+            DrawGridDatums(view, u, len, botElev, parapet, th);
+            DrawLevelLadder(levels, roof, parapet, len, th);
+            DrawVerticalDims(levels, roof, parapet, len, th);
+            DrawRoomLabels(levels, view, u, len, th);
         }
 
-        private void SolidRect(double along, double w, double z0, double z1, string layer)
+        /// <summary>Vertical datum lines + numbered/lettered bubbles dropped from the PLAN grid: scan the
+        /// AXIS-layer grid lines, intersect each with the cut, and place a datum at that section X. No grid
+        /// → nothing drawn.</summary>
+        private void DrawGridDatums(SectionView view, Vec2 u, double len, double botY, double topY, double th)
         {
-            if (w <= 0 || Math.Abs(z1 - z0) < 1) return;
-            Point3d[] r = { SP(along - w / 2, z0), SP(along + w / 2, z0), SP(along + w / 2, z1), SP(along - w / 2, z1) };
-            Outline(r, layer);
-            FillHatch(r, "SOLID", 1, layer, 250); // solid-black beam
-        }
-
-        private void SlabBand(double x0, double x1, double ffl, double thk)
-        {
-            if (thk <= 0) return;
-            Point3d[] r = { SP(x0, ffl - thk), SP(x1, ffl - thk), SP(x1, ffl), SP(x0, ffl) };
-            Outline(r, "S-SLAB");
-        }
-
-        private void OpeningRect(double along, double w, double z0, double z1, string layer)
-        {
-            Point3d[] r = { SP(along - w / 2, z0), SP(along + w / 2, z0), SP(along + w / 2, z1), SP(along - w / 2, z1) };
-            Outline(r, layer);
-        }
-
-        private void DrawStair(StairRecord s, double along0, double ffl)
-        {
-            int n = Math.Max(1, s.Risers);
-            double R = s.Riser, T = s.Going;
-            int landingAfter = s.Flight2Risers > 0 ? s.Flight1Risers : 0;
-            double x = along0;
-            Point3d prev = SP(x, ffl);
-            for (int i = 1; i <= n; i++)
+            Vec2 cutA = V(view.CutA), cutB = V(view.CutB);
+            double r = Config.GridBubbleSize / 2.0;
+            double bubbleY = topY + Config.GridBubbleSize * 2.0;
+            foreach ((double along, string label) in ScanGrid(cutA, cutB, u))
             {
-                Point3d riserTop = SP(x, ffl + i * R);
-                Line(prev, riserTop);
-                prev = riserTop;
-                if (i < n)
+                if (along < -1 || along > len + 1) continue;
+                Line(SP(along, botY), SP(along, bubbleY - r), "A-GRID");           // dropped datum
+                Point3d c = SP(along, bubbleY);
+                var circ = new Circle(c, Vector3d.ZAxis, r) { Layer = "A-GRID" };
+                ms.AppendEntity(circ); tr.AddNewlyCreatedDBObject(circ, true); Tag(circ);
+                AddText(c, Config.GridBubbleSize * 0.4, label, "A-GRID", TextHorizontalMode.TextCenter);
+            }
+        }
+
+        /// <summary>Grid lines the cut crosses, as (section-X, bubble label), read from the plan grid (AXIS
+        /// layer, no Carson XData). The label is the nearest grid bubble text to the line.</summary>
+        private List<(double along, string label)> ScanGrid(Vec2 cutA, Vec2 cutB, Vec2 u)
+        {
+            var texts = new List<(Vec2 pos, string s)>();
+            var lines = new List<(Vec2 a, Vec2 b)>();
+            foreach (Entity ent in Entities())
+            {
+                if (ent.Layer != GridBuilder.AxisLayer || WallXData.Marker(ent) != null) continue;
+                if (ent is DBText t) texts.Add((new Vec2(t.Position.X, t.Position.Y), t.TextString));
+                else if (ent is Line ln) lines.Add((new Vec2(ln.StartPoint.X, ln.StartPoint.Y), new Vec2(ln.EndPoint.X, ln.EndPoint.Y)));
+            }
+            var res = new List<(double, string)>();
+            foreach ((Vec2 a, Vec2 b) in lines)
+                if (Geo2.SegIntersectPoint(cutA, cutB, a, b, out Vec2 ip))
+                    res.Add(((ip - cutA).Dot(u), NearestLabel(texts, a, b)));
+            res.Sort((x, y) => x.Item1.CompareTo(y.Item1));
+            return res;
+        }
+
+        private static string NearestLabel(List<(Vec2 pos, string s)> texts, Vec2 a, Vec2 b)
+        {
+            double best = double.MaxValue; string lab = "";
+            foreach ((Vec2 pos, string s) in texts)
+            {
+                double d = Math.Min((pos - a).Length, (pos - b).Length);
+                if (d < best) { best = d; lab = s; }
+            }
+            return best <= Config.GridBubbleSize * 2.5 ? lab : "";
+        }
+
+        /// <summary>Level/FFL ladder down the right side: ROAD, PLINTH, each FFL, LINTEL, BEAM BOTTOM,
+        /// TERRACE, PARAPET — elevations straight from the Building model + Config heights. Major levels get
+        /// a full datum line across the section; lintel/beam-bottom get a short tick on the right.</summary>
+        private void DrawLevelLadder(List<Level> levels, double roof, double parapet, double len, double th)
+        {
+            var marks = new List<(double e, string lab, bool major)>();
+            marks.Add((0, "ROAD", true));
+            if (levels[0].FFL > 1) marks.Add((levels[0].FFL, "PLINTH", true));
+            foreach (Level L in levels)
+            {
+                string nm = string.IsNullOrWhiteSpace(L.Name) ? $"LEVEL {L.Index}" : L.Name.ToUpperInvariant();
+                marks.Add((L.FFL, nm + " FFL", true));
+                marks.Add((L.FFL + Config.LintelHeight, "LINTEL", false));
+                marks.Add((L.FFL + L.Height - Config.BeamDepth, "BEAM BOTTOM", false));
+            }
+            marks.Add((roof, "TERRACE", true));
+            marks.Add((parapet, "PARAPET", true));
+
+            // Merge marks at (near-)equal elevations so labels never overprint.
+            marks.Sort((x, y) => x.e.CompareTo(y.e));
+            var merged = new List<(double e, string lab, bool major)>();
+            foreach ((double e, string lab, bool major) m in marks)
+            {
+                if (merged.Count > 0 && Math.Abs(merged[merged.Count - 1].e - m.e) < 1.0)
                 {
-                    x += (landingAfter > 0 && i == landingAfter) ? Math.Max(s.Width, T) : T;
-                    Point3d treadEnd = SP(x, ffl + i * R);
-                    Line(prev, treadEnd);
-                    prev = treadEnd;
+                    var p = merged[merged.Count - 1];
+                    merged[merged.Count - 1] = (p.e, p.lab + " / " + m.lab, p.major || m.major);
+                }
+                else merged.Add(m);
+            }
+
+            double rx = len + Math.Max(len * 0.04, 400);     // right margin: where the level markers sit
+            double r = Math.Max(th * 0.6, 120);
+            foreach ((double e, string lab, bool major) in merged)
+            {
+                Line(SP(major ? 0 : len, e), SP(rx, e), "A-GRID");   // full datum (major) or short tick (minor)
+                Point3d c = SP(rx + r, e);
+                var circ = new Circle(c, Vector3d.ZAxis, r) { Layer = "A-ANNO" };
+                ms.AppendEntity(circ); tr.AddNewlyCreatedDBObject(circ, true); Tag(circ);
+                AddText(SP(rx + 2 * r + th * 0.4, e), th, $"{lab}  {Fmt(e)}", "A-ANNO", TextHorizontalMode.TextLeft);
+            }
+        }
+
+        /// <summary>Vertical dimension chains down the LEFT: an outer floor-to-floor chain (road → each FFL
+        /// → terrace → parapet) and an inner per-storey chain (FFL → sill → lintel → ceiling).</summary>
+        private void DrawVerticalDims(List<Level> levels, double roof, double parapet, double len, double th)
+        {
+            double innerOff = Math.Max(len * 0.05, 600);
+            double outerOff = innerOff + Math.Max(th * 4, 700);
+
+            double prev = Math.Min(0.0, levels[0].FFL);                 // outer: floor-to-floor
+            foreach (Level L in levels) { AddSecDim(prev, L.FFL, outerOff); prev = L.FFL; }
+            AddSecDim(prev, roof, outerOff);
+            AddSecDim(roof, parapet, outerOff);
+
+            foreach (Level L in levels)                                 // inner: sill / lintel / ceiling
+            {
+                double f = L.FFL;
+                AddSecDim(f, f + Config.SillHeight, innerOff);
+                AddSecDim(f + Config.SillHeight, f + Config.LintelHeight, innerOff);
+                AddSecDim(f + Config.LintelHeight, f + L.Height, innerOff);
+            }
+        }
+
+        /// <summary>Name labels in the cut rooms: for each room the cut passes through, place its name at the
+        /// mid of the cut span, centred in each storey. Read from the room model (never invented).</summary>
+        private void DrawRoomLabels(List<Level> levels, SectionView view, Vec2 u, double len, double th)
+        {
+            Vec2 cutA = V(view.CutA), cutB = V(view.CutB);
+            foreach (RoomRecord room in RoomStore.LoadAll(tr, db))
+            {
+                if (room.Boundary == null || room.Boundary.Count < 3) continue;
+                var xs = new List<double>();
+                for (int i = 0; i < room.Boundary.Count; i++)
+                {
+                    Vec2 e0 = V(room.Boundary[i]), e1 = V(room.Boundary[(i + 1) % room.Boundary.Count]);
+                    if (Geo2.SegIntersectPoint(cutA, cutB, e0, e1, out Vec2 ip)) xs.Add((ip - cutA).Dot(u));
+                }
+                double a0, a1;
+                if (xs.Count >= 2) { xs.Sort(); a0 = xs[0]; a1 = xs[xs.Count - 1]; }
+                else
+                {
+                    var midPt = new Point3d((view.CutA.X + view.CutB.X) / 2, (view.CutA.Y + view.CutB.Y) / 2, 0);
+                    if (!RoomGeometry.Contains(room.Boundary, midPt)) continue;   // cut doesn't enter this room
+                    a0 = 0; a1 = len;
+                }
+                double mid = (a0 + a1) / 2;
+                if (mid < 0 || mid > len) continue;
+                string name = !string.IsNullOrWhiteSpace(room.Name) ? room.Name : RoomTypes.Display(room.Type);
+                if (string.IsNullOrWhiteSpace(name)) continue;
+                foreach (Level L in levels)
+                    AddText(SP(mid, L.FFL + L.Height * 0.5), th, name.ToUpperInvariant(), "A-ANNO", TextHorizontalMode.TextCenter);
+            }
+        }
+
+        /// <summary>A vertical aligned dimension between two elevations, dim line offset to the left of the
+        /// section (extension lines run from the section's left edge at X=0).</summary>
+        private void AddSecDim(double yA, double yB, double off)
+        {
+            if (Math.Abs(yB - yA) < 1) return;
+            var dim = new AlignedDimension(SP(0, yA), SP(0, yB), SP(-off, (yA + yB) / 2), string.Empty, db.Dimstyle);
+            dim.SetDatabaseDefaults();
+            dim.Dimscale = Config.AnnotationScale;
+            dim.Dimdec = 0;
+            dim.Layer = "A-DIMS";
+            ms.AppendEntity(dim); tr.AddNewlyCreatedDBObject(dim, true);
+            try { dim.RecomputeDimensionBlock(true); } catch { }
+            Tag(dim);
+        }
+
+        private void AddText(Point3d pos, double h, string s, string layer, TextHorizontalMode hmode)
+        {
+            if (string.IsNullOrEmpty(s)) return;
+            LayerStandards.EnsureLayer(tr, db, layer);
+            var t = new DBText
+            {
+                TextString = s, Height = h, Layer = layer,
+                HorizontalMode = hmode, VerticalMode = TextVerticalMode.TextVerticalMid,
+                Position = pos, AlignmentPoint = pos,
+            };
+            ms.AppendEntity(t); tr.AddNewlyCreatedDBObject(t, true); Tag(t);
+        }
+
+        /// <summary>Real-elevation label: "±0" at datum, "+nnn" above, "-nnn" below (mm).</summary>
+        private static string Fmt(double e) => Math.Abs(e) < 1 ? "±0" : (e > 0 ? $"+{e:0}" : $"{e:0}");
+
+        // ---- cut-extent geometry: the plane ∩ a footprint ----
+
+        private static List<(double a0, double a1)> CutSpans(IList<Vec2> poly, Plane pl)
+        {
+            var ts = new List<double>();
+            int n = poly.Count;
+            for (int i = 0; i < n; i++)
+            {
+                Vec2 q0 = poly[i], q1 = poly[(i + 1) % n];
+                double d0 = pl.Depth(q0), d1 = pl.Depth(q1);
+                if (d0 == 0) d0 = 1e-9;
+                if (d1 == 0) d1 = 1e-9;
+                if ((d0 < 0) == (d1 < 0)) continue;
+                double s = d0 / (d0 - d1);
+                ts.Add(pl.Along(q0 + (q1 - q0) * s));
+            }
+            ts.Sort();
+            var spans = new List<(double, double)>();
+            for (int i = 0; i + 1 < ts.Count; i += 2)
+            {
+                double a0 = Math.Max(ts[i], 0), a1 = Math.Min(ts[i + 1], pl.Len);
+                if (a1 - a0 > 1) spans.Add((a0, a1));
+            }
+            return spans;
+        }
+
+        private static List<(double a0, double a1)> LinearCutSpans(IList<Point3d> path, double width, Plane pl)
+        {
+            var all = new List<(double, double)>();
+            for (int i = 0; i < path.Count - 1; i++)
+            {
+                Vec2 p0 = V(path[i]), p1 = V(path[i + 1]);
+                if ((p1 - p0).Length < 1e-6) continue;
+                all.AddRange(CutSpans(SegRect(p0, p1, width), pl));
+            }
+            return MergeSpans(all);
+        }
+
+        private static List<(double, double)> MergeSpans(List<(double a0, double a1)> spans)
+        {
+            if (spans.Count <= 1) return spans;
+            spans.Sort((x, y) => x.a0.CompareTo(y.a0));
+            var outp = new List<(double, double)> { spans[0] };
+            for (int i = 1; i < spans.Count; i++)
+            {
+                (double pa0, double pa1) = outp[outp.Count - 1];
+                if (spans[i].a0 <= pa1 + 1) outp[outp.Count - 1] = (pa0, Math.Max(pa1, spans[i].a1));
+                else outp.Add(spans[i]);
+            }
+            return outp;
+        }
+
+        private static List<Vec2> SegRect(Vec2 p0, Vec2 p1, double width)
+        {
+            Vec2 perp = (p1 - p0).Unit.Perp * (width / 2.0);
+            return new List<Vec2> { p0 + perp, p1 + perp, p1 - perp, p0 - perp };
+        }
+
+        private static List<Vec2> ColumnFootprint(Vec2 c, double a, double b)
+        {
+            double ha = Math.Max(a, 1) / 2, hb = Math.Max(b > 0 ? b : a, 1) / 2;
+            return new List<Vec2>
+            {
+                new Vec2(c.X - ha, c.Y - hb), new Vec2(c.X + ha, c.Y - hb),
+                new Vec2(c.X + ha, c.Y + hb), new Vec2(c.X - ha, c.Y + hb),
+            };
+        }
+
+        private static List<Vec2> ToVec(IList<Point3d> pts)
+        {
+            var v = new List<Vec2>(pts.Count);
+            foreach (Point3d p in pts) v.Add(new Vec2(p.X, p.Y));
+            return v;
+        }
+
+        private Point3d[] Rect(double a0, double a1, double z0, double z1)
+            => new[] { SP(a0, z0), SP(a1, z0), SP(a1, z1), SP(a0, z1) };
+
+        // ---- cut linework (inline, in draw order) + deferred hatching (behind) ----
+
+        /// <summary>Draw a cut element's outline NOW (so linework keeps draw order) and queue its hatch for
+        /// <see cref="HatchCuts"/>. Each member is its own exact closed boundary, hatched by material.</summary>
+        private void Cut(Point3d[] loop, Material mat, string layer)
+        {
+            if (loop == null || loop.Length < 3) return;
+            cuts.Add((ClosedPolyline(loop, layer), mat));
+        }
+
+        /// <summary>Hatch every cut member to its own boundary, by material (walls/parapet = masonry,
+        /// concrete members = AR-CONC), and send the fills BEHIND all linework.</summary>
+        private void HatchCuts()
+        {
+            foreach ((Polyline outline, Material mat) in cuts)
+            {
+                bool masonry = mat == Material.Masonry;
+                HatchBoundary(outline, masonry ? MasonryPattern : "AR-CONC", masonry ? MasonryScale : ConcScale);
+            }
+        }
+
+        private Polyline ClosedPolyline(Point3d[] loop, string layer)
+        {
+            LayerStandards.EnsureLayer(tr, db, layer);
+            var pl = new Polyline { Layer = layer, Closed = true };
+            for (int i = 0; i < loop.Length; i++) pl.AddVertexAt(i, new Point2d(loop[i].X, loop[i].Y), 0, 0, 0);
+            ms.AppendEntity(pl); tr.AddNewlyCreatedDBObject(pl, true); Tag(pl);
+            return pl;
+        }
+
+        private void HatchBoundary(Polyline boundary, string pattern, double scale)
+        {
+            try
+            {
+                LayerStandards.EnsureLayer(tr, db, "A-HATCH");
+                var hatch = new Hatch { Layer = "A-HATCH" };
+                hatch.SetDatabaseDefaults();
+                hatch.Layer = "A-HATCH";
+                ms.AppendEntity(hatch); tr.AddNewlyCreatedDBObject(hatch, true);
+                hatch.SetHatchPattern(HatchPatternType.PreDefined, pattern);
+                hatch.PatternScale = scale <= 0 ? 1.0 : scale;
+                hatch.SetHatchPattern(HatchPatternType.PreDefined, pattern);
+                bool assoc = false;
+                try
+                {
+                    hatch.Associative = true;
+                    hatch.AppendLoop(HatchLoopTypes.Outermost, new ObjectIdCollection { boundary.ObjectId });
+                    assoc = true;
+                }
+                catch { assoc = false; }
+                if (!assoc)
+                {
+                    var verts = new Point2dCollection();
+                    var bulges = new DoubleCollection();
+                    for (int i = 0; i < boundary.NumberOfVertices; i++) { verts.Add(boundary.GetPoint2dAt(i)); bulges.Add(0.0); }
+                    hatch.AppendLoop(HatchLoopTypes.Polyline, verts, bulges);
+                }
+                hatch.EvaluateHatch(true);
+                Tag(hatch);
+                ((DrawOrderTable)tr.GetObject(ms.DrawOrderTableId, OpenMode.ForWrite))
+                    .MoveToBottom(new ObjectIdCollection { hatch.ObjectId });
+            }
+            catch { /* fill is best-effort; the outline still shows */ }
+        }
+
+        private void RecordWallSpan(int level, double a0, double a1)
+        {
+            if (!wallSpans.TryGetValue(level, out List<(double, double)> list))
+                wallSpans[level] = list = new List<(double, double)>();
+            list.Add((Math.Min(a0, a1), Math.Max(a0, a1)));
+        }
+
+        /// <summary>Boolean-union closed loops into one region (null if any loop won't form / the union
+        /// fails), used to fuse the stair's cut concrete into a single continuous member.</summary>
+        private Region UnionLoops(List<Point3d[]> loops)
+        {
+            var regions = new List<Region>();
+            try
+            {
+                foreach (Point3d[] loop in loops)
+                {
+                    Region rg = MakeRegion(loop);
+                    if (rg == null) { foreach (Region x in regions) x.Dispose(); return null; }
+                    regions.Add(rg);
+                }
+                if (regions.Count == 0) return null;
+                Region acc = regions[0];
+                for (int i = 1; i < regions.Count; i++)
+                {
+                    try { acc.BooleanOperation(BooleanOperationType.BoolUnite, regions[i]); } catch { }
+                    regions[i].Dispose();
+                }
+                return acc;
+            }
+            catch { foreach (Region x in regions) { try { x.Dispose(); } catch { } } return null; }
+        }
+
+        private static Region MakeRegion(Point3d[] loop)
+        {
+            if (loop == null || loop.Length < 3) return null;
+            try
+            {
+                using (var pl = new Polyline())
+                {
+                    for (int i = 0; i < loop.Length; i++) pl.AddVertexAt(i, new Point2d(loop[i].X, loop[i].Y), 0, 0, 0);
+                    pl.Closed = true;
+                    using (var curves = new DBObjectCollection { pl })
+                    {
+                        DBObjectCollection regs = Region.CreateFromCurves(curves);
+                        if (regs.Count == 0) return null;
+                        var r = (Region)regs[0];
+                        for (int i = 1; i < regs.Count; i++) ((DBObject)regs[i]).Dispose();
+                        return r;
+                    }
                 }
             }
-            Line(SP(along0, ffl), SP(x, ffl + n * R)); // soffit / flight cross-line
+            catch { return null; }
+        }
+
+        private bool HatchRegion(Region rg, string pattern, double scale)
+        {
+            try
+            {
+                LayerStandards.EnsureLayer(tr, db, "A-HATCH");
+                var hatch = new Hatch { Layer = "A-HATCH" };
+                hatch.SetDatabaseDefaults();
+                hatch.Layer = "A-HATCH";
+                ms.AppendEntity(hatch); tr.AddNewlyCreatedDBObject(hatch, true);
+                hatch.SetHatchPattern(HatchPatternType.PreDefined, pattern);
+                hatch.PatternScale = scale <= 0 ? 1.0 : scale;
+                hatch.SetHatchPattern(HatchPatternType.PreDefined, pattern);
+                hatch.Associative = true;
+                hatch.AppendLoop(HatchLoopTypes.Outermost, new ObjectIdCollection { rg.ObjectId });
+                hatch.EvaluateHatch(true);
+                Tag(hatch);
+                ((DrawOrderTable)tr.GetObject(ms.DrawOrderTableId, OpenMode.ForWrite))
+                    .MoveToBottom(new ObjectIdCollection { hatch.ObjectId });
+                return true;
+            }
+            catch { return false; }
+        }
+
+        // ---- openings: section (cut) vs elevation (beyond) ----
+
+        private static OpeningRecord CutOpeningAt(List<OpeningRecord> wallOps, IList<Point3d> centerline, Vec2 ip)
+        {
+            if (wallOps == null) return null;
+            foreach (OpeningRecord o in wallOps)
+                if (WallBuilder.PointAtDist(centerline, o.PosDist, out Point3d c3, out _)
+                    && (new Vec2(c3.X, c3.Y) - ip).Length <= o.Width / 2 + 1)
+                    return o;
+            return null;
+        }
+
+        private void DrawBeyondOpening(double along, double width, double z0, double z1, string family, double len)
+        {
+            double a0 = Math.Max(0, along - width / 2), a1 = Math.Min(len, along + width / 2);
+            if (a1 - a0 < 1 || Math.Abs(z1 - z0) < 1) return;
+            bool win = string.Equals(family, "window", StringComparison.OrdinalIgnoreCase);
+            string layer = win ? "A-GLAZ" : "A-DOOR";
+            Point3d[] frame = { SP(a0, z0), SP(a1, z0), SP(a1, z1), SP(a0, z1) };
+            Outline(frame, layer);
+            if (win) Line(SP((a0 + a1) / 2, z0), SP((a0 + a1) / 2, z1), layer);
+            else Line(SP(a0 + (a1 - a0) * 0.85, z0), SP(a0 + (a1 - a0) * 0.85, z1), layer);
         }
 
         // ---- primitives ----
@@ -266,17 +989,6 @@ namespace CarsonCore
                     yield return ent;
         }
 
-        private IEnumerable<(List<Point3d> Path, double W, double D)> Structural(string marker)
-        {
-            foreach (Entity ent in Entities())
-                if (WallXData.ReadStruct(ent, out string m, out _, out _, out double w, out double d) && m == marker)
-                {
-                    List<Point3d> pts = WallXData.ReadCenterline(ent);
-                    if (pts.Count >= 2)
-                        yield return (pts, w, d);
-                }
-        }
-
         private Vec2 ExtentsCenter(Entity ent)
         {
             try
@@ -300,6 +1012,13 @@ namespace CarsonCore
 
         private static (double sill, double head) Aperture(string family)
             => string.Equals(family, "window", StringComparison.OrdinalIgnoreCase) ? (900.0, 2100.0) : (0.0, 2100.0);
+
+        private static Vec2 Centroid(IList<Point3d> pts)
+        {
+            double sx = 0, sy = 0; int n = Math.Max(1, pts.Count);
+            foreach (Point3d p in pts) { sx += p.X; sy += p.Y; }
+            return new Vec2(sx / n, sy / n);
+        }
 
         private static Vec2 V(Point3d p) => new Vec2(p.X, p.Y);
     }

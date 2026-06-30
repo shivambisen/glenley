@@ -5,6 +5,16 @@ using Autodesk.AutoCAD.Geometry;
 
 namespace CarsonCore
 {
+    /// <summary>Which way the section plane LOOKS. Picks which half-plane of the cut is "toward the
+    /// viewer": objects on that side are drawn as a visible elevation, objects on the far side hidden
+    /// (dashed). Reversing the direction swaps visible↔hidden. Rendering only — never geometry.</summary>
+    public enum ViewDir { North, South, East, West }
+
+    /// <summary>How the cutting plane sees one object, so each renderer draws by mode instead of deciding
+    /// internally: CUT (the plane slices it → concrete section), VISIBLE (beyond, on the faced side →
+    /// solid elevation), HIDDEN (beyond, far side → dashed).</summary>
+    public enum VisibilityMode { Cut, Visible, Hidden }
+
     /// <summary>
     /// A LIVE derived section/elevation. Stores its definition — the cut line (in the reference
     /// plan's coords), the reference level it was drawn in, where the drawing is placed, a scale, and
@@ -20,6 +30,7 @@ namespace CarsonCore
         public Point3d Placement;   // where the section drawing's (along 0, Z 0) sits
         public double Scale = 1.0;
         public bool Elevation;      // false = section (with cut), true = elevation (12E/§5)
+        public ViewDir Dir = ViewDir.South;  // viewing direction (which side is visible vs hidden)
         public long Hash;           // content hash of dependent model objects
     }
 
@@ -53,7 +64,8 @@ namespace CarsonCore
                 new TypedValue((int)DxfCode.XCoordinate, s.Placement),
                 new TypedValue((int)DxfCode.Real, s.Scale),
                 new TypedValue((int)DxfCode.Int16, (short)(s.Elevation ? 1 : 0)),
-                new TypedValue((int)DxfCode.Text, s.Hash.ToString()));
+                new TypedValue((int)DxfCode.Text, s.Hash.ToString()),
+                new TypedValue((int)DxfCode.Int16, (short)s.Dir));   // viewing direction (optional tail)
             var xrec = new Xrecord { Data = rb };
             dict.SetAt(s.Id.ToString("N"), xrec);
             tr.AddNewlyCreatedDBObject(xrec, true);
@@ -99,6 +111,7 @@ namespace CarsonCore
                     Scale = Convert.ToDouble(v[5].Value),
                     Elevation = Convert.ToInt16(v[6].Value) != 0,
                     Hash = long.TryParse(Convert.ToString(v[7].Value), out long h) ? h : 0,
+                    Dir = v.Length >= 9 ? (ViewDir)Convert.ToInt16(v[8].Value) : ViewDir.South,
                 };
             }
             catch { return null; }

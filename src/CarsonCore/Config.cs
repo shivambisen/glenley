@@ -35,5 +35,22 @@ namespace CarsonCore
 
         /// <summary>Default window width, drawing units.</summary>
         public static double WindowWidth { get; set; } = 1200.0;
+
+        // ---- section level/datum heights (Stage 12D annotation; all above FFL unless noted) ----
+
+        /// <summary>Lintel / opening-head height above FFL (door & window head), drawing units.</summary>
+        public static double LintelHeight { get; set; } = 2100.0;
+
+        /// <summary>Window sill height above FFL, drawing units.</summary>
+        public static double SillHeight { get; set; } = 900.0;
+
+        /// <summary>Representative beam depth, for the BEAM BOTTOM datum (FFL + height − this), drawing units.</summary>
+        public static double BeamDepth { get; set; } = 450.0;
+
+        /// <summary>Plinth height above road level (the ground floor sits on the plinth), drawing units.</summary>
+        public static double PlinthHeight { get; set; } = 600.0;
+
+        /// <summary>Parapet height above the terrace slab, drawing units.</summary>
+        public static double ParapetHeight { get; set; } = 1000.0;
     }
 }

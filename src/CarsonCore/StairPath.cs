@@ -583,42 +583,54 @@ namespace CarsonCore
                 if (rn.Landing)
                 {
                     int d = prevDir;                        // the turn extends the way the incoming flight ran
-                    double W = rn.Steps > 0 ? Math.Max(width, going) : Math.Max(rn.Length, going);
-                    double xNear = x, xFar = xNear + d * W;
-                    double bl = Math.Min(xNear, xFar), br = Math.Max(xNear, xFar);
-                    bool landCut = cutFlight == 0 || flightOrdinal == cutOrdinal;   // Landing 1 belongs to the flight just below
+                    // Each landing keeps its OWN measured plan length from the centerline geometry —
+                    // Length (the landing the flight arrives at) and Length2 (the landing it leaves from on a
+                    // two-landing turn) — never normalised to the stair width or a default, so the section
+                    // overlays the plan horizontally. Only the landings' HORIZONTAL lengths come from the
+                    // plan; vertical geometry (rise, slope, waist, thickness slabT) is unchanged.
+                    double lenA = rn.Length > 1.0 ? rn.Length : Math.Max(width, going);
+                    double lenB = rn.Length2 > 1.0 ? rn.Length2 : lenA;
+                    double xNear = x, aFar = xNear + d * lenA;
+                    double bl = Math.Min(xNear, aFar), br = Math.Max(xNear, aFar);
+                    bool landCut = cutFlight == 0 || flightOrdinal == cutOrdinal;   // Landing A belongs to the flight just below
 
-                    // Landing 1 — the landing the incoming flight arrives at: hatched when that flight is cut,
-                    // otherwise a bold elevation line (solid Toward / dashed Against).
+                    // Landing A — the landing the incoming flight arrives at, at its measured length.
                     AddLandingSlab(res, bl, br, y, slabT, hatch: landCut, solid: landCut || toward);
+                    minX = Math.Min(minX, bl);
+                    maxX = Math.Max(maxX, br);
 
                     if (rn.Steps > 0)
                     {
-                        // CONNECTOR — the mid flight, drawn as the STACKED steps (front elevation), BOLD, never
-                        // hatched. Landing 2 sits directly above Landing 1 (no horizontal advance), so the upper
-                        // flight folds back over the lower one. Step nosings are shown only when the side is
-                        // visible (Toward).
+                        // CONNECTOR — the mid flight as STACKED steps (rise = m·riser, UNCHANGED). Landing B
+                        // sits at the connector top at ITS OWN measured length; the upper flight still folds
+                        // back from the turn corner (flights unchanged).
                         int m = Math.Max(1, rn.Steps);
                         double yTop = y + m * riser;
+                        double cFar = xNear + d * Math.Max(lenA, lenB);
+                        double cbl = Math.Min(xNear, cFar), cbr = Math.Max(xNear, cFar);
                         res.Boundaries.Add(new StairBoundary(new[]
                         {
-                            new Point3d(bl, y, 0), new Point3d(br, y, 0),
-                            new Point3d(br, yTop, 0), new Point3d(bl, yTop, 0),
+                            new Point3d(cbl, y, 0), new Point3d(cbr, y, 0),
+                            new Point3d(cbr, yTop, 0), new Point3d(cbl, yTop, 0),
                         }, solid: toward, hatch: false, "Connector"));
                         if (toward)
                             for (int i = 1; i < m; i++)     // stacked step nosings (visible side only)
-                                res.DetailSegs.Add(new StairSeg(new Point3d(bl, y + i * riser, 0), new Point3d(br, y + i * riser, 0)));
-                        res.Trace.Add($"Turn: Landing1[{bl:0},{br:0}]@{y:0} hatch={landCut}; Connector(stacked) {m}r up to {yTop:0} [{(toward ? "solid" : "hidden")}]");
+                                res.DetailSegs.Add(new StairSeg(new Point3d(cbl, y + i * riser, 0), new Point3d(cbr, y + i * riser, 0)));
+
+                        double b2 = xNear + d * lenB;       // Landing B at its OWN measured length
+                        double bbl = Math.Min(xNear, b2), bbr = Math.Max(xNear, b2);
+                        AddLandingSlab(res, bbl, bbr, yTop, slabT, hatch: landCut, solid: landCut || toward);
+                        res.Trace.Add($"Turn: LandingA[{bl:0},{br:0}]@{y:0} len={lenA:0}; Connector {m}r to {yTop:0}; LandingB[{bbl:0},{bbr:0}]@{yTop:0} len={lenB:0}");
                         y = yTop;
-                        // x stays at the fold corner; the mirrored upper flight launches from here.
+                        minX = Math.Min(minX, Math.Min(cbl, bbl));
+                        maxX = Math.Max(maxX, Math.Max(cbr, bbr));
+                        // x stays at the fold corner; the upper flight folds back (flights unchanged).
                     }
                     else
                     {
-                        res.Trace.Add($"Landing [{bl:0},{br:0}] at y={y:0} hatch={landCut}");
-                        x = xFar;
+                        res.Trace.Add($"Landing [{bl:0},{br:0}] at y={y:0} len={lenA:0} hatch={landCut}");
+                        x = aFar;
                     }
-                    minX = Math.Min(minX, bl);
-                    maxX = Math.Max(maxX, br);
                     continue;
                 }
 
