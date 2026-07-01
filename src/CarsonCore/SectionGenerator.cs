@@ -49,9 +49,22 @@ namespace CarsonCore
         private Dictionary<Guid, List<OpeningRecord>> opsByHost;
         private List<(OpeningRecord O, Vec2 Center, Vec2 Origin)> ops;
         private List<(StairRecord S, Vec2 Origin)> stairs;
+        private List<RoomRecord> rooms;   // for mumty detection (a room above a stair)
         private List<Vec2> origins;   // distinct level plan origins
         // Cut-wall along-spans per level, so a stair's floor slab can embed into the wall that supports it.
         private readonly Dictionary<int, List<(double lo, double hi)>> wallSpans = new Dictionary<int, List<(double, double)>>();
+
+        // Annotation gating + roof cap: a level mark is shown only when its element actually exists, and the
+        // terrace slab + parapet wall sit on the building envelope (the cut exterior walls of the top level).
+        private bool anyParapetObject;                                       // model carries a CCPARAPET object
+        private bool hasParapet;                                             // a parapet was drawn (object or synthesised)
+        private readonly HashSet<int> beamLevels = new HashSet<int>();       // levels that carry a beam object
+        private readonly HashSet<int> openingCutLevels = new HashSet<int>(); // levels with an opening the cut crosses
+        private readonly Dictionary<int, List<(double a0, double a1)>> extWallSpans = new Dictionary<int, List<(double, double)>>();
+        // Open stairwell along-spans: EVERY slab above the stair base (object slabs + the terrace slab) is
+        // trimmed by these so the floor is never drawn across the stair void (unless a mumty closes it).
+        private List<(double a0, double a1)> stairVoids = new List<(double, double)>();
+        private double voidBaseFFL = double.MaxValue;   // lowest open-stairwell base FFL; slabs at/below it stay solid
 
         private const double ConcScale = 0.5;       // AR-CONC poché scale (concrete members)
         private const string MasonryPattern = "ANSI31";
@@ -59,6 +72,7 @@ namespace CarsonCore
         private const double HiddenLt = 30.0;       // HIDDEN linetype dash scale for beyond/hidden lines
         private const string StairLayer = "A-SECT"; // stair drawn at normal weight here, never a bold layer
         private const double StairBeamDepth = 350.0; // bearing beam under a stair landing/floor at a wall
+        private const double StairHeadroom = 2100.0;  // roof slab is cut only where the stair rises within this of its ceiling
 
         private SectionGenerator(Transaction tr, Database db, Guid id, Point3d place, ViewDir dir)
         {
@@ -92,6 +106,7 @@ namespace CarsonCore
                 return;
 
             g.Collect(levels);
+            g.ComputeStairVoids(fA, u, len, levels);   // open stairwells → every slab above is trimmed by these
 
             // Draw order: foundation (site) → walls/columns/beams/slabs per level → stair → openings.
             g.DrawSite(levels, len);
@@ -100,8 +115,10 @@ namespace CarsonCore
                 var pl = new Plane { A = fA + V(L.PlanOrigin), U = u, N = u.Perp, Len = len };
                 g.SliceLevel(L, pl);
             }
+            g.DrawRoofAndParapet(levels);       // terrace slab (open over the stair) + perimeter parapet
             g.DrawStairs(levels, fA, u, len);   // exactly once each, via the CCSTAIRSEC engine
             g.HatchCuts();                      // all hatches LAST, sent behind the linework
+            g.RaiseCutsAboveStair();            // cut walls/slabs/beams occlude beyond + stair geometry
             g.Annotate(levels, view, u, len);   // grids / level ladder / dim chains / room labels (on top)
         }
 
@@ -153,6 +170,13 @@ namespace CarsonCore
             stairs = StairStore.LoadAll(tr, db)
                 .Where(s => s.Path != null && s.Path.Count >= 2)
                 .Select(s => (S: s, Origin: NearestOrigin(Centroid(s.Path)))).ToList();
+            rooms = RoomStore.LoadAll(tr, db);   // to detect a mumty (room above the stair)
+
+            // Which level marks are real: a level carries a beam if a beam object sits on it; a parapet
+            // mark is shown only if a parapet exists (object or, failing that, synthesised on the envelope).
+            anyParapetObject = structs.Any(s => s.Marker == WallXData.ParapetMarker);
+            foreach ((string Marker, int Level, List<Point3d> Path, double W, double D) s in structs)
+                if (s.Marker == WallXData.BeamMarker) beamLevels.Add(s.Level);
         }
 
         private Vec2 NearestOrigin(Vec2 rep)
@@ -206,12 +230,14 @@ namespace CarsonCore
                 foreach ((double a0, double a1) in LinearCutSpans(m.Centerline, m.Width, pl))
                 {
                     RecordWallSpan(L.Index, a0, a1);   // so a stair floor slab can embed into this wall
+                    if (layer == "EXT-WALLS") RecordExtWallSpan(L.Index, a0, a1);   // building envelope (roof/parapet)
                     Vec2 mid = pl.A + pl.U * ((a0 + a1) * 0.5);
                     OpeningRecord co = CutOpeningAt(wallOps, m.Centerline, mid);
                     double coAlong = double.NaN;
                     if (co != null)
                     {
                         cutOpenings.Add(co.Id);
+                        openingCutLevels.Add(L.Index);   // a real opening here → the LINTEL mark is meaningful
                         if (WallBuilder.PointAtDist(m.Centerline, co.PosDist, out Point3d cc, out _)) coAlong = pl.Along(V(cc));
                     }
                     // Beam-subtraction: split the span where beams sit over it and lower the top to the
@@ -239,17 +265,19 @@ namespace CarsonCore
                     foreach ((double a0, double a1) in LinearCutSpans(path, w, pl))
                         Cut(Rect(a0, a1, top - d, top), Material.Concrete, "S-BEAM");
 
-            // SLABS (concrete) — every slab object the cut crosses, at its true edges (cantilevers kept).
+            // SLABS (concrete) — every slab object the cut crosses, at its true edges (cantilevers kept), but
+            // TRIMMED by any open stairwell/void so the floor is never drawn across the opening.
             foreach ((string marker, int level, List<Point3d> path, double w, double d) in structs)
                 if (level == L.Index && marker == WallXData.SlabMarker)
                     foreach ((double a0, double a1) in CutSpans(ToVec(path), pl))
-                        Cut(Rect(a0, a1, ffl - w, ffl), Material.Concrete, "S-SLAB");
+                        foreach ((double s0, double s1) in TrimSlabByVoids(a0, a1, ffl, L.Index))
+                            if (s1 - s0 > 1) Cut(Rect(s0, s1, ffl - w, ffl), Material.Concrete, "S-SLAB");
 
-            // PARAPET (masonry).
+            // PARAPET (masonry) — from a CCPARAPET object on this level.
             foreach ((string marker, int level, List<Point3d> path, double w, double d) in structs)
                 if (level == L.Index && marker == WallXData.ParapetMarker)
                     foreach ((double a0, double a1) in LinearCutSpans(path, w, pl))
-                        Cut(Rect(a0, a1, top, top + d), Material.Masonry, "S-PARAPET");
+                    { Cut(Rect(a0, a1, top, top + d), Material.Masonry, "S-PARAPET"); hasParapet = true; }
 
             // OPENINGS not cut → an elevation only when VISIBLE-BEYOND; hidden / off-view → nothing.
             foreach ((OpeningRecord o, Vec2 center, Vec2 origin) in ops)
@@ -407,24 +435,26 @@ namespace CarsonCore
                 items.Add((b, pts));
             }
 
-            // The mid flight must BEAR on the wall it runs into, not cross it. Find the wall the TURN (its
-            // landings + the stacked connector) reaches on its far side and clip every turn element to that
-            // wall's far face. Flights are left untouched — the upper flight legitimately runs out over a wall.
+            // The mid flight (its landings + the stacked connector + their nosing lines) must STOP at the wall
+            // it runs into — nothing may cross the wall. Find the wall the turn reaches and clamp every turn
+            // element to that wall's NEAR (stair-side) face; the cut landing then drops a bearing beam at the
+            // wall (below). Flights are left untouched — the upper flight runs in the open void.
             double turnMin = double.MaxValue, turnMax = double.MinValue;
             foreach ((StairPath.StairBoundary B, Point3d[] Pts) it in items)
                 if (it.B.Kind == "Landing" || it.B.Kind == "Connector")
                     foreach (Point3d p in it.Pts) { if (p.X < turnMin) turnMin = p.X; if (p.X > turnMax) turnMax = p.X; }
 
-            bool hasWall = false; double rightLimit = turnMax;
+            bool hasWall = false; double nearLimit = turnMax;
             if (turnMax > double.MinValue)
             {
-                double best = double.MaxValue;
+                double bestLo = double.MinValue;
                 foreach ((double lo, double hi) w in walls)
-                    if (w.hi <= turnMax + reach && w.hi >= turnMin - 1 && Math.Abs(w.hi - turnMax) < best)
-                    { best = Math.Abs(w.hi - turnMax); rightLimit = w.hi; hasWall = true; }
+                    // the rightmost wall the turn reaches: its near face sits inside the turn span, within reach
+                    if (w.lo > turnMin && w.lo <= turnMax + 1 && turnMax - w.lo <= reach && w.lo > bestLo)
+                    { bestLo = w.lo; nearLimit = w.lo; hasWall = true; }
             }
-            // Bearing edge (the band at turnMax) snaps to the wall's far face; anything past it is clipped off.
-            Func<double, double> clip = x => !hasWall ? x : (x >= turnMax - 1.0 || x > rightLimit ? rightLimit : x);
+            // Clamp the turn (landings, connector, nosings) to the wall's near face → it never crosses the wall.
+            Func<double, double> clip = x => !hasWall ? x : Math.Min(x, nearLimit);
 
             var cutLoops = new List<Point3d[]>();
             foreach ((StairPath.StairBoundary b, Point3d[] pts) in items)
@@ -457,9 +487,9 @@ namespace CarsonCore
         }
 
         /// <summary>Where a cut horizontal stair slab (landing or floor) bears on a wall, add a
-        /// <see cref="StairBeamDepth"/>-deep concrete beam at that wall — top flush with the slab top,
-        /// spanning the bearing (the wall ∩ slab) — merged into the stair's cut concrete. Detects an edge
-        /// sitting on a wall's far face OR the slab spanning over the wall.</summary>
+        /// <see cref="StairBeamDepth"/>-deep concrete beam over that wall's thickness — top flush with the slab
+        /// top — merged into the stair's cut concrete. Detects a slab edge sitting on EITHER wall face (the
+        /// landing clamps to the near face, a floor slab stretches to the far face) or the slab spanning it.</summary>
         private void BearingBeam(Point3d[] slab, List<(double lo, double hi)> walls, List<Point3d[]> cutLoops)
         {
             if (walls == null || walls.Count == 0 || slab.Length < 3) return;
@@ -467,10 +497,11 @@ namespace CarsonCore
             foreach (Point3d p in slab) { if (p.X < x0) x0 = p.X; if (p.X > x1) x1 = p.X; if (p.Y > topY) topY = p.Y; }
             foreach ((double lo, double hi) w in walls)
             {
-                bool bears = Math.Abs(x1 - w.hi) < 2.0 || Math.Abs(x0 - w.lo) < 2.0   // an edge on the wall's far face
+                bool bears = Math.Abs(x1 - w.lo) < 2.0 || Math.Abs(x1 - w.hi) < 2.0   // right edge on a wall face
+                          || Math.Abs(x0 - w.lo) < 2.0 || Math.Abs(x0 - w.hi) < 2.0   // left edge on a wall face
                           || (x0 <= w.lo + 1 && x1 >= w.hi - 1);                       // or the slab spans the wall
                 if (!bears) continue;
-                double lo = Math.Max(w.lo, x0), hi = Math.Min(w.hi, x1);   // beam over the bearing (wall ∩ slab)
+                double lo = w.lo, hi = w.hi;   // beam over the bearing wall's thickness
                 if (hi - lo < 1) continue;
                 cutLoops.Add(new[]
                 {
@@ -559,6 +590,168 @@ namespace CarsonCore
             Outline(earth, "S-FNDN");
         }
 
+        /// <summary>Cap the building: the TERRACE slab and the PARAPET wall, sat on the top level's cut
+        /// EXTERIOR walls (the building envelope). The slab spans the envelope at the top level's slab
+        /// thickness but is BROKEN OVER THE STAIRWELL (the stair void stays open up to the terrace) — unless
+        /// a room sits directly above the stair (a mumty), in which case the slab stays continuous there.
+        /// The parapet is raised only on the PERIMETER (outermost) exterior walls — interior partitions stop
+        /// at the roof slab — and only synthesised when the model has no CCPARAPET object (never doubled),
+        /// <see cref="Config.ParapetHeight"/> above the terrace in the same masonry as the walls.</summary>
+        private void DrawRoofAndParapet(List<Level> levels)
+        {
+            if (levels.Count == 0) return;
+            Level topL = levels[levels.Count - 1];
+            double roof = topL.FFL + topL.Height;
+            if (!extWallSpans.TryGetValue(topL.Index, out List<(double, double)> raw) || raw == null || raw.Count == 0)
+                return;   // no cut exterior walls at the top → nothing to bear the roof/parapet on
+            List<(double a0, double a1)> spans = MergeSpans(new List<(double, double)>(raw));
+            if (spans.Count == 0) return;
+            double env0 = spans[0].a0, env1 = spans[spans.Count - 1].a1;
+
+            // TERRACE slab across the envelope, MINUS only the CLEAR stair opening (clamped to the stairwell
+            // walls, so the slab still bears on them). The roof is above every stair base.
+            if (env1 - env0 > 1 && topL.SlabThickness > 1)
+                foreach ((double a0, double a1) in SubtractSpans(env0, env1, ClearVoidsAt(topL.Index)))
+                    if (a1 - a0 > 1) Cut(Rect(a0, a1, roof - topL.SlabThickness, roof), Material.Concrete, "S-SLAB");
+
+            // PARAPET on the PERIMETER walls only (leftmost + rightmost exterior spans).
+            if (!anyParapetObject && Config.ParapetHeight > 1)
+            {
+                var perimeter = spans.Count == 1
+                    ? new[] { spans[0] }
+                    : new[] { spans[0], spans[spans.Count - 1] };
+                foreach ((double a0, double a1) in perimeter)
+                    Cut(Rect(a0, a1, roof, roof + Config.ParapetHeight), Material.Masonry, "S-PARAPET");
+                hasParapet = true;
+            }
+        }
+
+        /// <summary>Compute the open stairwell along-spans (<see cref="stairVoids"/>) and the lowest stair base
+        /// FFL (<see cref="voidBaseFFL"/>). The opening is HEADROOM-based: only the part of the stair that rises
+        /// within <see cref="StairHeadroom"/> of its ceiling (so a person emerging would meet the slab) is cut;
+        /// the slab is kept over the low steps that have clearance. Computed from the SAME folded geometry the
+        /// renderer draws, so the opening lines up with the stair. A stair with a room directly above it (a
+        /// mumty) is skipped, so its slab stays solid.</summary>
+        private void ComputeStairVoids(Vec2 fA, Vec2 u, double len, List<Level> levels)
+        {
+            var voids = new List<(double, double)>();
+            voidBaseFFL = double.MaxValue;
+            foreach ((StairRecord s, Vec2 origin) in stairs)
+            {
+                Level home = levels.Where(l => Belongs(origin, l)).OrderBy(l => l.FFL).FirstOrDefault() ?? levels[0];
+                if (MumtyAboveStair(s, levels, home.Index)) continue;   // room above → keep the slab, no void
+
+                var pl = new Plane { A = fA + V(home.PlanOrigin), U = u, N = u.Perp, Len = len };
+                Vec2 cutA = pl.A, cutB = pl.A + pl.U * pl.Len;
+                List<Point3d> cl = StairPath.Centerline(s.Path, s.Width, s.Side);
+                int segHit = -1; double along0 = 0;
+                for (int i = 0; i < cl.Count - 1 && segHit < 0; i++)
+                    if (Geo2.SegIntersectPoint(cutA, cutB, V(cl[i]), V(cl[i + 1]), out Vec2 ip)
+                        && pl.Along(ip) >= -1 && pl.Along(ip) <= pl.Len + 1)
+                    { segHit = i; along0 = pl.Along(ip); }
+                if (segHit < 0) continue;   // the cut doesn't cross this stair
+
+                int nseg = cl.Count - 1;
+                int cutFlight = segHit < nseg / 2.0 ? 1 : -1;
+                Vec2 beyondRep = cutFlight == -1 ? V(cl[0]) : V(cl[cl.Count - 1]);
+                StairPath.SectionDir dir = Front(pl, beyondRep) ? StairPath.SectionDir.Toward : StairPath.SectionDir.Against;
+                List<StairPath.StairRun> runs = StairPath.Runs(cl, s.Risers, s.Going, s.Width);
+                StairPath.FoldedResult sec = StairPath.Folded(Point3d.Origin, s.Riser, s.Going, s.Width, runs, cutFlight, dir);
+
+                // Cut the ceiling only where the stair is within StairHeadroom of it.
+                double threshold = (home.FFL + home.Height) - StairHeadroom;
+                double lo = double.MaxValue, hi = double.MinValue;
+                foreach (StairPath.StairBoundary b in sec.Boundaries)
+                    foreach (Point3d p in b.Pts)
+                    {
+                        if (home.FFL + p.Y <= threshold) continue;   // enough headroom here → slab stays
+                        double aw = along0 + p.X;
+                        if (aw < lo) lo = aw; if (aw > hi) hi = aw;
+                    }
+                lo = Math.Max(lo, 0); hi = Math.Min(hi, len);
+                if (hi - lo > 1) { voids.Add((lo, hi)); if (home.FFL < voidBaseFFL) voidBaseFFL = home.FFL; }
+            }
+            stairVoids = MergeSpans(voids);
+        }
+
+        /// <summary>[a0,a1] trimmed by the open stairwell(s) — but only for a slab ABOVE the stair base; a slab
+        /// at/below the base (the floor the stair stands on) is never cut. The void is first clamped to the
+        /// CLEAR opening between the stairwell's bounding walls, so the slab still bears on those walls (it
+        /// only loses the stair opening itself, nothing else).</summary>
+        private IEnumerable<(double a0, double a1)> TrimSlabByVoids(double a0, double a1, double ffl, int levelIndex)
+        {
+            if (stairVoids == null || stairVoids.Count == 0 || ffl <= voidBaseFFL + 1.0)
+                return new[] { (a0, a1) };
+            return SubtractSpans(a0, a1, ClearVoidsAt(levelIndex));
+        }
+
+        /// <summary>The open-stairwell spans clamped to the CLEAR opening — the wall spans at this level are
+        /// removed, so a void never eats into a wall (the slab keeps bearing on the stairwell walls).</summary>
+        private List<(double a0, double a1)> ClearVoidsAt(int levelIndex)
+        {
+            if (stairVoids == null || stairVoids.Count == 0) return stairVoids;
+            if (!wallSpans.TryGetValue(levelIndex, out List<(double, double)> w) || w == null || w.Count == 0)
+                return stairVoids;
+            List<(double a0, double a1)> wallsM = MergeSpans(new List<(double, double)>(w));
+            var res = new List<(double, double)>();
+            foreach ((double v0, double v1) in stairVoids)
+                res.AddRange(SubtractSpans(v0, v1, wallsM));
+            return res;
+        }
+
+        /// <summary>True when an enclosed room on a level ABOVE the stair sits directly over it (a mumty /
+        /// stairhead) — so the roof slab should stay continuous there instead of leaving the void open.
+        /// Conservative: false unless such a room is found, so a mumty is never invented.</summary>
+        private bool MumtyAboveStair(StairRecord s, List<Level> levels, int homeIndex)
+        {
+            if (rooms == null || rooms.Count == 0) return false;
+            Level home = levels.FirstOrDefault(l => l.Index == homeIndex);
+            if (home == null) return false;
+            Vec2 stairF = Centroid(s.Path) - V(home.PlanOrigin);   // footprint-relative stair centre
+            foreach (RoomRecord room in rooms)
+            {
+                if (room.Boundary == null || room.Boundary.Count < 3) continue;
+                Level rl = levels.OrderBy(l => (Centroid(room.Boundary) - V(l.PlanOrigin)).Length).FirstOrDefault();
+                if (rl == null || rl.Index <= homeIndex) continue;   // only a room on a HIGHER level counts
+                var fb = new List<Point3d>(room.Boundary.Count);
+                foreach (Point3d p in room.Boundary) fb.Add(new Point3d(p.X - rl.PlanOrigin.X, p.Y - rl.PlanOrigin.Y, 0));
+                if (RoomGeometry.Contains(fb, new Point3d(stairF.X, stairF.Y, 0))) return true;
+            }
+            return false;
+        }
+
+        /// <summary>[lo,hi] with each hole interval removed — the slab segments left between the stairwell(s).</summary>
+        private static List<(double a0, double a1)> SubtractSpans(double lo, double hi, List<(double a0, double a1)> holes)
+        {
+            var segs = new List<(double, double)> { (lo, hi) };
+            foreach ((double h0, double h1) in holes)
+            {
+                var next = new List<(double, double)>();
+                foreach ((double s0, double s1) in segs)
+                {
+                    double clo = Math.Max(s0, h0), chi = Math.Min(s1, h1);
+                    if (chi <= clo) { next.Add((s0, s1)); continue; }   // no overlap → keep whole
+                    if (s0 < clo - 1) next.Add((s0, clo));              // left remainder
+                    if (chi < s1 - 1) next.Add((chi, s1));              // right remainder
+                }
+                segs = next;
+            }
+            return segs;
+        }
+
+        /// <summary>Cut elements (walls/slabs/beams/parapet/foundation outlines) take drawing priority over
+        /// the stair and everything beyond the plane — raise their linework above it so nothing behind a cut
+        /// wall draws over it. (Hatches stay at the very bottom; annotation is added afterwards, on top.)</summary>
+        private void RaiseCutsAboveStair()
+        {
+            if (cuts.Count == 0) return;
+            var ids = new ObjectIdCollection();
+            foreach ((Polyline outline, Material _) in cuts)
+                if (outline != null && !outline.IsErased) ids.Add(outline.ObjectId);
+            if (ids.Count > 0)
+                ((DrawOrderTable)tr.GetObject(ms.DrawOrderTableId, OpenMode.ForWrite)).MoveToTop(ids);
+        }
+
         // ---- 12D annotation (grids / level ladder / dim chains / room labels) ----
         // All derived from the Building model + plan grid + rooms, and tagged SECTION+id, so it can't
         // drift from the model and a regen erases + redraws it with the rest of the section.
@@ -644,11 +837,13 @@ namespace CarsonCore
             {
                 string nm = string.IsNullOrWhiteSpace(L.Name) ? $"LEVEL {L.Index}" : L.Name.ToUpperInvariant();
                 marks.Add((L.FFL, nm + " FFL", true));
-                marks.Add((L.FFL + Config.LintelHeight, "LINTEL", false));
-                marks.Add((L.FFL + L.Height - Config.BeamDepth, "BEAM BOTTOM", false));
+                if (openingCutLevels.Contains(L.Index))                  // LINTEL only if the cut crosses an opening
+                    marks.Add((L.FFL + Config.LintelHeight, "LINTEL", false));
+                if (beamLevels.Contains(L.Index))                        // BEAM BOTTOM only if a beam sits on this level
+                    marks.Add((L.FFL + L.Height - Config.BeamDepth, "BEAM BOTTOM", false));
             }
             marks.Add((roof, "TERRACE", true));
-            marks.Add((parapet, "PARAPET", true));
+            if (hasParapet) marks.Add((parapet, "PARAPET", true));       // PARAPET only if one was actually drawn
 
             // Merge marks at (near-)equal elevations so labels never overprint.
             marks.Sort((x, y) => x.e.CompareTo(y.e));
@@ -663,15 +858,16 @@ namespace CarsonCore
                 else merged.Add(m);
             }
 
+            double labelH = Math.Max(th * 0.6, 80.0);        // smaller, CAD-style level labels (height only — same style)
             double rx = len + Math.Max(len * 0.04, 400);     // right margin: where the level markers sit
-            double r = Math.Max(th * 0.6, 120);
+            double r = Math.Max(labelH * 0.6, 90);
             foreach ((double e, string lab, bool major) in merged)
             {
                 Line(SP(major ? 0 : len, e), SP(rx, e), "A-GRID");   // full datum (major) or short tick (minor)
                 Point3d c = SP(rx + r, e);
                 var circ = new Circle(c, Vector3d.ZAxis, r) { Layer = "A-ANNO" };
                 ms.AppendEntity(circ); tr.AddNewlyCreatedDBObject(circ, true); Tag(circ);
-                AddText(SP(rx + 2 * r + th * 0.4, e), th, $"{lab}  {Fmt(e)}", "A-ANNO", TextHorizontalMode.TextLeft);
+                AddText(SP(rx + 2 * r + labelH * 0.4, e), labelH, $"{lab}  {Fmt(e)}", "A-ANNO", TextHorizontalMode.TextLeft);
             }
         }
 
@@ -685,7 +881,7 @@ namespace CarsonCore
             double prev = Math.Min(0.0, levels[0].FFL);                 // outer: floor-to-floor
             foreach (Level L in levels) { AddSecDim(prev, L.FFL, outerOff); prev = L.FFL; }
             AddSecDim(prev, roof, outerOff);
-            AddSecDim(roof, parapet, outerOff);
+            if (hasParapet) AddSecDim(roof, parapet, outerOff);         // only when a parapet exists
 
             foreach (Level L in levels)                                 // inner: sill / lintel / ceiling
             {
@@ -905,6 +1101,13 @@ namespace CarsonCore
         {
             if (!wallSpans.TryGetValue(level, out List<(double, double)> list))
                 wallSpans[level] = list = new List<(double, double)>();
+            list.Add((Math.Min(a0, a1), Math.Max(a0, a1)));
+        }
+
+        private void RecordExtWallSpan(int level, double a0, double a1)
+        {
+            if (!extWallSpans.TryGetValue(level, out List<(double, double)> list))
+                extWallSpans[level] = list = new List<(double, double)>();
             list.Add((Math.Min(a0, a1), Math.Max(a0, a1)));
         }
 
