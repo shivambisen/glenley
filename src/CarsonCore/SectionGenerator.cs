@@ -685,8 +685,12 @@ namespace CarsonCore
             return SubtractSpans(a0, a1, ClearVoidsAt(levelIndex));
         }
 
-        /// <summary>The open-stairwell spans clamped to the CLEAR opening — the wall spans at this level are
-        /// removed, so a void never eats into a wall (the slab keeps bearing on the stairwell walls).</summary>
+        /// <summary>The open-stairwell spans clamped to the CLEAR opening. The stair opening is a SINGLE clear
+        /// span bounded by its framing walls, so at each level the wall spans are removed and only the WIDEST
+        /// remaining fragment per void is kept. This does two things: a void never eats into a wall (the slab
+        /// keeps bearing on the stairwell walls), and where the folded stair overshoots the wall its flight
+        /// lands against, that far-side sliver is dropped — so the slab stays solid up to the wall/beam instead
+        /// of leaving an accidental gap between the beam and the slab. The opening's own edges are untouched.</summary>
         private List<(double a0, double a1)> ClearVoidsAt(int levelIndex)
         {
             if (stairVoids == null || stairVoids.Count == 0) return stairVoids;
@@ -695,7 +699,14 @@ namespace CarsonCore
             List<(double a0, double a1)> wallsM = MergeSpans(new List<(double, double)>(w));
             var res = new List<(double, double)>();
             foreach ((double v0, double v1) in stairVoids)
-                res.AddRange(SubtractSpans(v0, v1, wallsM));
+            {
+                List<(double a0, double a1)> frags = SubtractSpans(v0, v1, wallsM);
+                if (frags.Count == 0) continue;
+                (double a0, double a1) main = frags[0];   // the real opening is the widest clear span
+                foreach ((double a0, double a1) f in frags)
+                    if (f.a1 - f.a0 > main.a1 - main.a0) main = f;
+                res.Add(main);   // any narrower fragment is a folded-stair overshoot past a wall → keep the slab
+            }
             return res;
         }
 
