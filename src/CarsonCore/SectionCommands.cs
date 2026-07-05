@@ -80,5 +80,103 @@ namespace CarsonCore
             });
             ed.WriteMessage($"\nSection generated across {levels.Count} level(s), reference level {refLevel}.");
         }
+
+        /// <summary>CCELEVATION (12F): pick which FACE of the building to elevate; the view line is placed
+        /// automatically just outside that face (spanning the whole reference plan) looking INTO the
+        /// building, and the outward face is drawn across all Building levels — storey outlines, floor
+        /// lines, openings at true heights with chajjas, NO poché — with the 12D grid bubbles + level
+        /// ladder. Stored as a SectionView (elevation mode) so it survives save/reload and regenerates
+        /// like a section.</summary>
+        [CommandMethod("CCELEVATION")]
+        public void CcElevation()
+        {
+            Editor ed = Doc.Editor;
+
+            List<Level> levels = null;
+            Txn.Run((tr, db) => levels = BuildingModel.Load(tr, db));
+            if (levels.Count == 0)
+            {
+                ed.WriteMessage("\nNo building levels — define them with CCLEVEL first.");
+                return;
+            }
+
+            var pkd = new PromptKeywordOptions("\nElevation of which face [North/South/East/West] <South>: ");
+            pkd.Keywords.Add("North"); pkd.Keywords.Add("South");
+            pkd.Keywords.Add("East"); pkd.Keywords.Add("West");
+            pkd.Keywords.Default = "South";
+            pkd.AllowNone = true;
+            PromptResult fr = ed.GetKeywords(pkd);
+            if (fr.Status != PromptStatus.OK && fr.Status != PromptStatus.None) return;
+            string face = fr.Status == PromptStatus.OK ? fr.StringResult : "South";
+
+            PromptPointResult p = ed.GetPoint("\nElevation placement point (clear area): ");
+            if (p.Status != PromptStatus.OK) return;
+
+            // Reference-plan wall extents — the plan the view line is wrapped around.
+            Level refLvl = levels[0];
+            var origins = new List<Point3d>();
+            foreach (Level l in levels)
+                if (!origins.Exists(o => o.DistanceTo(l.PlanOrigin) < 1.0)) origins.Add(l.PlanOrigin);
+            double minX = double.MaxValue, minY = double.MaxValue, maxX = double.MinValue, maxY = double.MinValue;
+            Txn.Run((tr, db) =>
+            {
+                foreach (WallMaster m in WallBuilder.EnumerateMasters(tr, db))
+                {
+                    if (m.Centerline == null || m.Centerline.Count == 0) continue;
+                    if (origins.Count > 1)
+                    {
+                        double sx = 0, sy = 0;
+                        foreach (Point3d q in m.Centerline) { sx += q.X; sy += q.Y; }
+                        var c = new Point3d(sx / m.Centerline.Count, sy / m.Centerline.Count, 0);
+                        Point3d best = origins[0];
+                        foreach (Point3d o in origins) if (o.DistanceTo(c) < best.DistanceTo(c)) best = o;
+                        if (best.DistanceTo(refLvl.PlanOrigin) > 1.0) continue;   // another plan's wall
+                    }
+                    foreach (Point3d q in m.Centerline)
+                    {
+                        if (q.X < minX) minX = q.X;
+                        if (q.X > maxX) maxX = q.X;
+                        if (q.Y < minY) minY = q.Y;
+                        if (q.Y > maxY) maxY = q.Y;
+                    }
+                }
+            });
+            if (minX > maxX)
+            {
+                ed.WriteMessage("\nNo walls found to elevate.");
+                return;
+            }
+
+            // View line just OUTSIDE the chosen face, running so the face reads the right way round
+            // (viewer's left = drawing left), looking INTO the building.
+            const double margin = 2000.0, off = 1200.0;
+            Point3d a, b; ViewDir dir;
+            switch (face)
+            {
+                case "North": a = new Point3d(maxX + margin, maxY + off, 0); b = new Point3d(minX - margin, maxY + off, 0); dir = ViewDir.South; break;
+                case "East": a = new Point3d(maxX + off, maxY + margin, 0); b = new Point3d(maxX + off, minY - margin, 0); dir = ViewDir.West; break;
+                case "West": a = new Point3d(minX - off, minY - margin, 0); b = new Point3d(minX - off, maxY + margin, 0); dir = ViewDir.East; break;
+                default: a = new Point3d(minX - margin, minY - off, 0); b = new Point3d(maxX + margin, minY - off, 0); dir = ViewDir.North; break;   // South
+            }
+
+            var view = new SectionView
+            {
+                Id = Guid.NewGuid(),
+                CutA = a,
+                CutB = b,
+                RefLevel = refLvl.Index,
+                Placement = p.Value,
+                Scale = 1.0,
+                Dir = dir,
+                Elevation = true,
+            };
+            Txn.Run((tr, db) =>
+            {
+                view.Hash = SectionStore.ContentHash(tr, db);
+                SectionGenerator.Build(tr, db, view);
+                SectionStore.Save(tr, db, view);
+            });
+            ed.WriteMessage($"\n{face} elevation generated across {levels.Count} level(s).");
+        }
     }
 }

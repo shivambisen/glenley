@@ -112,6 +112,21 @@ namespace CarsonCore
                 return;
 
             g.Collect(levels);
+
+            if (view.Elevation)
+            {
+                // ELEVATION (12F): the outward face across all levels — no cut, no poché. Storey face
+                // outlines + floor lines, openings on the FRONT-most wall at each position (each with its
+                // chajja), terrace + parapet cap, then the same 12D annotation (grids / level ladder /
+                // dims; room labels are section-only).
+                g.DrawSite(levels, len);
+                foreach (Level L in levels)
+                    g.ElevateLevel(L, new Plane { A = fA + V(L.PlanOrigin), U = u, N = u.Perp, Len = len });
+                g.DrawElevationCap(levels, fA, u, len);
+                g.Annotate(levels, view, u, len);
+                return;
+            }
+
             g.ComputeStairVoids(fA, u, len, levels);   // open stairwells → every slab above is trimmed by these
 
             // Draw order: foundation (site) → walls/columns/beams/slabs per level → stair → openings.
@@ -652,6 +667,96 @@ namespace CarsonCore
             Outline(earth, "S-FNDN");
         }
 
+        // ---- elevation (12F): the outward face — projection only, no cut, no poché ----
+
+        /// <summary>Projected along-spans of a level's EXTERIOR walls (fallback: all its walls) — the
+        /// building face extent this level presents to the viewer. Walls perpendicular to the view (span
+        /// thinner than their own width) contribute nothing.</summary>
+        private List<(double a0, double a1)> EnvelopeSpans(Level L, Plane pl)
+        {
+            var ext = new List<(double, double)>();
+            var all = new List<(double, double)>();
+            foreach ((WallMaster m, Vec2 origin) in walls)
+            {
+                if (!Belongs(origin, L)) continue;
+                for (int i = 0; i < m.Centerline.Count - 1; i++)
+                {
+                    double a0 = pl.Along(V(m.Centerline[i])), a1 = pl.Along(V(m.Centerline[i + 1]));
+                    double lo = Math.Max(Math.Min(a0, a1), 0), hi = Math.Min(Math.Max(a0, a1), pl.Len);
+                    if (hi - lo <= Math.Max(m.Width, 1)) continue;
+                    all.Add((lo, hi));
+                    if (!string.Equals(m.Role, "INT-WALLS", StringComparison.OrdinalIgnoreCase))
+                        ext.Add((lo, hi));
+                }
+            }
+            return MergeSpans(ext.Count > 0 ? ext : all);
+        }
+
+        /// <summary>One storey of the elevation: the face outline (floor line + end verticals) and every
+        /// opening that sits on the FRONT-most wall at its position — an opening with a NEARER wall
+        /// covering its spot is behind the face and not drawn. Each drawn opening gets its frame, glazing/
+        /// leaf line and chajja from <see cref="DrawBeyondOpening"/>.</summary>
+        private void ElevateLevel(Level L, Plane pl)
+        {
+            List<(double a0, double a1)> spans = EnvelopeSpans(L, pl);
+            if (spans.Count == 0) return;
+            double env0 = spans[0].a0, env1 = spans[spans.Count - 1].a1;
+            double ffl = L.FFL, top = L.FFL + L.Height;
+
+            Line(SP(env0, ffl), SP(env1, ffl));   // floor line
+            Line(SP(env0, ffl), SP(env0, top));   // face edges
+            Line(SP(env1, ffl), SP(env1, top));
+
+            // Occluders: this level's along-running walls with their distance from the view plane.
+            var occ = new List<(double lo, double hi, double dist)>();
+            foreach ((WallMaster m, Vec2 origin) in walls)
+            {
+                if (!Belongs(origin, L)) continue;
+                for (int i = 0; i < m.Centerline.Count - 1; i++)
+                {
+                    double a0 = pl.Along(V(m.Centerline[i])), a1 = pl.Along(V(m.Centerline[i + 1]));
+                    double lo = Math.Min(a0, a1), hi = Math.Max(a0, a1);
+                    if (hi - lo <= Math.Max(m.Width, 1)) continue;
+                    double dist = (Math.Abs(pl.Depth(V(m.Centerline[i])))
+                                 + Math.Abs(pl.Depth(V(m.Centerline[i + 1])))) * 0.5;
+                    occ.Add((lo, hi, dist));
+                }
+            }
+
+            foreach ((OpeningRecord o, Vec2 center, Vec2 origin) in ops)
+            {
+                if (!Belongs(origin, L)) continue;
+                double a = pl.Along(center);
+                if (a < -o.Width || a > pl.Len + o.Width) continue;
+                double dist = Math.Abs(pl.Depth(center));
+                bool occluded = occ.Any(w => w.lo <= a - 1 && w.hi >= a + 1 && w.dist < dist - 200.0);
+                if (occluded) continue;   // a nearer wall covers this spot → the opening is behind the face
+                (double sill, double head) = Aperture(o.Family);
+                DrawBeyondOpening(a, o.Width, ffl + sill, ffl + head, o.Family, pl.Len);
+            }
+        }
+
+        /// <summary>The elevation's roof cap: the terrace line across the top level's face and the parapet
+        /// outline above it (marking <see cref="hasParapet"/> so the level ladder shows PARAPET).</summary>
+        private void DrawElevationCap(List<Level> levels, Vec2 fA, Vec2 u, double len)
+        {
+            Level topL = levels[levels.Count - 1];
+            var pl = new Plane { A = fA + V(topL.PlanOrigin), U = u, N = u.Perp, Len = len };
+            List<(double a0, double a1)> spans = EnvelopeSpans(topL, pl);
+            if (spans.Count == 0) return;
+            double env0 = spans[0].a0, env1 = spans[spans.Count - 1].a1;
+            double roof = topL.FFL + topL.Height;
+            Line(SP(env0, roof), SP(env1, roof));   // terrace line
+            if (Config.ParapetHeight > 1)
+            {
+                double pTop = roof + Config.ParapetHeight;
+                Line(SP(env0, roof), SP(env0, pTop));
+                Line(SP(env1, roof), SP(env1, pTop));
+                Line(SP(env0, pTop), SP(env1, pTop));
+                hasParapet = true;
+            }
+        }
+
         /// <summary>Cap the building: the TERRACE slab and the PARAPET wall, sat on the top level's cut
         /// EXTERIOR walls (the building envelope). The slab spans the envelope at the top level's slab
         /// thickness but is BROKEN OVER THE STAIRWELL (the stair void stays open up to the terrace) — unless
@@ -838,7 +943,8 @@ namespace CarsonCore
             DrawGridDatums(view, u, len, botElev, parapet, th);
             DrawLevelLadder(levels, roof, parapet, len, th);
             DrawVerticalDims(levels, roof, parapet, len, th);
-            DrawRoomLabels(levels, view, u, len, th);
+            if (!view.Elevation)
+                DrawRoomLabels(levels, view, u, len, th);   // rooms show in a section, not on a face
         }
 
         /// <summary>Vertical datum lines + numbered/lettered bubbles dropped from the PLAN grid: scan the
@@ -874,8 +980,20 @@ namespace CarsonCore
             }
             var res = new List<(double, string)>();
             foreach ((Vec2 a, Vec2 b) in lines)
-                if (Geo2.SegIntersectPoint(cutA, cutB, a, b, out Vec2 ip))
-                    res.Add(((ip - cutA).Dot(u), NearestLabel(texts, a, b)));
+            {
+                // Intersect with the CUT as an infinite line and the grid line extended a little: an
+                // ELEVATION's view line sits OUTSIDE the plan, just past where the grid lines end, so a
+                // strict segment∩segment test would drop every bubble. Near-parallel lines are skipped.
+                Vec2 r = cutB - cutA, s = b - a;
+                double den = r.X * s.Y - r.Y * s.X;
+                if (Math.Abs(den) < 1e-9) continue;
+                Vec2 d = a - cutA;
+                double w = (d.X * r.Y - d.Y * r.X) / den;          // parameter along the grid segment
+                double ext = s.Length > 1 ? 3000.0 / s.Length : 0; // allow ~3m past each grid-line end
+                if (w < -ext || w > 1 + ext) continue;
+                Vec2 ip = a + s * w;
+                res.Add(((ip - cutA).Dot(u), NearestLabel(texts, a, b)));
+            }
             res.Sort((x, y) => x.Item1.CompareTo(y.Item1));
             return res;
         }
