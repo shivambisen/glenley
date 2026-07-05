@@ -96,6 +96,7 @@ namespace CarsonCore
             boundDb = doc.Database;
             boundDb.ObjectModified += OnObjectModified;
             boundDb.ObjectErased += OnObjectErased;
+            boundDb.ObjectAppended += OnObjectAppended;
             boundDoc.CommandWillStart += OnCommandWillStart;
             boundDoc.CommandEnded += OnCommandEnded;
             boundDoc.CommandCancelled += OnCommandEnded;
@@ -110,6 +111,7 @@ namespace CarsonCore
                 {
                     boundDb.ObjectModified -= OnObjectModified;
                     boundDb.ObjectErased -= OnObjectErased;
+                    boundDb.ObjectAppended -= OnObjectAppended;
                 }
                 catch { }
             }
@@ -163,6 +165,31 @@ namespace CarsonCore
         }
 
         // ---- object events ----
+
+        /// <summary>Markers whose identity must be unique per entity — a copy of one shares its XData GUID
+        /// until <see cref="WallHealer.HealAll"/>'s de-dup gives it a fresh one.</summary>
+        private static bool NeedsDedup(string marker)
+            => marker == WallXData.AxisMarker || marker == WallXData.ColMarker || marker == WallXData.SymMarker;
+
+        /// <summary>A COPY / PASTE / ARRAY of plan geometry APPENDS clones that carry the SAME Carson id as
+        /// the original (AutoCAD copies XData verbatim). ObjectModified/Erased never fire for a plain copy, so
+        /// without this the de-dup would not run until some later edit — and any operation done first (placing
+        /// a window, deleting a door) would act on the shared identity and corrupt BOTH plans. Scheduling a
+        /// heal here makes <see cref="WallHealer"/> de-duplicate the copy into its own independent identity
+        /// (and re-host its openings onto the copied walls) on the very next idle, before anything else runs.</summary>
+        private static void OnObjectAppended(object sender, ObjectEventArgs e)
+        {
+            if (suspendDepth > 0 || inUndoRedo)
+                return;   // our own drawing (suspended) or the undo engine — not a user copy
+            try
+            {
+                // A copy can land anywhere and the de-dup is global, so force a FULL heal (never a
+                // plan-scoped one that could miss geometry dropped away from a registered origin).
+                if (e.DBObject is Entity ent && WallXData.IsOurs(ent) && NeedsDedup(WallXData.Marker(ent)))
+                    RequestHeal();
+            }
+            catch { /* never throw out of an event handler */ }
+        }
 
         private static void OnObjectModified(object sender, ObjectEventArgs e)
         {

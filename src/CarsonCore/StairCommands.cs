@@ -102,7 +102,7 @@ namespace CarsonCore
                 StairStore.Save(tr, db, rec);
                 List<StairSeg> segs = StairPath.Plan(centerline, sol.Going, w, treads, finalRail, out placed);
                 ObjectId btrId = BuildBlock(tr, db, segs, UpText(centerline, sol.Going, w));
-                InsertAtOrigin(tr, db, btrId, WallXData.StairMarker, rec.Id, Layer);
+                InsertStairPlan(tr, db, btrId, rec, Layer);
                 Schedules.Refresh(tr, db);
             });
 
@@ -515,7 +515,7 @@ namespace CarsonCore
 
                 List<StairSeg> segs = StairPath.Plan(cl, rec.Going, nw, rec.Risers - 1, finalRail, out placed);
                 ObjectId btrId = BuildBlock(tr, db, segs, UpText(cl, rec.Going, nw));
-                InsertAtOrigin(tr, db, btrId, WallXData.StairMarker, rec.Id, Layer);
+                InsertStairPlan(tr, db, btrId, rec, Layer);
 
                 if (hadNumbers)
                 {
@@ -664,6 +664,21 @@ namespace CarsonCore
 
         private static void InsertAtOrigin(Transaction tr, Database db, ObjectId btrId, string marker, Guid id, string layer)
             => InsertAt(tr, db, Point3d.Origin, btrId, marker, id, layer);
+
+        /// <summary>Insert the stair PLAN block at origin and stamp it with FULL self-describing XData
+        /// (<see cref="WallXData.StairXData"/>) — path + solved params — so the block carries its whole
+        /// definition through COPY / MOVE / PASTECLIP / cross-drawing paste and the section can rebuild the
+        /// stair from the block alone, even if the NOD record never travelled with it.</summary>
+        private static void InsertStairPlan(Transaction tr, Database db, ObjectId btrId, StairRecord rec, string layer)
+        {
+            LayerStandards.EnsureLayer(tr, db, layer);
+            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+            var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+            var br = new BlockReference(Point3d.Origin, btrId) { Layer = layer };
+            ms.AppendEntity(br);
+            tr.AddNewlyCreatedDBObject(br, true);
+            br.XData = WallXData.StairXData(rec);
+        }
 
         private static void InsertAt(Transaction tr, Database db, Point3d at, ObjectId btrId, string marker, Guid id, string layer)
         {

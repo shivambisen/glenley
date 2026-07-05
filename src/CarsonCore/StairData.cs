@@ -149,6 +149,18 @@ namespace CarsonCore
                 dict.Remove(key);
         }
 
+        /// <summary>Raw dictionary keys (id strings) in CARSON_STAIRS, BEFORE parsing — so a diagnostic can
+        /// tell "dictionary empty / absent" (data truly gone, e.g. a cross-drawing paste that didn't carry
+        /// the NOD) apart from "entries present but failing to parse" (recoverable). Read-only.</summary>
+        public static List<string> RawKeys(Transaction tr, Database db)
+        {
+            var keys = new List<string>();
+            DBDictionary dict = GetDict(tr, db, false);
+            if (dict == null) return keys;
+            foreach (DBDictionaryEntry e in dict) keys.Add(e.Key);
+            return keys;
+        }
+
         public static List<StairRecord> LoadAll(Transaction tr, Database db)
         {
             var list = new List<StairRecord>();

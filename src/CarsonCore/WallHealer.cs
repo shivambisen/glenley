@@ -29,6 +29,18 @@ namespace CarsonCore
             public string Role;
         }
 
+        /// <summary>Opt-in heal tracing (toggled by CCHEALLOG). When on, HealAll narrates its collection,
+        /// de-dup and per-opening placement to the command line so a "doors vanished" heal can be diagnosed.</summary>
+        public static bool Verbose;
+
+        private static void Log(string s)
+        {
+            if (!Verbose) return;
+            try { Application.DocumentManager.MdiActiveDocument?.Editor.WriteMessage("\n[heal] " + s); } catch { }
+        }
+
+        private static string Short(Guid id) => id.ToString("N").Substring(0, 8);
+
         /// <summary>Guarded, single-transaction entry. Used by CCWALLHEAL, CCWALL/CCCOL and the reactor.</summary>
         public static void Heal(IReadOnlyList<Point3d> dirtyPoints = null)
         {
@@ -81,8 +93,11 @@ namespace CarsonCore
             var faceIds = new List<ObjectId>();
             var symIds = new List<ObjectId>();
             var oldSymDefIds = new List<ObjectId>(); // anonymous block defs to purge
-            // Where each opening's block currently sits (so a user move can be detected -> slide).
-            var existingRefPos = new Dictionary<Guid, Point3d>();
+            // Symbols whose block was MOVED since we drew it — block Position != the centre we stamped in its
+            // own XData (a user drag, or a paste's offset on verbatim-copied XData). Keyed by opening id -> new
+            // position. Only genuinely-moved symbols go in here, so a paste heal never mistakes an untouched
+            // original for a slide (the cause of the old plan's openings shifting on paste).
+            var movedSymPos = new Dictionary<Guid, Point3d>();
 
             foreach (ObjectId oid in ms)
             {
@@ -121,13 +136,24 @@ namespace CarsonCore
                             if (ent is BlockReference br)
                             {
                                 oldSymDefIds.Add(br.BlockTableRecord);
-                                if (WallXData.TryReadSymbolId(br, out Guid sid))
-                                    existingRefPos[sid] = br.Position;
+                                if (WallXData.TryReadSymbolCenter(br, out Guid sid, out Point3d stampedCenter)
+                                    && br.Position.DistanceTo(stampedCenter) > 1.0)
+                                    movedSymPos[sid] = br.Position;   // moved since drawn -> re-home below
                             }
                         }
                         break;
                 }
             }
+
+            Log($"walls={extMasters.Count + intMasters.Count} cols={columnIds.Count} faces={faceIds.Count} "
+              + $"syms={symIds.Count} openings={OpeningStore.LoadAll(tr, db).Count} scope={(scope == null ? "FULL" : "scoped")}");
+
+            // BACK-FILL: a door symbol whose store record was lost (e.g. an out-of-sync undo deleted the
+            // record but left the symbol) would be erased below and never redrawn — the door vanishes. Rebuild
+            // the missing record from the symbol itself (full params when self-describing; else infer family
+            // from its layer + defaults and re-host by position), BEFORE the erase. So a door can never be
+            // silently lost while its symbol still exists. Runs on the pre-erase symbol entities (symIds).
+            BackfillMissingOpenings(tr, db, symIds);
 
             // Erase the previous derived geometry (faces + opening symbol blocks), then purge the
             // now-unreferenced anonymous symbol block definitions so they don't accumulate.
@@ -169,22 +195,36 @@ namespace CarsonCore
             var placed = new List<Placement>();
             foreach (OpeningRecord o in OpeningStore.LoadAll(tr, db))
             {
-                if (!byId.TryGetValue(o.HostId, out Axis host))
-                    continue; // orphaned (host wall gone)
-
-                // Slide: if the user dragged/moved the opening's block, project its new position
-                // back onto the host centerline and adopt that as the new distance-along.
-                if (existingRefPos.TryGetValue(o.Id, out Point3d refPos)
-                    && WallBuilder.PointAtDist(host.Centerline, o.PosDist, out Point3d expected, out _)
-                    && expected.DistanceTo(refPos) > 1.0)
+                // Re-home a MOVED symbol FIRST (its old host may be wrong/gone): bind it to the wall under its
+                // NEW position. This follows the SYMBOL, so it's immune to de-dup shuffling which entity holds
+                // an id — the reason a paste used to drag the untouched original plan's openings. An unmoved
+                // symbol isn't in movedSymPos, so it never re-homes.
+                if (movedSymPos.TryGetValue(o.Id, out Point3d movedPos))
                 {
-                    WallBuilder.ClosestAlong(host.Centerline, refPos, out double newDist, out _);
-                    o.PosDist = newDist;
-                    OpeningStore.Save(tr, db, o);
+                    if (OpeningStore.FindHostWall(tr, db, movedPos, out Guid nh, out double nd, out double _, out string _))
+                    {
+                        Log($"  re-home {Short(o.Id)}: host {Short(o.HostId)}@{o.PosDist:0} -> {Short(nh)}@{nd:0}");
+                        o.HostId = nh; o.PosDist = nd;
+                        OpeningStore.Save(tr, db, o);
+                    }
+                    else if (byId.TryGetValue(o.HostId, out Axis cur))   // no wall under the drop → slide along its current wall
+                    {
+                        WallBuilder.ClosestAlong(cur.Centerline, movedPos, out double slideDist, out _);
+                        Log($"  slide {Short(o.Id)}: posDist {o.PosDist:0} -> {slideDist:0} (no wall under drop, kept on current wall)");
+                        o.PosDist = slideDist;
+                        OpeningStore.Save(tr, db, o);
+                    }
+                }
+
+                if (!byId.TryGetValue(o.HostId, out Axis host))
+                {
+                    Log($"open {Short(o.Id)} host {Short(o.HostId)} {o.Family}/{o.TypeKey} -> ORPHAN (host not in {byId.Count} walls)");
+                    continue; // orphaned (host wall gone)
                 }
 
                 if (!WallBuilder.PointAtDist(host.Centerline, o.PosDist, out Point3d c, out Vector3d along))
                     continue;
+                Log($"  {Short(o.Id)} {o.Family}/{o.TypeKey} w={o.Width:0} hand={o.Hand} posDist={o.PosDist:0} center=({c.X:0},{c.Y:0})");
 
                 Region brk = BreakRegion(c, along, o.Width, host.Width);
                 if (brk != null)
@@ -206,6 +246,7 @@ namespace CarsonCore
             if (intRaw) DrawRawOutlines(tr, db, ms, intMasters, "INT-WALLS");
 
             // Symbols (doors/windows) on top of the cut walls.
+            Log($"drawing {placed.Count} symbols (door default='{TypeCatalog.Default("door")?.Key ?? "NONE"}')");
             foreach (Placement pl in placed)
                 DrawSymbol(tr, db, ms, pl);
 
@@ -214,6 +255,67 @@ namespace CarsonCore
         }
 
         // ---- identity de-dup + per-plan scoping (so copies are independent and edits stay local) ----
+
+        /// <summary>Public, transaction-scoped entry to the copy de-dup. A host-resolving command calls this
+        /// BEFORE it binds an opening to a wall: while a copied wall still shares the original's GUID, binding
+        /// by that GUID is ambiguous (it resolves to whichever wall keeps the id after de-dup — the original),
+        /// so the opening lands in the wrong plan. Running de-dup first gives the clicked (copied) wall its own
+        /// id, so the bind is unambiguous. Same passes as the heal; a no-op when there are no duplicates.</summary>
+        public static void EnsureUniqueIdentities(Transaction tr, Database db)
+        {
+            WallXData.EnsureRegApp(tr, db);
+            DeduplicateIdentities(tr, db);
+        }
+
+        /// <summary>Rebuild any opening record that is missing but whose symbol entity still exists, so a
+        /// heal never erases a door it can't redraw. Full params come from a self-describing symbol; an old
+        /// symbol is reconstructed from its layer (A-GLAZ=window/A-DOOR=door) + family defaults, re-hosted by
+        /// position. A second symbol carrying an id already restored gets a fresh id so twins stay independent.</summary>
+        private static void BackfillMissingOpenings(Transaction tr, Database db, List<ObjectId> symIds)
+        {
+            var restored = new HashSet<Guid>();
+            foreach (ObjectId oid in symIds)
+            {
+                if (!(tr.GetObject(oid, OpenMode.ForRead) is BlockReference br)
+                    || !WallXData.TryReadSymbolId(br, out Guid sid))
+                    continue;
+                bool twin = !restored.Add(sid);
+                if (!twin && OpeningStore.Load(tr, db, sid) != null)
+                    continue;   // healthy: unique id with a live record
+
+                OpeningRecord rec = WallXData.TryReadOpening(br, out OpeningRecord full, out _)
+                    ? full
+                    : InferOpeningFromSymbol(br);
+                if (twin) { rec.Id = Guid.NewGuid(); restored.Add(rec.Id); }
+                else rec.Id = sid;
+
+                // Ensure the host is a wall that actually exists; else re-host by the symbol's position.
+                if (twin || rec.HostId == Guid.Empty || WallBuilder.GetMaster(tr, db, rec.HostId) == null)
+                {
+                    if (OpeningStore.FindHostWall(tr, db, br.Position, out Guid h, out double pd, out double _, out string _))
+                    { rec.HostId = h; rec.PosDist = pd; }
+                }
+                OpeningStore.Save(tr, db, rec);
+                br.UpgradeOpen();
+                br.XData = WallXData.SymbolXData(rec, br.Position);
+                Log($"back-fill {Short(sid)} -> {Short(rec.Id)} {rec.Family}/{rec.TypeKey} host {Short(rec.HostId)}");
+            }
+        }
+
+        /// <summary>Reconstruct a plausible opening record for an OLD symbol that carried only id+centre:
+        /// family from the symbol's layer, the family's default type, default width, no hand.</summary>
+        private static OpeningRecord InferOpeningFromSymbol(BlockReference br)
+        {
+            bool win = string.Equals(br.Layer, "A-GLAZ", StringComparison.OrdinalIgnoreCase);
+            string fam = win ? "window" : "door";
+            return new OpeningRecord
+            {
+                Family = fam,
+                TypeKey = TypeCatalog.Default(fam)?.Key ?? (win ? "fixed" : "single-swing"),
+                Width = win ? Config.WindowWidth : Config.DoorWidth,
+                Hand = 0,
+            };
+        }
 
         /// <summary>Give a fresh identity to any Carson object whose XData GUID duplicates one already seen
         /// (the result of an AutoCAD COPY of plan geometry). Walls and columns get a new id in place; a copied
@@ -259,7 +361,12 @@ namespace CarsonCore
                     && WallXData.Marker(br) == WallXData.SymMarker
                     && WallXData.TryReadSymbolId(br, out Guid sid) && !seenSym.Add(sid))
                 {
-                    OpeningRecord orig = OpeningStore.Load(tr, db, sid);
+                    // Prefer the copied symbol's OWN self-describing XData (width/type/hand travel with it
+                    // verbatim through COPY) over the shared store record — so a resized-then-copied opening
+                    // keeps its size instead of falling back to a default. Old symbols fall back to the store.
+                    OpeningRecord orig = WallXData.TryReadOpening(br, out OpeningRecord fromSym, out _)
+                        ? fromSym
+                        : OpeningStore.Load(tr, db, sid);
                     if (orig == null)
                         continue;
                     var copy = new OpeningRecord
@@ -271,8 +378,41 @@ namespace CarsonCore
                     { copy.HostId = h; copy.PosDist = pd; }
                     OpeningStore.Save(tr, db, copy);
                     br.UpgradeOpen();
-                    br.XData = WallXData.SymbolXData(copy.Id, br.Position);
+                    br.XData = WallXData.SymbolXData(copy, br.Position);   // self-describing (full params)
                 }
+            }
+
+            // Pass 3: room boundaries. A copied room shares the original's id AND its world seed, so the
+            // heal's room refresh would erase the copy and redraw only the original. Give the duplicate its
+            // OWN record with a fresh id and a seed/boundary/tag shifted by the copy offset (the copied
+            // polyline's centroid vs the original record's), and repoint the boundary — so it re-traces in
+            // the copied plan as an independent room.
+            var roomsById = new Dictionary<Guid, RoomRecord>();
+            foreach (RoomRecord rr in RoomStore.LoadAll(tr, db)) roomsById[rr.Id] = rr;
+            var seenRoom = new HashSet<Guid>();
+            foreach (ObjectId oid in ms)
+            {
+                if (!(tr.GetObject(oid, OpenMode.ForRead) is Polyline plr)
+                    || !WallXData.TryReadId(plr, WallXData.RoomMarker, out Guid rid)
+                    || seenRoom.Add(rid))                       // first (original) instance keeps the id
+                    continue;
+                if (!roomsById.TryGetValue(rid, out RoomRecord origR))
+                    continue;
+                var verts = new List<Point3d>();
+                for (int i = 0; i < plr.NumberOfVertices; i++) verts.Add(plr.GetPoint3dAt(i));
+                Vector3d off = RoomGeometry.Centroid(verts) - RoomGeometry.Centroid(origR.Boundary);
+                var rcopy = new RoomRecord
+                {
+                    Id = Guid.NewGuid(),
+                    Name = origR.Name, Building = origR.Building, Type = origR.Type,
+                    Seed = origR.Seed + off, TagLoc = origR.TagLoc + off, HasTag = origR.HasTag,
+                    Boundary = verts,
+                };
+                RoomStore.Save(tr, db, rcopy);
+                plr.UpgradeOpen();
+                plr.XData = WallXData.IdXData(WallXData.RoomMarker, rcopy.Id);
+                roomsById[rcopy.Id] = rcopy;
+                seenRoom.Add(rcopy.Id);
             }
         }
 
@@ -358,7 +498,10 @@ namespace CarsonCore
         {
             IObjectType type = TypeCatalog.Get(pl.Rec.Family, pl.Rec.TypeKey);
             if (type == null)
+            {
+                Log($"DrawSymbol: NO TYPE for {pl.Rec.Family}/{pl.Rec.TypeKey} -> {Short(pl.Rec.Id)} NOT drawn");
                 return;
+            }
 
             string layer = pl.Rec.Layer;
             LayerStandards.EnsureLayer(tr, db, layer);
@@ -389,7 +532,7 @@ namespace CarsonCore
             var bref = new BlockReference(pl.Center, btrId) { Layer = layer, Rotation = angle };
             ms.AppendEntity(bref);
             tr.AddNewlyCreatedDBObject(bref, true);
-            bref.XData = WallXData.SymbolXData(pl.Rec.Id, pl.Center);
+            bref.XData = WallXData.SymbolXData(pl.Rec, pl.Center);   // self-describing (full params travel with the symbol)
         }
 
         /// <summary>Create a fresh anonymous block definition and draw into it.</summary>

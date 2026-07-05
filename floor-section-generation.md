@@ -5,7 +5,8 @@ section across every floor** — how each storey is sliced, how flat 2D plan obj
 elevation (Z), and how the pieces are stacked and drawn. It is the implementation companion to the
 design spec in [`sections-and-elevations.md`](sections-and-elevations.md); the stair *member* section
 (`CCSTAIRSEC`) is a different, self‑contained drawing documented in
-[`stair-section-math.md`](stair-section-math.md).
+[`stair-section-math.md`](stair-section-math.md). The plan this slices is built and kept live as
+described in [`floor-plan-and-doors.md`](floor-plan-and-doors.md).
 
 The pipeline lives in three files:
 

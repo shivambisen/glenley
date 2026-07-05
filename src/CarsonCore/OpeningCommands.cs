@@ -41,6 +41,10 @@ namespace CarsonCore
             bool found = false;
             Txn.Run((tr, db) =>
             {
+                // Make any copied geometry independent FIRST, so the pick binds to the wall under it (its
+                // now-unique id) and not to a twin that shares the original's GUID (which would host on the
+                // original plan). Deterministic — does not depend on the reactor/idle having de-duped yet.
+                WallHealer.EnsureUniqueIdentities(tr, db);
                 found = OpeningStore.FindHostWall(tr, db, ppr.Value,
                     out Guid h, out double pd, out double _, out string _);
                 if (found) { host = h; posDist = pd; }
@@ -301,6 +305,7 @@ namespace CarsonCore
             double posDist = 0;
             Txn.Run((tr, db) =>
             {
+                WallHealer.EnsureUniqueIdentities(tr, db);   // split copies before binding (see Place)
                 found = OpeningStore.FindHostWall(tr, db, p, out Guid h, out double pd, out double _, out string _);
                 if (found) { host = h; posDist = pd; }
             });

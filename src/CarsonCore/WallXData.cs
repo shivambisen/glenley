@@ -137,6 +137,82 @@ namespace CarsonCore
                 new TypedValue((int)DxfCode.ExtendedDataWorldXCoordinate, center));
         }
 
+        /// <summary>SELF-DESCRIBING symbol XData: the opening's full parameters travel WITH the symbol entity,
+        /// so a heal can rebuild the record from the symbol if the store copy is ever lost. The centre is stored
+        /// as plain REALS (1040), NOT a WorldXCoordinate (1011): AutoCAD auto-transforms 1011 points when the
+        /// entity is moved, so `Position == storedCentre` would always hold and a drag could never be detected.
+        /// With reals the stored centre stays put on a move, so the heal sees the block shifted and re-homes it.
+        /// Layout: [regapp, SymMarker, id, family, typeKey, hostId, posDist, width, hand, centreX, centreY].</summary>
+        public static ResultBuffer SymbolXData(OpeningRecord rec, Point3d center)
+        {
+            return new ResultBuffer(
+                new TypedValue((int)DxfCode.ExtendedDataRegAppName, AppName),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, SymMarker),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, rec.Id.ToString("N")),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, rec.Family ?? "door"),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, rec.TypeKey ?? ""),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, rec.HostId.ToString("N")),
+                new TypedValue((int)DxfCode.ExtendedDataReal, rec.PosDist),
+                new TypedValue((int)DxfCode.ExtendedDataReal, rec.Width),
+                new TypedValue((int)DxfCode.ExtendedDataInteger16, (short)rec.Hand),
+                new TypedValue((int)DxfCode.ExtendedDataReal, center.X),
+                new TypedValue((int)DxfCode.ExtendedDataReal, center.Y));
+        }
+
+        /// <summary>Read a FULL opening record from a self-describing symbol. False for an old-format symbol
+        /// (only id+centre) — the caller then reconstructs from context (layer + defaults).</summary>
+        public static bool TryReadOpening(Entity e, out OpeningRecord rec, out Point3d center)
+        {
+            rec = null;
+            center = Point3d.Origin;
+            ResultBuffer rb = e.GetXDataForApplication(AppName);
+            if (rb == null)
+                return false;
+            try
+            {
+                TypedValue[] v = rb.AsArray();
+                if (v.Length < 3 || Convert.ToString(v[1].Value) != SymMarker)
+                    return false;
+                // NEW format (reals centre): [id, family, typeKey, hostId, posDist, width, hand, cx, cy].
+                if (v.Length >= 11 && !(v[3].Value is Point3d))
+                {
+                    rec = new OpeningRecord
+                    {
+                        Id = Guid.ParseExact(Convert.ToString(v[2].Value), "N"),
+                        Family = Convert.ToString(v[3].Value),
+                        TypeKey = Convert.ToString(v[4].Value),
+                        HostId = Guid.ParseExact(Convert.ToString(v[5].Value), "N"),
+                        PosDist = Convert.ToDouble(v[6].Value),
+                        Width = Convert.ToDouble(v[7].Value),
+                        Hand = Convert.ToInt16(v[8].Value),
+                    };
+                    center = new Point3d(Convert.ToDouble(v[9].Value), Convert.ToDouble(v[10].Value), 0);
+                    return true;
+                }
+                // LEGACY self-describing (1011 centre at v[3], params from v[4]).
+                if (v.Length >= 10 && v[3].Value is Point3d p)
+                {
+                    rec = new OpeningRecord
+                    {
+                        Id = Guid.ParseExact(Convert.ToString(v[2].Value), "N"),
+                        Family = Convert.ToString(v[4].Value),
+                        TypeKey = Convert.ToString(v[5].Value),
+                        HostId = Guid.ParseExact(Convert.ToString(v[6].Value), "N"),
+                        PosDist = Convert.ToDouble(v[7].Value),
+                        Width = Convert.ToDouble(v[8].Value),
+                        Hand = Convert.ToInt16(v[9].Value),
+                    };
+                    center = p;
+                    return true;
+                }
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         /// <summary>Read the owning opening id from a symbol entity.</summary>
         public static bool TryReadSymbolId(Entity e, out Guid openingId)
         {
@@ -173,6 +249,76 @@ namespace CarsonCore
             }
         }
 
+        // ---- self-describing stair plan block ----
+        // [1001]app [1000]"STAIR" [1000]id [1040]height [1040]width [1040]riser [1040]going
+        //   [1070]risers [1070]side [1070]rail [1070]pathCount  then pathCount × [1011]corner
+        // The corners are WorldXCoordinate (1011) so AutoCAD moves/scales/mirrors them WITH the block —
+        // through COPY, MOVE, PASTECLIP and cross-drawing paste — so the block carries its full stair
+        // definition and world position with it, and no side (NOD) record is required to rebuild it.
+
+        /// <summary>Full self-describing XData for a stair PLAN block (marker+id stay at v[1]/v[2] so
+        /// <see cref="TryReadId"/> still resolves it).</summary>
+        public static ResultBuffer StairXData(StairRecord r)
+        {
+            var rb = new ResultBuffer(
+                new TypedValue((int)DxfCode.ExtendedDataRegAppName, AppName),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, StairMarker),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, r.Id.ToString("N")),
+                new TypedValue((int)DxfCode.ExtendedDataReal, r.Height),
+                new TypedValue((int)DxfCode.ExtendedDataReal, r.Width),
+                new TypedValue((int)DxfCode.ExtendedDataReal, r.Riser),
+                new TypedValue((int)DxfCode.ExtendedDataReal, r.Going),
+                new TypedValue((int)DxfCode.ExtendedDataInteger16, (short)r.Risers),
+                new TypedValue((int)DxfCode.ExtendedDataInteger16, (short)r.Side),
+                new TypedValue((int)DxfCode.ExtendedDataInteger16, (short)r.Rail),
+                new TypedValue((int)DxfCode.ExtendedDataInteger16, (short)(r.Path?.Count ?? 0)));
+            if (r.Path != null)
+                foreach (Point3d p in r.Path)
+                    rb.Add(new TypedValue((int)DxfCode.ExtendedDataWorldXCoordinate, p));
+            return rb;
+        }
+
+        /// <summary>Rebuild a <see cref="StairRecord"/> from a plan block's self-describing XData. The path
+        /// is returned in WORLD coordinates as stored on THIS block (already transformed to its location),
+        /// so no offset need be applied. False for legacy blocks that carry only marker+id.</summary>
+        public static bool TryReadStair(Entity e, out StairRecord rec)
+        {
+            rec = null;
+            ResultBuffer rb = e.GetXDataForApplication(AppName);
+            if (rb == null)
+                return false;
+            try
+            {
+                TypedValue[] v = rb.AsArray();
+                if (v.Length < 11 || Convert.ToString(v[1].Value) != StairMarker)
+                    return false;   // legacy IdXData form (3 values) or not a stair
+                var r = new StairRecord
+                {
+                    Id = Guid.ParseExact(Convert.ToString(v[2].Value), "N"),
+                    Height = Convert.ToDouble(v[3].Value),
+                    Width = Convert.ToDouble(v[4].Value),
+                    Riser = Convert.ToDouble(v[5].Value),
+                    Going = Convert.ToDouble(v[6].Value),
+                    Risers = Convert.ToInt16(v[7].Value),
+                    Side = Convert.ToInt16(v[8].Value),
+                    Rail = Convert.ToInt16(v[9].Value),
+                };
+                int count = Convert.ToInt16(v[10].Value);
+                var path = new List<Point3d>();
+                for (int i = 11; i < v.Length && path.Count < count; i++)
+                    if (v[i].Value is Point3d p) path.Add(p);
+                if (path.Count < 2)
+                    return false;
+                r.Path = path;
+                rec = r;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         /// <summary>Read the owning opening id and its stored centre from a symbol entity.</summary>
         public static bool TryReadSymbolCenter(Entity e, out Guid openingId, out Point3d center)
         {
@@ -187,7 +333,11 @@ namespace CarsonCore
                 if (v.Length < 3 || Convert.ToString(v[1].Value) != SymMarker)
                     return false;
                 openingId = Guid.ParseExact(Convert.ToString(v[2].Value), "N");
-                if (v.Length >= 4 && v[3].Value is Point3d p)
+                // NEW format: non-transformed reals at v[9]/v[10]. LEGACY: 1011 point at v[3] (which AutoCAD
+                // moved with the entity, so it ≈ Position — harmless: it just never registers as "moved").
+                if (v.Length >= 11 && v[9].Value is double cx && v[10].Value is double cy)
+                    center = new Point3d(cx, cy, 0);
+                else if (v.Length >= 4 && v[3].Value is Point3d p)
                     center = p;
                 return true;
             }

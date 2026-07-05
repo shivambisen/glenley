@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.Geometry;
 
@@ -45,7 +46,12 @@ namespace CarsonCore
         // origin they belong to, so the per-level slice only touches objects that belong to that level.
         private List<(WallMaster M, Vec2 Origin)> walls;
         private List<(Vec2 C, double A, double B, Vec2 Origin)> cols;
-        private List<(string Marker, int Level, List<Point3d> Path, double W, double D)> structs;
+        // Structural objects (beam/slab/plinth/parapet) are assigned to a level SPATIALLY, by the plan
+        // origin their geometry sits over — the SAME rule as walls — NOT by the level index baked into
+        // their XData. A copied+re-levelled plan keeps the source level index, so index-matching would
+        // strand its beams/slabs on the old floor; nearest-origin follows the geometry to the new one
+        // (and lets a shared plan's members serve every level that reuses it).
+        private List<(string Marker, Vec2 Origin, List<Point3d> Path, double W, double D)> structs;
         private Dictionary<Guid, List<OpeningRecord>> opsByHost;
         private List<(OpeningRecord O, Vec2 Center, Vec2 Origin)> ops;
         private List<(StairRecord S, Vec2 Origin)> stairs;
@@ -146,12 +152,12 @@ namespace CarsonCore
                     if (c.X != double.MinValue) cols.Add((c, a, b, NearestOrigin(c)));
                 }
 
-            structs = new List<(string, int, List<Point3d>, double, double)>();
+            structs = new List<(string, Vec2, List<Point3d>, double, double)>();
             foreach (Entity ent in Entities())
-                if (WallXData.ReadStruct(ent, out string m, out _, out int level, out double w, out double d))
+                if (WallXData.ReadStruct(ent, out string m, out _, out int _, out double w, out double d))
                 {
                     List<Point3d> pts = WallXData.ReadCenterline(ent);
-                    if (pts.Count >= 2) structs.Add((m, level, pts, w, d));
+                    if (pts.Count >= 2) structs.Add((m, NearestOrigin(Centroid(pts)), pts, w, d));
                 }
 
             opsByHost = new Dictionary<Guid, List<OpeningRecord>>();
@@ -167,16 +173,61 @@ namespace CarsonCore
                     ops.Add((o, V(c3), NearestOrigin(V(c3))));
             }
 
-            stairs = StairStore.LoadAll(tr, db)
-                .Where(s => s.Path != null && s.Path.Count >= 2)
-                .Select(s => (S: s, Origin: NearestOrigin(Centroid(s.Path)))).ToList();
+            // Stairs are collected from their PLAN block references, NOT the CARSON_STAIRS records alone:
+            // AutoCAD's COPY duplicates the block (carrying the stair GUID) but NOT the NOD record, so a
+            // copied plan owns a stair block with no record of its own — reading records alone would miss
+            // it. Each stair block is inserted at origin with world-coord geometry, so its insertion
+            // Position IS the copy offset; we load the shared record and shift its path by that offset to
+            // place THIS instance on THIS plan. (Editing a copied stair still edits the shared record —
+            // full per-copy stair identity is a separate follow-up — but the section renders every copy.)
+            stairs = new List<(StairRecord, Vec2)>();
+            var seenStair = new HashSet<string>();
+            int stairBlocks = 0, stairNoData = 0, selfDesc = 0, fromRec = 0;
+            foreach (Entity ent in Entities())
+            {
+                if (!(ent is BlockReference sbr) || !WallXData.TryReadId(ent, WallXData.StairMarker, out Guid sgid))
+                    continue;
+                stairBlocks++;
+                StairRecord inst;
+                if (WallXData.TryReadStair(sbr, out StairRecord fromXData))
+                {
+                    // Self-describing block: its 1011 path is ALREADY at this block's world location
+                    // (AutoCAD transforms 1011 XData with the entity through COPY/MOVE/PASTECLIP), so it
+                    // needs no offset and no NOD record. This is what survives a clipboard paste.
+                    inst = fromXData; selfDesc++;
+                }
+                else
+                {
+                    // Legacy block (marker+id only): rebuild from the NOD record, shifted by the block's
+                    // insertion offset (a plain in-drawing COPY shares the record and offsets the block).
+                    StairRecord rec = StairStore.Load(tr, db, sgid);
+                    if (rec == null || rec.Path == null || rec.Path.Count < 2) { stairNoData++; continue; }
+                    inst = ShiftStair(rec, sbr.Position.GetAsVector()); fromRec++;
+                }
+                // Guard against two blocks landing at the same spot (double-render): key by id + centroid.
+                Vec2 cc = Centroid(inst.Path);
+                if (!seenStair.Add($"{sgid:N}|{cc.X:0}|{cc.Y:0}")) continue;
+                stairs.Add((inst, NearestOrigin(cc)));
+            }
+            Log($"[sec] stairs: {stairBlocks} block(s) — {selfDesc} self-describing, {fromRec} from record, "
+              + $"{stairNoData} with no data; {stairs.Count} instance(s) to draw");
+            if (stairNoData > 0)
+                Log($"[sec]   {stairNoData} stair block(s) carry neither XData params nor a NOD record "
+                  + "(pasted via clipboard before the fix) — redraw them once with CCSTAIR.");
+            foreach ((StairRecord s, Vec2 origin) in stairs)
+            {
+                Vec2 c = Centroid(s.Path);
+                Log($"[sec]   inst {s.Id.ToString("N").Substring(0, 8)} center=({c.X:0},{c.Y:0}) origin=({origin.X:0},{origin.Y:0}) pathPts={s.Path.Count} risers={s.Risers}");
+            }
             rooms = RoomStore.LoadAll(tr, db);   // to detect a mumty (room above the stair)
 
             // Which level marks are real: a level carries a beam if a beam object sits on it; a parapet
             // mark is shown only if a parapet exists (object or, failing that, synthesised on the envelope).
             anyParapetObject = structs.Any(s => s.Marker == WallXData.ParapetMarker);
-            foreach ((string Marker, int Level, List<Point3d> Path, double W, double D) s in structs)
-                if (s.Marker == WallXData.BeamMarker) beamLevels.Add(s.Level);
+            foreach ((string Marker, Vec2 Origin, List<Point3d> Path, double W, double D) s in structs)
+                if (s.Marker == WallXData.BeamMarker)
+                    foreach (Level L in levels)
+                        if (Belongs(s.Origin, L)) beamLevels.Add(L.Index);
         }
 
         private Vec2 NearestOrigin(Vec2 rep)
@@ -215,8 +266,8 @@ namespace CarsonCore
             var cutOpenings = new HashSet<Guid>();
 
             // FOUNDATION / plinth (concrete).
-            foreach ((string marker, int level, List<Point3d> path, double w, double d) in structs)
-                if (level == L.Index && marker == WallXData.PlinthMarker)
+            foreach ((string marker, Vec2 origin, List<Point3d> path, double w, double d) in structs)
+                if (Belongs(origin, L) && marker == WallXData.PlinthMarker)
                     foreach ((double a0, double a1) in CutSpans(ToVec(path), pl))
                         Cut(Rect(a0, a1, ffl - Math.Max(w, 300), ffl), Material.Concrete, "S-FNDN");
 
@@ -242,7 +293,7 @@ namespace CarsonCore
                     }
                     // Beam-subtraction: split the span where beams sit over it and lower the top to the
                     // beam underside there, so no wall is drawn behind a beam.
-                    foreach ((double x0, double x1, double topZ) in WallTopProfile(a0, a1, soffit, top, L.Index, pl))
+                    foreach ((double x0, double x1, double topZ) in WallTopProfile(a0, a1, soffit, top, L, pl))
                     {
                         bool hasOp = co != null && !double.IsNaN(coAlong) && coAlong >= x0 - 1 && coAlong <= x1 + 1;
                         EmitWallPiece(x0, x1, ffl, topZ, hasOp ? co : null, layer);
@@ -254,28 +305,28 @@ namespace CarsonCore
             foreach ((Vec2 c, double a, double b, Vec2 origin) in cols)
             {
                 if (!Belongs(origin, L)) continue;
-                double z1 = ColumnTopZ(c, L.Index, top);
+                double z1 = ColumnTopZ(c, L, top);
                 foreach ((double a0, double a1) in CutSpans(ColumnFootprint(c, a, b), pl))
                     Cut(Rect(a0, a1, ffl, z1), Material.Concrete, "COLS");
             }
 
             // BEAMS (concrete) — only the real sliced portion of the beam path.
-            foreach ((string marker, int level, List<Point3d> path, double w, double d) in structs)
-                if (level == L.Index && marker == WallXData.BeamMarker)
+            foreach ((string marker, Vec2 origin, List<Point3d> path, double w, double d) in structs)
+                if (Belongs(origin, L) && marker == WallXData.BeamMarker)
                     foreach ((double a0, double a1) in LinearCutSpans(path, w, pl))
                         Cut(Rect(a0, a1, top - d, top), Material.Concrete, "S-BEAM");
 
             // SLABS (concrete) — every slab object the cut crosses, at its true edges (cantilevers kept), but
             // TRIMMED by any open stairwell/void so the floor is never drawn across the opening.
-            foreach ((string marker, int level, List<Point3d> path, double w, double d) in structs)
-                if (level == L.Index && marker == WallXData.SlabMarker)
+            foreach ((string marker, Vec2 origin, List<Point3d> path, double w, double d) in structs)
+                if (Belongs(origin, L) && marker == WallXData.SlabMarker)
                     foreach ((double a0, double a1) in CutSpans(ToVec(path), pl))
                         foreach ((double s0, double s1) in TrimSlabByVoids(a0, a1, ffl, L.Index))
                             if (s1 - s0 > 1) Cut(Rect(s0, s1, ffl - w, ffl), Material.Concrete, "S-SLAB");
 
             // PARAPET (masonry) — from a CCPARAPET object on this level.
-            foreach ((string marker, int level, List<Point3d> path, double w, double d) in structs)
-                if (level == L.Index && marker == WallXData.ParapetMarker)
+            foreach ((string marker, Vec2 origin, List<Point3d> path, double w, double d) in structs)
+                if (Belongs(origin, L) && marker == WallXData.ParapetMarker)
                     foreach ((double a0, double a1) in LinearCutSpans(path, w, pl))
                     { Cut(Rect(a0, a1, top, top + d), Material.Masonry, "S-PARAPET"); hasParapet = true; }
 
@@ -292,12 +343,12 @@ namespace CarsonCore
         /// <summary>Split [a0,a1] where beams sit over the wall and lower the top to the beam underside
         /// there (a Boolean subtraction of the beam volume from the wall). Without beams it's one piece at
         /// the slab soffit.</summary>
-        private List<(double x0, double x1, double top)> WallTopProfile(double a0, double a1, double soffit, double levelTop, int levelIndex, Plane pl)
+        private List<(double x0, double x1, double top)> WallTopProfile(double a0, double a1, double soffit, double levelTop, Level L, Plane pl)
         {
             var beams = new List<(double lo, double hi, double bottom)>();
-            foreach ((string marker, int level, List<Point3d> path, double w, double d) in structs)
+            foreach ((string marker, Vec2 origin, List<Point3d> path, double w, double d) in structs)
             {
-                if (level != levelIndex || marker != WallXData.BeamMarker) continue;
+                if (!Belongs(origin, L) || marker != WallXData.BeamMarker) continue;
                 foreach ((double b0, double b1) in LinearCutSpans(path, w, pl))
                 {
                     double lo = Math.Max(a0, b0), hi = Math.Min(a1, b1);
@@ -339,12 +390,12 @@ namespace CarsonCore
                 Line(SP((a0 + a1) / 2, s), SP((a0 + a1) / 2, h), op.Layer);
         }
 
-        private double ColumnTopZ(Vec2 c, int levelIndex, double top)
+        private double ColumnTopZ(Vec2 c, Level L, double top)
         {
             double z1 = top; bool beamOver = false;
-            foreach ((string marker, int level, List<Point3d> path, double w, double d) in structs)
+            foreach ((string marker, Vec2 origin, List<Point3d> path, double w, double d) in structs)
             {
-                if (level != levelIndex || marker != WallXData.BeamMarker) continue;
+                if (!Belongs(origin, L) || marker != WallXData.BeamMarker) continue;
                 for (int i = 0; i < path.Count - 1; i++)
                     if (Geo2.PointInPoly(SegRect(V(path[i]), V(path[i + 1]), w), c))
                     { z1 = Math.Min(z1, top - d); beamOver = true; }
@@ -362,6 +413,31 @@ namespace CarsonCore
 
         // ---- stairs: the CCSTAIRSEC engine, inserted ONCE at its true position, normal weight ----
 
+        /// <summary>Locate where the section plane meets a stair and which flight it runs through.
+        /// FIRST tries a point crossing of the centerline (a cut that crosses the stair perpendicular);
+        /// if that finds nothing — the usual case, where the section is cut ALONG the flights so they read
+        /// as rising, making the cut collinear with the centerline and a point-crossing impossible — it
+        /// FALLS BACK to the flight FOOTPRINT (each centerline segment's width rectangle, like a wall) and
+        /// takes the flight whose footprint the plane overlaps most. Returns false only if the plane misses
+        /// the stair entirely. <paramref name="along0"/> is the section-X at which to place the folded stair.</summary>
+        private bool StairCut(List<Point3d> cl, Plane pl, double width, out int segHit, out double along0)
+        {
+            segHit = -1; along0 = 0;
+            Vec2 cutA = pl.A, cutB = pl.A + pl.U * pl.Len;
+            for (int i = 0; i < cl.Count - 1 && segHit < 0; i++)
+                if (Geo2.SegIntersectPoint(cutA, cutB, V(cl[i]), V(cl[i + 1]), out Vec2 ip)
+                    && pl.Along(ip) >= -1 && pl.Along(ip) <= pl.Len + 1)
+                { segHit = i; along0 = pl.Along(ip); }
+            if (segHit >= 0) return true;
+
+            // Fallback: the cut runs ALONG a flight (collinear) — detect via the flight footprint.
+            double bestSpan = 1.0;
+            for (int i = 0; i < cl.Count - 1; i++)
+                foreach ((double a0, double a1) in CutSpans(SegRect(V(cl[i]), V(cl[i + 1]), width), pl))
+                    if (a1 - a0 > bestSpan) { bestSpan = a1 - a0; segHit = i; along0 = a0; }
+            return segHit >= 0;
+        }
+
         /// <summary>Render each stair EXACTLY ONCE via the CCSTAIRSEC engine, inserted at the stair
         /// centerline ∩ section line (no min-projected shift, no extra offset). One consistent normal
         /// lineweight — no bold outline (issues #1, #4). CUT → cut flight hatched + beyond flight normal/
@@ -375,13 +451,18 @@ namespace CarsonCore
                 var pl = new Plane { A = fA + V(home.PlanOrigin), U = u, N = u.Perp, Len = len };
                 Vec2 cutA = pl.A, cutB = pl.A + pl.U * pl.Len;
 
-                // Insertion X comes from where the section line crosses the stair centerline.
+                // Insertion X comes from where the section line meets the stair (centerline crossing, or —
+                // for a cut running along the flights — the flight footprint the plane overlaps most).
                 List<Point3d> cl = StairPath.Centerline(s.Path, s.Width, s.Side);
-                int segHit = -1; double along0 = 0;
-                for (int i = 0; i < cl.Count - 1 && segHit < 0; i++)
-                    if (Geo2.SegIntersectPoint(cutA, cutB, V(cl[i]), V(cl[i + 1]), out Vec2 ip)
-                        && pl.Along(ip) >= -1 && pl.Along(ip) <= pl.Len + 1)
-                    { segHit = i; along0 = pl.Along(ip); }
+                bool hit = StairCut(cl, pl, s.Width, out int segHit, out double along0);
+
+                string sid = s.Id.ToString("N").Substring(0, 8);
+                Log($"[sec] draw stair {sid}: home L{home.Index} FFL={home.FFL:0} clPts={cl.Count} "
+                  + $"segHit={segHit} hit={hit} cut=({cutA.X:0},{cutA.Y:0})->({cutB.X:0},{cutB.Y:0})");
+
+                double amin = cl.Min(p => pl.Along(V(p))), amax = cl.Max(p => pl.Along(V(p)));
+                Log($"[sec]   footprint along cut: [{amin:0},{amax:0}] len={amax - amin:0} "
+                  + $"cl0Along={pl.Along(V(cl[0])):0} clNAlong={pl.Along(V(cl[cl.Count - 1])):0}");
 
                 if (segHit >= 0)
                 {
@@ -389,22 +470,36 @@ namespace CarsonCore
                     int cutFlight = segHit < nseg / 2.0 ? 1 : -1;
                     Vec2 beyondRep = cutFlight == -1 ? V(cl[0]) : V(cl[cl.Count - 1]);
                     StairPath.SectionDir sdir = Front(pl, beyondRep) ? StairPath.SectionDir.Toward : StairPath.SectionDir.Against;
-                    DrawStair(s, along0, home.FFL, home.Index, cutFlight, sdir, beyond: false);
+                    Log($"[sec]   -> CUT flight={cutFlight} anchor(amin)={amin:0}");
+                    // Anchor the developed stair's left edge to the stair's left edge along the cut.
+                    DrawStair(s, amin, home.FFL, home.Index, cutFlight, sdir, beyond: false);
                 }
                 else if (Front(pl, Centroid(s.Path)))
                 {
-                    double amin = cl.Min(p => pl.Along(V(p))), amax = cl.Max(p => pl.Along(V(p)));
+                    Log($"[sec]   -> not cut; BEYOND draw={(amax >= 0 && amin <= pl.Len)}");
                     if (amax >= 0 && amin <= pl.Len)
-                        DrawStair(s, pl.Along(Centroid(cl)), home.FFL, home.Index, 0, StairPath.SectionDir.Toward, beyond: true);
+                        DrawStair(s, amin, home.FFL, home.Index, 0, StairPath.SectionDir.Toward, beyond: true);
+                }
+                else
+                {
+                    Log($"[sec]   -> SKIPPED (not cut, and centroid is behind the plane / not in front)");
                 }
             }
         }
 
-        private void DrawStair(StairRecord s, double along0, double ffl, int homeLevel, int cutFlight, StairPath.SectionDir dir, bool beyond)
+        private void DrawStair(StairRecord s, double anchorAlong, double ffl, int homeLevel, int cutFlight, StairPath.SectionDir dir, bool beyond)
         {
             List<Point3d> cl = StairPath.Centerline(s.Path, s.Width, s.Side);
             List<StairPath.StairRun> runs = StairPath.Runs(cl, s.Risers, s.Going, s.Width);
             StairPath.FoldedResult sec = StairPath.Folded(Point3d.Origin, s.Riser, s.Going, s.Width, runs, cutFlight, dir);
+            // Faithful developed section: anchor the developed LEFT edge (sec.MinX) to anchorAlong — the
+            // stair's true left edge along the cut — so the section lines up horizontally under the plan
+            // stair, instead of being pinned at the cut-crossing point.
+            double along0 = anchorAlong - sec.MinX;
+            Log($"[sec.stair] anchor={anchorAlong:0} devX=[{sec.MinX:0},{sec.MaxX:0}] devLen={sec.MaxX - sec.MinX:0} along0={along0:0} runs={runs.Count}");
+            foreach (StairPath.StairRun r in runs)
+                Log($"[sec.stair]   {(r.Landing ? (r.Steps > 0 ? "SplitTurn" : "Landing") : "Flight")} "
+                  + $"risers={r.Risers} steps={r.Steps} len={r.Length:0} len2={r.Length2:0} dir={r.Dir}");
             DrawFolded(sec, along0, ffl, Math.Max(s.Going * 0.12, 12.0), beyond, homeLevel, s.Width);
         }
 
@@ -642,14 +737,9 @@ namespace CarsonCore
                 if (MumtyAboveStair(s, levels, home.Index)) continue;   // room above → keep the slab, no void
 
                 var pl = new Plane { A = fA + V(home.PlanOrigin), U = u, N = u.Perp, Len = len };
-                Vec2 cutA = pl.A, cutB = pl.A + pl.U * pl.Len;
                 List<Point3d> cl = StairPath.Centerline(s.Path, s.Width, s.Side);
-                int segHit = -1; double along0 = 0;
-                for (int i = 0; i < cl.Count - 1 && segHit < 0; i++)
-                    if (Geo2.SegIntersectPoint(cutA, cutB, V(cl[i]), V(cl[i + 1]), out Vec2 ip)
-                        && pl.Along(ip) >= -1 && pl.Along(ip) <= pl.Len + 1)
-                    { segHit = i; along0 = pl.Along(ip); }
-                if (segHit < 0) continue;   // the cut doesn't cross this stair
+                if (!StairCut(cl, pl, s.Width, out int segHit, out double along0))
+                    continue;   // the cut doesn't meet this stair
 
                 int nseg = cl.Count - 1;
                 int cutFlight = segHit < nseg / 2.0 ? 1 : -1;
@@ -1308,6 +1398,29 @@ namespace CarsonCore
             return new Vec2(sx / n, sy / n);
         }
 
+        /// <summary>An in-memory clone of a stair record with its world PATH shifted by <paramref name="off"/>
+        /// (the plan block's insertion offset), so a copied plan's stair renders at ITS location without
+        /// mutating the shared record. Zero offset returns the record unchanged.</summary>
+        private static StairRecord ShiftStair(StairRecord r, Vector3d off)
+        {
+            if (off.Length < 1e-6) return r;
+            var shifted = new List<Point3d>(r.Path.Count);
+            foreach (Point3d p in r.Path) shifted.Add(p + off);
+            return new StairRecord
+            {
+                Id = r.Id, TypeKey = r.TypeKey, Height = r.Height, RunLength = r.RunLength,
+                Width = r.Width, Risers = r.Risers, Riser = r.Riser, Going = r.Going,
+                Flight1Risers = r.Flight1Risers, Flight2Risers = r.Flight2Risers,
+                Side = r.Side, Rail = r.Rail, Path = shifted, Profile = r.Profile,
+            };
+        }
+
         private static Vec2 V(Point3d p) => new Vec2(p.X, p.Y);
+
+        /// <summary>Concise section trace to the command line (stair diagnosis). Best-effort; never throws.</summary>
+        private static void Log(string s)
+        {
+            try { Application.DocumentManager.MdiActiveDocument?.Editor.WriteMessage("\n" + s); } catch { }
+        }
     }
 }

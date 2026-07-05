@@ -135,9 +135,17 @@ namespace CarsonCore
             width = 0;
             role = "EXT-WALLS";
 
+            // Scope the search to the plan the pick sits in, so an opening placed in one floor plan can
+            // never bind to a wall in another (e.g. a copied plan drawn at a different origin). With fewer
+            // than two distinct plan origins there is nothing to scope, so this is a no-op.
+            List<Point3d> origins = PlanOrigins(tr, db);
+            int pickPlan = origins.Count > 1 ? NearestOrigin(pick, origins) : -1;
+
             double best = double.MaxValue;
             foreach (WallMaster m in WallBuilder.EnumerateMasters(tr, db))
             {
+                if (pickPlan >= 0 && NearestOrigin(WallRep(m.Centerline), origins) != pickPlan)
+                    continue;   // wall belongs to a different plan → not a candidate host
                 WallBuilder.ClosestAlong(m.Centerline, pick, out double da, out double pd);
                 double tol = Math.Max(m.Width * 0.5 + 150.0, 600.0);
                 if (pd <= tol && pd < best)
@@ -150,6 +158,37 @@ namespace CarsonCore
                 }
             }
             return best < double.MaxValue;
+        }
+
+        /// <summary>Distinct plan origins from the building model (levels sharing a plan collapse to one).</summary>
+        private static List<Point3d> PlanOrigins(Transaction tr, Database db)
+        {
+            var origins = new List<Point3d>();
+            foreach (Level l in BuildingModel.Load(tr, db))
+            {
+                bool dup = false;
+                foreach (Point3d o in origins) if (o.DistanceTo(l.PlanOrigin) < 1.0) { dup = true; break; }
+                if (!dup) origins.Add(l.PlanOrigin);
+            }
+            return origins;
+        }
+
+        private static int NearestOrigin(Point3d p, List<Point3d> origins)
+        {
+            int best = 0; double bd = double.MaxValue;
+            for (int i = 0; i < origins.Count; i++)
+            {
+                double d = origins[i].DistanceTo(p);
+                if (d < bd) { bd = d; best = i; }
+            }
+            return best;
+        }
+
+        private static Point3d WallRep(List<Point3d> cl)
+        {
+            double x = 0, y = 0; int n = Math.Max(1, cl.Count);
+            foreach (Point3d p in cl) { x += p.X; y += p.Y; }
+            return new Point3d(x / n, y / n, 0);
         }
     }
 }
