@@ -123,11 +123,22 @@ namespace CarsonCore
             if (fr.Status != PromptStatus.OK && fr.Status != PromptStatus.None) return;
             string face = fr.Status == PromptStatus.OK ? fr.StringResult : "South";
 
+            // WHICH building? A file can carry several plans (levels at different origins, or more than
+            // one building drawn side by side) — the picked point selects the plan the view wraps around.
+            PromptPointResult bp = ed.GetPoint("\nPick a point INSIDE the building/plan to elevate: ");
+            if (bp.Status != PromptStatus.OK) return;
+
             PromptPointResult p = ed.GetPoint("\nElevation placement point (clear area): ");
             if (p.Status != PromptStatus.OK) return;
 
-            // Reference-plan wall extents — the plan the view line is wrapped around.
+            // Reference plan = the one whose registered origin is nearest the picked point.
             Level refLvl = levels[0];
+            double bestD = double.MaxValue;
+            foreach (Level l in levels)
+            {
+                double d = l.PlanOrigin.DistanceTo(bp.Value);
+                if (d < bestD) { bestD = d; refLvl = l; }
+            }
             var origins = new List<Point3d>();
             foreach (Level l in levels)
                 if (!origins.Exists(o => o.DistanceTo(l.PlanOrigin) < 1.0)) origins.Add(l.PlanOrigin);

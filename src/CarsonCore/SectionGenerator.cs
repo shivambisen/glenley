@@ -53,7 +53,7 @@ namespace CarsonCore
         // (and lets a shared plan's members serve every level that reuses it).
         private List<(string Marker, Vec2 Origin, List<Point3d> Path, double W, double D)> structs;
         private Dictionary<Guid, List<OpeningRecord>> opsByHost;
-        private List<(OpeningRecord O, Vec2 Center, Vec2 Origin)> ops;
+        private List<(OpeningRecord O, Vec2 Center, Vec2 Origin, Vec2 Tan)> ops;
         private List<(StairRecord S, Vec2 Origin)> stairs;
         private List<RoomRecord> rooms;   // for mumty detection (a room above a stair)
         private List<Vec2> origins;   // distinct level plan origins
@@ -71,6 +71,9 @@ namespace CarsonCore
         // trimmed by these so the floor is never drawn across the stair void (unless a mumty closes it).
         private List<(double a0, double a1)> stairVoids = new List<(double, double)>();
         private double voidBaseFFL = double.MaxValue;   // lowest open-stairwell base FFL; slabs at/below it stay solid
+        // Terrace stair exits (stairs whose home is the TOP level): section-X of each stair's top end, so
+        // a STAIR TOWER (mumty + exit door) can be raised over its open void on the terrace.
+        private readonly List<double> towerExits = new List<double>();
 
         private const double ConcScale = 0.5;       // AR-CONC poché scale (concrete members)
         private const string MasonryPattern = "ANSI31";
@@ -137,6 +140,7 @@ namespace CarsonCore
                 g.SliceLevel(L, pl);
             }
             g.DrawRoofAndParapet(levels);       // terrace slab (open over the stair) + perimeter parapet
+            g.DrawStairTowers(levels);          // mumty + exit door over each terrace stair exit
             g.DrawStairs(levels, fA, u, len);   // exactly once each, via the CCSTAIRSEC engine
             g.HatchCuts();                      // all hatches LAST, sent behind the linework
             g.RaiseCutsAboveStair();            // cut walls/slabs/beams occlude beyond + stair geometry
@@ -176,16 +180,19 @@ namespace CarsonCore
                 }
 
             opsByHost = new Dictionary<Guid, List<OpeningRecord>>();
-            ops = new List<(OpeningRecord, Vec2, Vec2)>();
+            ops = new List<(OpeningRecord, Vec2, Vec2, Vec2)>();
             foreach (OpeningRecord o in OpeningStore.LoadAll(tr, db))
             {
                 if (!opsByHost.TryGetValue(o.HostId, out List<OpeningRecord> list))
                     opsByHost[o.HostId] = list = new List<OpeningRecord>();
                 list.Add(o);
 
+                // The host wall's TANGENT at the opening decides how the opening reads in a view: a host
+                // running ALONG the cut shows the opening face-on; one running INTO the view is edge-on
+                // (only a jamb) and must not be drawn as a face elevation.
                 WallMaster host = WallBuilder.GetMaster(tr, db, o.HostId);
-                if (host != null && WallBuilder.PointAtDist(host.Centerline, o.PosDist, out Point3d c3, out _))
-                    ops.Add((o, V(c3), NearestOrigin(V(c3))));
+                if (host != null && WallBuilder.PointAtDist(host.Centerline, o.PosDist, out Point3d c3, out Vector3d tan3))
+                    ops.Add((o, V(c3), NearestOrigin(V(c3)), new Vec2(tan3.X, tan3.Y).Unit));
             }
 
             // Stairs are collected from their PLAN block references, NOT the CARSON_STAIRS records alone:
@@ -339,9 +346,13 @@ namespace CarsonCore
                     { Cut(Rect(a0, a1, top, top + d), Material.Masonry, "S-PARAPET"); hasParapet = true; }
 
             // OPENINGS not cut → an elevation only when VISIBLE-BEYOND; hidden / off-view → nothing.
-            foreach ((OpeningRecord o, Vec2 center, Vec2 origin) in ops)
+            foreach ((OpeningRecord o, Vec2 center, Vec2 origin, Vec2 tan) in ops)
             {
                 if (!Belongs(origin, L) || cutOpenings.Contains(o.Id)) continue;
+                // Only an opening whose host wall runs ALONG the view reads face-on; one in a wall running
+                // INTO the view is edge-on (you'd see only its jamb) — drawing it face-on painted phantom
+                // door/window frames into the section.
+                if (Math.Abs(tan.Dot(pl.U)) < 0.7) continue;
                 if (ClassifyPoint(pl, center, o.Width) != Rel.VisibleBeyond) continue;
                 (double sill, double head) = Aperture(o.Family);
                 DrawBeyondOpening(pl.Along(center), o.Width, ffl + sill, ffl + head, o.Family, pl.Len);
@@ -723,9 +734,10 @@ namespace CarsonCore
                 }
             }
 
-            foreach ((OpeningRecord o, Vec2 center, Vec2 origin) in ops)
+            foreach ((OpeningRecord o, Vec2 center, Vec2 origin, Vec2 tan) in ops)
             {
                 if (!Belongs(origin, L)) continue;
+                if (Math.Abs(tan.Dot(pl.U)) < 0.7) continue;   // edge-on host wall → no face elevation
                 double a = pl.Along(center);
                 if (a < -o.Width || a > pl.Len + o.Width) continue;
                 double dist = Math.Abs(pl.Depth(center));
@@ -793,6 +805,57 @@ namespace CarsonCore
             }
         }
 
+        /// <summary>Raise a STAIR TOWER (mumty) on the terrace over each open stairwell whose stair serves
+        /// the top level: masonry walls on the void's supporting edges up to door-head + lintel, a concrete
+        /// roof slab across, and the EXIT DOOR in the wall the stair arrives at — the cut passes through
+        /// that doorway, so it reads as a framed void under a lintel, the same convention as any cut
+        /// opening. Drawn only when the void is open (a real room above the stair suppresses the void, and
+        /// with it the synthesized tower).</summary>
+        private void DrawStairTowers(List<Level> levels)
+        {
+            if (towerExits.Count == 0 || levels.Count == 0) return;
+            Level topL = levels[levels.Count - 1];
+            double roof = topL.FFL + topL.Height;
+            const double thk = 230.0, doorH = 2100.0, lintel = 150.0, slabT = 150.0;
+            double wTop = roof + doorH + lintel;
+
+            List<(double a0, double a1)> clear = ClearVoidsAt(topL.Index);
+            if (clear == null || clear.Count == 0) return;
+            var done = new HashSet<int>();
+            foreach (double exit in towerExits)
+            {
+                // The clear void this exit belongs to (nearest span; each void gets ONE tower).
+                int best = -1; double bd = double.MaxValue;
+                for (int i = 0; i < clear.Count; i++)
+                {
+                    (double a0, double a1) = clear[i];
+                    double d = exit < a0 ? a0 - exit : exit > a1 ? exit - a1 : 0;
+                    if (d < bd) { bd = d; best = i; }
+                }
+                if (best < 0 || !done.Add(best)) continue;
+                (double v0, double v1) = clear[best];
+                bool exitLeft = Math.Abs(exit - v0) <= Math.Abs(exit - v1);
+
+                // Walls sit OVER the void's supporting edges (where the terrace slab bears), the exit door
+                // in the side the stair arrives at, and the tower's own roof slab across the top.
+                DrawTowerWall(v0 - thk, v0, roof, wTop, door: exitLeft, doorH);
+                DrawTowerWall(v1, v1 + thk, roof, wTop, door: !exitLeft, doorH);
+                Cut(Rect(v0 - thk, v1 + thk, wTop, wTop + slabT), Material.Concrete, "S-SLAB");
+            }
+        }
+
+        /// <summary>One tower wall [x0,x1] from the terrace to <paramref name="top"/> — full masonry, or,
+        /// when it carries the stair's EXIT DOOR, a lintel band over a framed door void.</summary>
+        private void DrawTowerWall(double x0, double x1, double roof, double top, bool door, double doorH)
+        {
+            if (!door) { Cut(Rect(x0, x1, roof, top), Material.Masonry, "EXT-WALLS"); return; }
+            double head = roof + doorH;
+            Cut(Rect(x0, x1, head, top), Material.Masonry, "EXT-WALLS");   // lintel over the doorway
+            Point3d[] frame = { SP(x0, roof), SP(x1, roof), SP(x1, head), SP(x0, head) };
+            Outline(frame, "A-DOOR");
+            Line(SP(x0 + (x1 - x0) * 0.85, roof), SP(x0 + (x1 - x0) * 0.85, head), "A-DOOR");
+        }
+
         /// <summary>Compute the open stairwell along-spans (<see cref="stairVoids"/>) and the lowest stair base
         /// FFL (<see cref="voidBaseFFL"/>). The opening is HEADROOM-based: only the part of the stair that rises
         /// within <see cref="StairHeadroom"/> of its ceiling (so a person emerging would meet the slab) is cut;
@@ -829,7 +892,15 @@ namespace CarsonCore
                         if (aw < lo) lo = aw; if (aw > hi) hi = aw;
                     }
                 lo = Math.Max(lo, 0); hi = Math.Min(hi, len);
-                if (hi - lo > 1) { voids.Add((lo, hi)); if (home.FFL < voidBaseFFL) voidBaseFFL = home.FFL; }
+                if (hi - lo > 1)
+                {
+                    voids.Add((lo, hi));
+                    if (home.FFL < voidBaseFFL) voidBaseFFL = home.FFL;
+                    // The stair serving the TOP level exits onto the terrace: remember its top-end X so a
+                    // stair tower (mumty) with its exit door can be raised over this void.
+                    if (home.Index == levels[levels.Count - 1].Index)
+                        towerExits.Add(pl.Along(V(cl[cl.Count - 1])));
+                }
             }
             stairVoids = MergeSpans(voids);
         }
