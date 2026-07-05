@@ -25,8 +25,10 @@ namespace CarsonCore
         {
             Editor ed = Doc.Editor;
 
+            // Effective levels (Stage 13): file-bound plans read at their xref position in this drawing,
+            // so the cut line is picked over what the host actually displays.
             List<Level> levels = null;
-            Txn.Run((tr, db) => levels = BuildingModel.Load(tr, db));
+            Txn.Run((tr, db) => levels = ProjectModel.EffectiveLevels(tr, db, BuildingModel.Load(tr, db)));
             if (levels.Count == 0)
             {
                 ed.WriteMessage("\nNo building levels — define them with CCLEVEL first.");
@@ -106,8 +108,9 @@ namespace CarsonCore
         {
             Editor ed = Doc.Editor;
 
+            // Effective levels (Stage 13): file-bound plans read at their xref position in this drawing.
             List<Level> levels = null;
-            Txn.Run((tr, db) => levels = BuildingModel.Load(tr, db));
+            Txn.Run((tr, db) => levels = ProjectModel.EffectiveLevels(tr, db, BuildingModel.Load(tr, db)));
             if (levels.Count == 0)
             {
                 ed.WriteMessage("\nNo building levels — define them with CCLEVEL first.");
@@ -143,29 +146,29 @@ namespace CarsonCore
             foreach (Level l in levels)
                 if (!origins.Exists(o => o.DistanceTo(l.PlanOrigin) < 1.0)) origins.Add(l.PlanOrigin);
             double minX = double.MaxValue, minY = double.MaxValue, maxX = double.MinValue, maxY = double.MinValue;
-            Txn.Run((tr, db) =>
+            // Walls across ALL project files (a floor drawn in its own DWG counts at its xref position).
+            List<List<Point3d>> centerlines = null;
+            Txn.Run((tr, db) => centerlines = ProjectModel.AllWallCenterlines(tr, db));
+            foreach (List<Point3d> cl in centerlines)
             {
-                foreach (WallMaster m in WallBuilder.EnumerateMasters(tr, db))
+                if (cl.Count == 0) continue;
+                if (origins.Count > 1)
                 {
-                    if (m.Centerline == null || m.Centerline.Count == 0) continue;
-                    if (origins.Count > 1)
-                    {
-                        double sx = 0, sy = 0;
-                        foreach (Point3d q in m.Centerline) { sx += q.X; sy += q.Y; }
-                        var c = new Point3d(sx / m.Centerline.Count, sy / m.Centerline.Count, 0);
-                        Point3d best = origins[0];
-                        foreach (Point3d o in origins) if (o.DistanceTo(c) < best.DistanceTo(c)) best = o;
-                        if (best.DistanceTo(refLvl.PlanOrigin) > 1.0) continue;   // another plan's wall
-                    }
-                    foreach (Point3d q in m.Centerline)
-                    {
-                        if (q.X < minX) minX = q.X;
-                        if (q.X > maxX) maxX = q.X;
-                        if (q.Y < minY) minY = q.Y;
-                        if (q.Y > maxY) maxY = q.Y;
-                    }
+                    double sx = 0, sy = 0;
+                    foreach (Point3d q in cl) { sx += q.X; sy += q.Y; }
+                    var c = new Point3d(sx / cl.Count, sy / cl.Count, 0);
+                    Point3d best = origins[0];
+                    foreach (Point3d o in origins) if (o.DistanceTo(c) < best.DistanceTo(c)) best = o;
+                    if (best.DistanceTo(refLvl.PlanOrigin) > 1.0) continue;   // another plan's wall
                 }
-            });
+                foreach (Point3d q in cl)
+                {
+                    if (q.X < minX) minX = q.X;
+                    if (q.X > maxX) maxX = q.X;
+                    if (q.Y < minY) minY = q.Y;
+                    if (q.Y > maxY) maxY = q.Y;
+                }
+            }
             if (minX > maxX)
             {
                 ed.WriteMessage("\nNo walls found to elevate.");

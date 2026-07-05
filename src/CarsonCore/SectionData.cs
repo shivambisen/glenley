@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.Geometry;
 
@@ -142,6 +143,31 @@ namespace CarsonCore
                     catch { }
                 }
             }
+
+            // Stage 13: geometry may live in xref'd floor/component files. Fold their on-disk write
+            // times in, so a floor saved from its own session reads as a model change (the 12E reactor
+            // and CCSECTIONUPDATE then rebuild instead of trusting a stale hash). NOD manifest only —
+            // no JSON IO on the idle path.
+            try
+            {
+                unchecked
+                {
+                    foreach (Level l in BuildingModel.Load(tr, db))
+                    {
+                        if (string.IsNullOrEmpty(l.SourceFile)) continue;
+                        string p = ProjectModel.Resolve(db, l.SourceFile);
+                        if (p != null && File.Exists(p)) h = h * 31 + File.GetLastWriteTimeUtc(p).Ticks;
+                    }
+                    ProjectManifest pm = ProjectModel.LoadNod(tr, db);
+                    if (pm != null)
+                        foreach (ComponentEntry c in pm.Components)
+                        {
+                            string p = ProjectModel.Resolve(db, c.File);
+                            if (p != null && File.Exists(p)) h = h * 31 + File.GetLastWriteTimeUtc(p).Ticks;
+                        }
+                }
+            }
+            catch { }
             return h;
         }
 

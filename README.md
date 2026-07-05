@@ -48,7 +48,11 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCSLAB` | Draw a floor **slab** boundary at a level with thickness on `S-SLAB`. |
 | `CCPLINTH` / `CCPARAPET` | Slab-like **plinth/foundation** (`S-FNDN`) and **parapet/terrace** (`S-PARAPET`) bands, each with their own level + thickness/height. |
 | `CCSTRUCTINFO` | Read back a structural object: its marker, level (name + FFL), and derived levels (beam bottom / slab soffit / parapet top). |
-| `CCSECTION` | Pick a **cut line** in a reference plan + a placement point → generate a **combined full-height section** across all levels: walls/columns poché where cut, beams solid-black at slabs, slab/roof bands, stair stepped between FFLs, doors/windows at sill/head, plinth + earth hatch + parapet. Stored as a live `SectionView`. |
+| `CCSECTION` | Pick a **cut line** in a reference plan + a placement point → generate a **combined full-height section** across all levels: walls/columns poché where cut, beams solid-black at slabs, slab/roof bands, stair stepped between FFLs, doors/windows at sill/head, plinth + earth hatch + parapet. Stored as a live `SectionView`. Reads across **all project files** (floor + component DWGs, Stage 13). |
+| `CCPROJECT` | Create/open a **project**: the saved host DWG becomes the coordinator, and a **manifest** (`<host>.ccproj.json` in the project folder, mirrored in the NOD) records floors→files→levels and components→files. Re-running prints the project and refreshes both mirrors. |
+| `CCFLOOR` | Add a **floor file bound to a level**: level index (created with CCLEVEL-style defaults if new), floor DWG (created blank if missing — draw its plan around **(0,0)** in that file), and a placement point → the floor is **xref'd into the host** there, the level records its `SourceFile`, and the manifest is updated. |
+| `CCXCOMP` | Define a **shared component** (stair-core / lift-core / grid …) as its own DWG: select entities + a base point → WBLOCK'd out (wall-master **opening records carried over**), optionally erase the originals — then **attach it as an xref into the floor files** that use it (at each floor's plan origin). Recorded in the manifest with its `usedBy` levels. |
+| `CCSYNC` | Reconcile **manifest ↔ actual xrefs**: reports per floor/component `[OK] [MISSING] [MOVED] [EXTRA] [UNLISTED]`. `Adopt` = manifest ← drawing (record moved inserts, manually added/removed xrefs); `Restore` = drawing ← manifest (re-attach what's missing); `Report` = read-only. |
 | `CCFURNISH` | **Auto-furnish a room.** Pick inside a room → (confirm/assign type) → the solver places the template's furniture so everything fits **inside** and nothing overlaps walls / columns / stairs / door-swings / other furniture; counters run along walls and kitchen/bath get **floor tile hatch**; TV/mirror are **wall-mounted**. Shows a faded **ghost preview** — `Next` cycles alternate arrangements, `Accept` commits, `Cancel`/Esc draws nothing — and reports anything that didn't fit. |
 | *(rooms auto-update)* | When a bounding wall moves, each room **re-traces its boundary** and the area/tag update (via the heal cycle). |
 | *(CCSWAP / double-click a component)* | Property editor with a **live plan preview** of the selected variant — switch between catalog variants (**learned preset ↔ procedural**) and edit **rotation** + **size %**; regenerated in place. |
@@ -173,6 +177,69 @@ hatch + foundation/parapet**. The result is a `SectionView` (cut in reference-pl
 + placement + content hash) persisted in `CARSON_SECTIONS`, ready for live regeneration (12E). All
 emitted geometry is tagged `SECTION` so a rebuild erases + redraws.
 
+## Project model & xref split (Stage 13)
+
+A building can be organised as **multiple DWGs linked by xref**: a **HOST/coordinator** DWG (levels
+model, manifest, sections), **one DWG per floor**, and **shared component** DWGs (stair-core,
+lift-core, grid) xref'd into the floors that use them. The **manifest** describes the whole project:
+
+```json
+{
+  "project": "villa",
+  "host": "villa.dwg",
+  "floors": [
+    { "level": 0, "name": "Ground", "file": "villa-L0.dwg", "ffl": 0, "height": 3000, "insert": [0, 0] },
+    { "level": 1, "name": "Level 1", "file": "villa-L1.dwg", "ffl": 3000, "height": 3000, "insert": [30000, 0] }
+  ],
+  "components": [
+    { "name": "stair-core", "file": "villa-stair-core.dwg", "usedBy": [0, 1, 2] }
+  ]
+}
+```
+
+It lives as `<host>.ccproj.json` **in the project folder** and is **mirrored into the host's NOD**
+(`CARSON_PROJECT`), so either survives losing the other; `CCSYNC` reconciles both against the xrefs
+actually attached.
+
+**File-aware levels (generalised 12A).** A `Level` now maps to a **file + origin**: `SourceFile`
+names the DWG its plan lives in ("" = the host itself) and `PlanOrigin` is in *that file's*
+coordinates (conventionally `(0,0)`). `ProjectModel.EffectiveLevels` re-bases every file-bound level
+to **where its xref sits in the host**, so the host display becomes the one shared coordinate space
+— origins, cut mapping and all Stage-12 footprint math work unchanged whether the building is one
+file or many.
+
+**Multi-file sections/elevations.** `SectionGenerator` collects through
+`ProjectModel.ForEachSource`: the host database first, then each floor DWG **side-loaded**
+(`ReadDwgFile`, never opened in the editor), then the component DWGs xref'd into each floor — every
+object shifted by its file's xref insertion (floor + nested component insert). Walls, columns,
+beams/slabs, openings, stairs, rooms and the plan grid are all read this way, so one cut line in
+the host sections geometry from **every** file. The section content hash also folds in the floor /
+component files' **write times**, so saving a floor file marks dependent sections stale.
+
+> The host reads the floor **files on disk** — after editing a floor DWG, **save it** (and
+> `XREF → Reload` in the host to refresh the display) before regenerating sections.
+
+### Stage-13 test steps
+
+1. Build, restart AutoCAD, `NETLOAD load\CarsonCore.dll`.
+2. New drawing, **save as** `villa.dwg` in an empty folder → `CCPROJECT` → Enter — creates
+   `villa.ccproj.json` + the NOD mirror.
+3. `CCFLOOR` three times: levels **0, 1, 2** (defaults: Ground/L1/L2, FFL stacking, h 3000), files
+   `villa-L0/1/2.dwg` (created blank), each placed at its own clear spot → three xrefs appear.
+4. Open each `villa-Ln.dwg`, draw its plan **around (0,0)** (`CCWALL` shell + partitions, `CCDOOR`/
+   `CCWINDOW`, `CCSLAB`/`CCBEAM` as usual), save. In the host: `XREF → Reload All`.
+5. In the host, draw the stair-core (walls + `CCSTAIR`) anywhere clear → `CCXCOMP`, name
+   `stair-core`, select its entities, base point = the corner that must land on each floor's (0,0)
+   → attach into `0,1,2`. Reload xrefs — every floor now carries the shared core; the manifest
+   lists the component with `usedBy: [0, 1, 2]`.
+6. `CCBUILDINGINFO` — each level shows `file villa-Ln.dwg`; open `villa.ccproj.json` — floors →
+   files → levels + components all listed.
+7. `CCSECTION` across the ground-floor xref → the combined 3-storey section reads walls/openings/
+   stairs from **every floor file** and the shared component.
+8. `CCSYNC` → all `[OK]`. Then detach a floor xref (or attach a stray DWG / open a floor file and
+   erase its component xref, save) → `CCSYNC` reports `[MISSING]`/`[EXTRA]`; `Adopt` records
+   reality into the manifest, `Restore` re-attaches what the manifest expects.
+
 ## Reactive walls
 
 The **centerline polyline is the editable master** (on the `CENTERLINE` layer, carrying
@@ -232,7 +299,9 @@ carson_2/
    ├─ StructuralCommands.cs    # CCBEAM / CCSLAB / CCPLINTH / CCPARAPET / CCSTRUCTINFO (12B)
    ├─ SectionData.cs           # SectionView + CARSON_SECTIONS store + content hash (12C)
    ├─ SectionGenerator.cs      # one cut -> stacked multi-floor section (12C)
-   └─ SectionCommands.cs       # CCSECTION (12C)
+   ├─ SectionCommands.cs       # CCSECTION / CCELEVATION / CCSECTIONUPDATE (12C/12E/12F)
+   ├─ ProjectModel.cs          # manifest (JSON + NOD mirror) + xref/side-load seams + file-aware levels (13)
+   └─ ProjectCommands.cs       # CCPROJECT / CCFLOOR / CCXCOMP / CCSYNC (13)
 ```
 
 ## Build

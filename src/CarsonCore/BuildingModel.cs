@@ -8,9 +8,15 @@ namespace CarsonCore
 {
     /// <summary>
     /// One storey in the Building model: its real elevation (FFL), floor-to-floor height, slab
-    /// thickness, and the base point of its plan in the DWG (<see cref="PlanOrigin"/>) — the seam
-    /// that lets a single cut line, drawn in one reference plan, be mapped into every level's plan
-    /// and stacked by FFL into a combined full-height section.
+    /// thickness, and the base point of its plan (<see cref="PlanOrigin"/>) — the seam that lets a
+    /// single cut line, drawn in one reference plan, be mapped into every level's plan and stacked
+    /// by FFL into a combined full-height section.
+    ///
+    /// Stage 13 generalises the mapping: a level maps to a FILE + origin, not just a region of this
+    /// DWG. <see cref="SourceFile"/> names the DWG the plan lives in ("" = this drawing); for a
+    /// file-bound level <see cref="PlanOrigin"/> is in the FILE's coordinates (conventionally (0,0)
+    /// — the plan is drawn around the file's origin) and <see cref="ProjectModel.EffectiveLevels"/>
+    /// re-bases it to where the file's xref sits in the host.
     /// </summary>
     public sealed class Level
     {
@@ -19,7 +25,8 @@ namespace CarsonCore
         public double FFL;                  // real finished-floor-level elevation, mm
         public double Height;               // floor-to-floor height, mm
         public double SlabThickness = 150;  // slab above this level, mm
-        public Point3d PlanOrigin;          // base point of this level's plan in the drawing
+        public Point3d PlanOrigin;          // plan base point (in SourceFile's coords when file-bound)
+        public string SourceFile = "";      // DWG this plan lives in, relative to the project folder ("" = this drawing)
 
         /// <summary>Underside of the slab above (FFL + height − slab).</summary>
         public double SlabSoffit => FFL + Height - SlabThickness;
@@ -68,7 +75,7 @@ namespace CarsonCore
                 int i = 1;
                 for (int k = 0; k < count && i + 5 < v.Length; k++)
                 {
-                    levels.Add(new Level
+                    var lvl = new Level
                     {
                         Index = Convert.ToInt32(v[i++].Value),
                         Name = Convert.ToString(v[i++].Value),
@@ -76,7 +83,12 @@ namespace CarsonCore
                         Height = Convert.ToDouble(v[i++].Value),
                         SlabThickness = Convert.ToDouble(v[i++].Value),
                         PlanOrigin = (Point3d)v[i++].Value,
-                    });
+                    };
+                    // Stage-13 tail, type-peeked so pre-13 records still parse: the next value is the
+                    // source file only if it's Text (a new level always starts with an Int32 index).
+                    if (i < v.Length && v[i].TypeCode == (short)DxfCode.Text)
+                        lvl.SourceFile = Convert.ToString(v[i++].Value) ?? "";
+                    levels.Add(lvl);
                 }
             }
             catch { /* return what parsed */ }
@@ -96,6 +108,7 @@ namespace CarsonCore
                 rb.Add(new TypedValue((int)DxfCode.Real, l.Height));
                 rb.Add(new TypedValue((int)DxfCode.Real, l.SlabThickness));
                 rb.Add(new TypedValue((int)DxfCode.XCoordinate, l.PlanOrigin));
+                rb.Add(new TypedValue((int)DxfCode.Text, l.SourceFile ?? ""));
             }
             var xrec = new Xrecord { Data = rb };
             dict.SetAt(RecKey, xrec);

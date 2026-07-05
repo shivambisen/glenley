@@ -61,6 +61,7 @@ namespace CarsonCore
                 Height = height,
                 SlabThickness = slab,
                 PlanOrigin = existing?.PlanOrigin ?? Point3d.Origin,
+                SourceFile = existing?.SourceFile ?? "",
             };
             Txn.Run((tr, db) => BuildingModel.Upsert(tr, db, lvl));
             ed.WriteMessage($"\nLevel {index} '{name}': FFL {ffl:0}, h {height:0}, slab {slab:0}" +
@@ -90,6 +91,10 @@ namespace CarsonCore
                 return;
             }
 
+            if (!string.IsNullOrEmpty(lvl.SourceFile))
+                ed.WriteMessage($"\nNote: level {index} is file-bound to '{lvl.SourceFile}' — its origin is in " +
+                                "the FILE's coordinates (normally (0,0), set by CCFLOOR), not this drawing's.");
+
             PromptPointResult pp = ed.GetPoint($"\nPick this level's plan origin (base point of the {lvl.Name} plan): ");
             if (pp.Status != PromptStatus.OK)
                 return;
@@ -116,7 +121,8 @@ namespace CarsonCore
             foreach (Level l in levels)
                 ed.WriteMessage($"\n  [{l.Index}] {l.Name,-10} FFL {l.FFL,7:0}  h {l.Height,5:0}  " +
                                 $"slab {l.SlabThickness,4:0}  soffit {l.SlabSoffit,7:0}  " +
-                                $"origin ({l.PlanOrigin.X:0},{l.PlanOrigin.Y:0})");
+                                $"origin ({l.PlanOrigin.X:0},{l.PlanOrigin.Y:0})" +
+                                (string.IsNullOrEmpty(l.SourceFile) ? "" : $"  file {l.SourceFile}"));
 
             PromptPointOptions po = new PromptPointOptions("\nPick a sample plan point to map to building Z (Esc to skip): ")
             { AllowNone = true };

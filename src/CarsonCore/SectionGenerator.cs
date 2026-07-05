@@ -57,6 +57,13 @@ namespace CarsonCore
         private List<(StairRecord S, Vec2 Origin)> stairs;
         private List<RoomRecord> rooms;   // for mumty detection (a room above a stair)
         private List<Vec2> origins;   // distinct level plan origins
+        // Multi-file collection state (Stage 13): stair dedup spans sources; legacy stairs warned once.
+        private readonly HashSet<string> seenStair = new HashSet<string>();
+        private int stairNoData;
+        // Plan grid candidates (AXIS-layer lines + bubble texts, no Carson XData), collected across all
+        // files so a shared "grid" component xref'd into the floors still annotates the section.
+        private readonly List<(Vec2 pos, string s)> gridTexts = new List<(Vec2, string)>();
+        private readonly List<(Vec2 a, Vec2 b)> gridLines = new List<(Vec2, Vec2)>();
         // Cut-wall along-spans per level, so a stair's floor slab can embed into the wall that supports it.
         private readonly Dictionary<int, List<(double lo, double hi)>> wallSpans = new Dictionary<int, List<(double, double)>>();
 
@@ -105,6 +112,10 @@ namespace CarsonCore
             List<Level> levels = BuildingModel.Load(tr, db);
             if (levels.Count == 0)
                 return;
+            // Stage 13: a level's plan may live in its OWN file (xref'd in). Re-base every file-bound
+            // level to where its xref sits in this drawing, so origins, the cut line and all footprint
+            // math see one coordinate space whether the building is one file or many.
+            levels = ProjectModel.EffectiveLevels(tr, db, levels);
             Level refLvl = levels.FirstOrDefault(l => l.Index == view.RefLevel) ?? levels[0];
 
             Vec2 fA = V(view.CutA) - V(refLvl.PlanOrigin);
@@ -147,7 +158,7 @@ namespace CarsonCore
             g.Annotate(levels, view, u, len);   // grids / level ladder / dim chains / room labels (on top)
         }
 
-        // ---- collection (once) + level assignment ----
+        // ---- collection (once, across every project file) + level assignment ----
 
         private void Collect(List<Level> levels)
         {
@@ -159,29 +170,67 @@ namespace CarsonCore
             }
             if (origins.Count == 0) origins.Add(new Vec2(0, 0));
 
-            walls = WallBuilder.EnumerateMasters(tr, db)
-                .Select(m => (M: m, Origin: NearestOrigin(Centroid(m.Centerline)))).ToList();
-
+            walls = new List<(WallMaster, Vec2)>();
             cols = new List<(Vec2, double, double, Vec2)>();
-            foreach (Entity ent in Entities())
+            structs = new List<(string, Vec2, List<Point3d>, double, double)>();
+            opsByHost = new Dictionary<Guid, List<OpeningRecord>>();
+            ops = new List<(OpeningRecord, Vec2, Vec2, Vec2)>();
+            stairs = new List<(StairRecord, Vec2)>();
+            rooms = new List<RoomRecord>();
+
+            // Stage 13: the model may span FILES — this drawing plus one DWG per floor plus the shared
+            // components xref'd into those floors. Every source is read with the shift that maps its
+            // geometry to where THIS drawing displays it (its xref insertion), so origins, Belongs and
+            // the cut math work identically whether the building lives in one file or many.
+            ProjectModel.ForEachSource(tr, db, (t, d, shift) => CollectFrom(t, d, shift));
+
+            if (stairNoData > 0)
+                Log($"[sec] {stairNoData} stair block(s) carry neither XData params nor a NOD record "
+                  + "(pasted via clipboard before the fix) — redraw them once with CCSTAIR.");
+
+            // Which level marks are real: a level carries a beam if a beam object sits on it; a parapet
+            // mark is shown only if a parapet exists (object or, failing that, synthesised on the envelope).
+            anyParapetObject = structs.Any(s => s.Marker == WallXData.ParapetMarker);
+            foreach ((string Marker, Vec2 Origin, List<Point3d> Path, double W, double D) s in structs)
+                if (s.Marker == WallXData.BeamMarker)
+                    foreach (Level L in levels)
+                        if (Belongs(s.Origin, L)) beamLevels.Add(L.Index);
+        }
+
+        /// <summary>Read one source database's model objects into the shared collection, every point
+        /// shifted by <paramref name="shift"/> — zero for this drawing; a floor file's xref insertion
+        /// (plus the component's insertion within the floor, for nested components) otherwise. The side
+        /// database is disposed after this returns, so only plain data leaves here.</summary>
+        private void CollectFrom(Transaction t, Database d, Vector3d shift)
+        {
+            var sh = new Vec2(shift.X, shift.Y);
+
+            foreach (WallMaster m in WallBuilder.EnumerateMasters(t, d))
+            {
+                m.Centerline = Shifted(m.Centerline, shift);
+                walls.Add((m, NearestOrigin(Centroid(m.Centerline))));
+            }
+
+            foreach (Entity ent in Entities(t, d))
                 if (WallXData.Marker(ent) == WallXData.ColMarker
                     && WallXData.ReadCol(ent, out _, out _, out double a, out double b, out _))
                 {
                     Vec2 c = ExtentsCenter(ent);
-                    if (c.X != double.MinValue) cols.Add((c, a, b, NearestOrigin(c)));
+                    if (c.X != double.MinValue) { c = c + sh; cols.Add((c, a, b, NearestOrigin(c))); }
                 }
 
-            structs = new List<(string, Vec2, List<Point3d>, double, double)>();
-            foreach (Entity ent in Entities())
-                if (WallXData.ReadStruct(ent, out string m, out _, out int _, out double w, out double d))
+            foreach (Entity ent in Entities(t, d))
+                if (WallXData.ReadStruct(ent, out string mk, out _, out int _, out double w, out double dp))
                 {
                     List<Point3d> pts = WallXData.ReadCenterline(ent);
-                    if (pts.Count >= 2) structs.Add((m, NearestOrigin(Centroid(pts)), pts, w, d));
+                    if (pts.Count >= 2)
+                    {
+                        pts = Shifted(pts, shift);
+                        structs.Add((mk, NearestOrigin(Centroid(pts)), pts, w, dp));
+                    }
                 }
 
-            opsByHost = new Dictionary<Guid, List<OpeningRecord>>();
-            ops = new List<(OpeningRecord, Vec2, Vec2, Vec2)>();
-            foreach (OpeningRecord o in OpeningStore.LoadAll(tr, db))
+            foreach (OpeningRecord o in OpeningStore.LoadAll(t, d))
             {
                 if (!opsByHost.TryGetValue(o.HostId, out List<OpeningRecord> list))
                     opsByHost[o.HostId] = list = new List<OpeningRecord>();
@@ -190,9 +239,12 @@ namespace CarsonCore
                 // The host wall's TANGENT at the opening decides how the opening reads in a view: a host
                 // running ALONG the cut shows the opening face-on; one running INTO the view is edge-on
                 // (only a jamb) and must not be drawn as a face elevation.
-                WallMaster host = WallBuilder.GetMaster(tr, db, o.HostId);
+                WallMaster host = WallBuilder.GetMaster(t, d, o.HostId);
                 if (host != null && WallBuilder.PointAtDist(host.Centerline, o.PosDist, out Point3d c3, out Vector3d tan3))
-                    ops.Add((o, V(c3), NearestOrigin(V(c3)), new Vec2(tan3.X, tan3.Y).Unit));
+                {
+                    Vec2 c = V(c3) + sh;
+                    ops.Add((o, c, NearestOrigin(c), new Vec2(tan3.X, tan3.Y).Unit));
+                }
             }
 
             // Stairs are collected from their PLAN block references, NOT the CARSON_STAIRS records alone:
@@ -202,47 +254,52 @@ namespace CarsonCore
             // Position IS the copy offset; we load the shared record and shift its path by that offset to
             // place THIS instance on THIS plan. (Editing a copied stair still edits the shared record —
             // full per-copy stair identity is a separate follow-up — but the section renders every copy.)
-            stairs = new List<(StairRecord, Vec2)>();
-            var seenStair = new HashSet<string>();
-            int stairBlocks = 0, stairNoData = 0, selfDesc = 0, fromRec = 0;
-            foreach (Entity ent in Entities())
+            foreach (Entity ent in Entities(t, d))
             {
                 if (!(ent is BlockReference sbr) || !WallXData.TryReadId(ent, WallXData.StairMarker, out Guid sgid))
                     continue;
-                stairBlocks++;
                 StairRecord inst;
                 if (WallXData.TryReadStair(sbr, out StairRecord fromXData))
                 {
                     // Self-describing block: its 1011 path is ALREADY at this block's world location
                     // (AutoCAD transforms 1011 XData with the entity through COPY/MOVE/PASTECLIP), so it
                     // needs no offset and no NOD record. This is what survives a clipboard paste.
-                    inst = fromXData; selfDesc++;
+                    inst = ShiftStair(fromXData, shift);
                 }
                 else
                 {
                     // Legacy block (marker+id only): rebuild from the NOD record, shifted by the block's
                     // insertion offset (a plain in-drawing COPY shares the record and offsets the block).
-                    StairRecord rec = StairStore.Load(tr, db, sgid);
+                    StairRecord rec = StairStore.Load(t, d, sgid);
                     if (rec == null || rec.Path == null || rec.Path.Count < 2) { stairNoData++; continue; }
-                    inst = ShiftStair(rec, sbr.Position.GetAsVector()); fromRec++;
+                    inst = ShiftStair(rec, sbr.Position.GetAsVector() + shift);
                 }
                 // Guard against two blocks landing at the same spot (double-render): key by id + centroid.
+                // A component stair xref'd into several floors lands at DIFFERENT spots — all kept.
                 Vec2 cc = Centroid(inst.Path);
                 if (!seenStair.Add($"{sgid:N}|{cc.X:0}|{cc.Y:0}")) continue;
                 stairs.Add((inst, NearestOrigin(cc)));
             }
-            if (stairNoData > 0)
-                Log($"[sec] {stairNoData} stair block(s) carry neither XData params nor a NOD record "
-                  + "(pasted via clipboard before the fix) — redraw them once with CCSTAIR.");
-            rooms = RoomStore.LoadAll(tr, db);   // to detect a mumty (room above the stair)
 
-            // Which level marks are real: a level carries a beam if a beam object sits on it; a parapet
-            // mark is shown only if a parapet exists (object or, failing that, synthesised on the envelope).
-            anyParapetObject = structs.Any(s => s.Marker == WallXData.ParapetMarker);
-            foreach ((string Marker, Vec2 Origin, List<Point3d> Path, double W, double D) s in structs)
-                if (s.Marker == WallXData.BeamMarker)
-                    foreach (Level L in levels)
-                        if (Belongs(s.Origin, L)) beamLevels.Add(L.Index);
+            foreach (RoomRecord room in RoomStore.LoadAll(t, d))   // mumty detection + room labels
+            {
+                if (shift.Length > 1e-9)
+                {
+                    room.Boundary = Shifted(room.Boundary, shift);
+                    room.Seed += shift;
+                }
+                rooms.Add(room);
+            }
+
+            foreach (Entity ent in Entities(t, d))   // plan grid (12D annotation), see ScanGrid
+            {
+                if (ent.Layer != GridBuilder.AxisLayer || WallXData.Marker(ent) != null) continue;
+                if (ent is DBText tx)
+                    gridTexts.Add((new Vec2(tx.Position.X + sh.X, tx.Position.Y + sh.Y), tx.TextString));
+                else if (ent is Line ln)
+                    gridLines.Add((new Vec2(ln.StartPoint.X + sh.X, ln.StartPoint.Y + sh.Y),
+                                   new Vec2(ln.EndPoint.X + sh.X, ln.EndPoint.Y + sh.Y)));
+            }
         }
 
         private Vec2 NearestOrigin(Vec2 rep)
@@ -1038,19 +1095,13 @@ namespace CarsonCore
         }
 
         /// <summary>Grid lines the cut crosses, as (section-X, bubble label), read from the plan grid (AXIS
-        /// layer, no Carson XData). The label is the nearest grid bubble text to the line.</summary>
+        /// layer, no Carson XData) collected across all project files. The label is the nearest grid
+        /// bubble text to the line.</summary>
         private List<(double along, string label)> ScanGrid(Vec2 cutA, Vec2 cutB, Vec2 u)
         {
-            var texts = new List<(Vec2 pos, string s)>();
-            var lines = new List<(Vec2 a, Vec2 b)>();
-            foreach (Entity ent in Entities())
-            {
-                if (ent.Layer != GridBuilder.AxisLayer || WallXData.Marker(ent) != null) continue;
-                if (ent is DBText t) texts.Add((new Vec2(t.Position.X, t.Position.Y), t.TextString));
-                else if (ent is Line ln) lines.Add((new Vec2(ln.StartPoint.X, ln.StartPoint.Y), new Vec2(ln.EndPoint.X, ln.EndPoint.Y)));
-            }
+            List<(Vec2 pos, string s)> texts = gridTexts;
             var res = new List<(double, string)>();
-            foreach ((Vec2 a, Vec2 b) in lines)
+            foreach ((Vec2 a, Vec2 b) in gridLines)
             {
                 // Intersect with the CUT as an infinite line and the grid line extended a little: an
                 // ELEVATION's view line sits OUTSIDE the plan, just past where the grid lines end, so a
@@ -1148,11 +1199,12 @@ namespace CarsonCore
         }
 
         /// <summary>Name labels in the cut rooms: for each room the cut passes through, place its name at the
-        /// mid of the cut span, centred in each storey. Read from the room model (never invented).</summary>
+        /// mid of the cut span, centred in each storey. Read from the collected room model (never
+        /// invented; spans every project file).</summary>
         private void DrawRoomLabels(List<Level> levels, SectionView view, Vec2 u, double len, double th)
         {
             Vec2 cutA = V(view.CutA), cutB = V(view.CutB);
-            foreach (RoomRecord room in RoomStore.LoadAll(tr, db))
+            foreach (RoomRecord room in rooms)
             {
                 if (room.Boundary == null || room.Boundary.Count < 3) continue;
                 var xs = new List<double>();
@@ -1521,11 +1573,21 @@ namespace CarsonCore
 
         // ---- model queries ----
 
-        private IEnumerable<Entity> Entities()
+        private static IEnumerable<Entity> Entities(Transaction t, Database d)
         {
-            foreach (ObjectId oid in ms)
-                if (tr.GetObject(oid, OpenMode.ForRead) is Entity ent)
+            var bt = (BlockTable)t.GetObject(d.BlockTableId, OpenMode.ForRead);
+            var rec = (BlockTableRecord)t.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+            foreach (ObjectId oid in rec)
+                if (t.GetObject(oid, OpenMode.ForRead) is Entity ent)
                     yield return ent;
+        }
+
+        private static List<Point3d> Shifted(List<Point3d> pts, Vector3d off)
+        {
+            if (off.Length < 1e-9) return pts;
+            var res = new List<Point3d>(pts.Count);
+            foreach (Point3d p in pts) res.Add(p + off);
+            return res;
         }
 
         private Vec2 ExtentsCenter(Entity ent)
