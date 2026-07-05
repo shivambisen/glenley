@@ -255,14 +255,19 @@ namespace CarsonCore
             if (n == 0) return;
             for (int i = 0; i < n; i++) len[i] = cl[i].DistanceTo(cl[i + 1]);
 
-            // A flight is long AND runs along the main flight axis; a run perpendicular to it is the
-            // connecting run (kept as a landing so it becomes the turn's level change, not a flight).
+            // A flight is a run ALONG the main flight axis that is long enough to carry treads; a run
+            // PERPENDICULAR to that axis is the connecting run (kept as a landing so it becomes the turn's
+            // level change, not a flight). The length gate is GOING-based (≈1.5 treads), NOT width-based:
+            // a short first/last flight — e.g. a 4-tread run narrower than 1.5× the stair width — must
+            // still read as a flight, or the section draws a flat landing where the plan clearly steps
+            // (the "missing initial steps"). Perpendicular connectors are already excluded by the
+            // along-axis test, so a lower gate never turns a turn/connector into a flight.
             bool[] along = SegmentsAlongAxis(cl);
-            double landThresh = 1.5 * Math.Max(width, 1.0);
+            double landThresh = Math.Max(going * 1.5, 300.0);
             int fc = 0;
             for (int i = 0; i < n; i++)
             {
-                isFlight[i] = len[i] > landThresh && along[i];   // long AND along the flight axis
+                isFlight[i] = len[i] > landThresh && along[i];   // along the flight axis AND ≥ ~1.5 treads
                 if (isFlight[i]) fc++;
             }
             if (fc == 0) // nothing long-and-parallel: treat the longest as the single flight
@@ -316,11 +321,15 @@ namespace CarsonCore
                     runs.Add(new StairRun { Landing = true, Length = Math.Max(width, 600) }); // reserved landing at a bare turn
             }
 
-            // Make each flight show EXACTLY the steps the plan draws: count treads per flight with the
-            // same walk the plan uses (TreadPositions — a tread every `going`, skipped in the landing
-            // zones), and use those counts verbatim. This replaces the length/round estimate, which
-            // over-counted the landing zone and drifted from the plan (e.g. 10/6 read as 9/7). Whatever
-            // the flights then leave versus the design total becomes the turn's split steps below.
+            // Give each flight its plan tread count PLUS the closing riser (risers = treads + 1). A flight
+            // of R risers draws R-1 treads: you step over R-1 treads and the R-th (top) riser lands on the
+            // landing/floor with no tread of its own. Counting treads AS risers therefore dropped one riser
+            // per flight — most visibly the BOTTOM-MOST step at the ground — and the whole shortfall was
+            // then dumped onto the longest flight (AddToLongestFlight below), shifting the stack and
+            // misaligning every step. The tread count itself is measured with the SAME walk the plan uses
+            // (TreadPositions — a tread every `going`, skipped in the landing zones), so risers = treads + 1
+            // makes the section show exactly the plan's treads AND reach the correct landing height, and the
+            // totals reconcile to ~0 for every configuration (straight, dog-leg, split-landing switchback).
             List<int> treadCounts = FlightTreadCounts(centerline, going, width, Math.Max(1, totalRisers - 1));
             int flightRuns = 0;
             foreach (StairRun r in runs) if (!r.Landing) flightRuns++;
@@ -328,7 +337,7 @@ namespace CarsonCore
             {
                 int fi = 0;
                 foreach (StairRun r in runs)
-                    if (!r.Landing) r.Risers = Math.Max(1, treadCounts[fi++]);
+                    if (!r.Landing) r.Risers = Math.Max(1, treadCounts[fi++] + 1);
             }
 
             // Carry each FLIGHT's travel direction from the plan: its sign along the main flight axis
@@ -357,14 +366,19 @@ namespace CarsonCore
             StairRun connector = connectorTreads > 0 ? (InteriorSplitLanding(runs) ?? InteriorLanding(runs)) : null;
             if (connector != null)
             {
-                connector.Steps = connectorTreads;             // mid steps = exactly what the plan draws
-                // Reconcile to the design height by nudging ONLY the remainder (typically the single top
-                // riser that lands on the floor with no plan tread) onto the longest flight — the
-                // connector stays true to the plan.
-                int drawn = 0;
-                foreach (StairRun r in runs) drawn += r.Rise;
-                int extra = totalRisers - drawn;
-                if (extra != 0) AddToLongestFlight(runs, extra);
+                // Each flight already carries its plan step count (risers = treads + 1). The CONNECTOR —
+                // the perpendicular mid run, whose exact step count is inherently ambiguous in plan —
+                // absorbs whatever remains, so the risers stack CONTINUOUSLY and total EXACTLY totalRisers
+                // (ground → landing → terrace: floor-to-floor / riser). This is the crux of the alignment
+                // fix: the OLD code pinned the connector to its plan treads and pushed the leftover riser
+                // onto the LONGEST FLIGHT — that stray riser lengthened one flight, dropped the matching
+                // step off the other, and shifted the whole stack. Absorbing it on the connector keeps
+                // BOTH flights exactly as the plan draws them and the stack perfectly continuous.
+                int flightSum = 0;
+                foreach (StairRun r in runs) if (!r.Landing) flightSum += r.Risers;
+                int c = totalRisers - flightSum;
+                if (c < 1) { AddToLongestFlight(runs, c - 1); c = 1; }   // flights overshot: trim, keep ≥1 step
+                connector.Steps = c;
             }
             else
             {
@@ -387,6 +401,18 @@ namespace CarsonCore
                     AddToLongestFlight(runs, extra);
                 }
             }
+
+            // Drop a leading / trailing FLAT landing (a landing with no steps at the very start or end).
+            // It sits at floor level — the entry/approach — and is already represented by the section's
+            // floor slab; keeping it would put a flat platform under the first riser so the stair would not
+            // read as stepping straight from the ground (the "missing bottom step"). It carries 0 risers,
+            // so removing it never changes the total. A landing WITH steps, or any landing BETWEEN flights
+            // (the real turn), is always kept.
+            while (runs.Count > 1 && runs[0].Landing && runs[0].Steps == 0)
+                runs.RemoveAt(0);
+            while (runs.Count > 1 && runs[runs.Count - 1].Landing && runs[runs.Count - 1].Steps == 0)
+                runs.RemoveAt(runs.Count - 1);
+
             return runs;
         }
 
@@ -534,6 +560,9 @@ namespace CarsonCore
 
         /// <summary>Finish thickness drawn as the second (top) line over the concrete steps.</summary>
         private const double FinishThickness = 40.0;
+
+        /// <summary>Handrail height above the nosing line in the projected section's railing.</summary>
+        private const double RailHeight = 900.0;
 
         /// <summary>One concrete slab of the section, as a SINGLE closed boundary polygon. The renderer
         /// draws it as one closed polyline and (when <see cref="Cut"/>) hangs an associative concrete hatch
@@ -747,6 +776,231 @@ namespace CarsonCore
                 foreach (Point3d p in b.Pts) { minX = Math.Min(minX, p.X); maxX = Math.Max(maxX, p.X); }
             res.MinX = minX;
             res.MaxX = maxX;
+            return res;
+        }
+
+        /// <summary>
+        /// TRUE direction-aware projected stair section (used by CCSECTION). The stair is read straight
+        /// from its plan path with SIMPLE math — no main-axis classification, no folding:
+        ///   1. COUNT: the same walk the plan draws (a tread every <paramref name="going"/>, skipped in the
+        ///      landing zones) gives each path segment its tread count; consecutive treads on one segment
+        ///      are one FLIGHT, the zones between are LANDINGS. Total risers = (N−1 treads) + the closing
+        ///      riser onto the top floor, so the stack always reconciles to the design count and every
+        ///      landing height IS the accumulated risers below it.
+        ///   2. RENDER BY VIEW DIRECTION: a flight running ALONG the cut shows as the familiar stepped
+        ///      side profile; a flight PERPENDICULAR to the cut (toward/away from the viewer) shows END-ON
+        ///      — a band the stair's width with its risers stacked as horizontal lines; a landing is a flat
+        ///      slab across its projected span.
+        ///   3. POSITION: every element's X comes from PROJECTING its actual plan geometry onto the cut
+        ///      (<paramref name="along"/>), so the section sits exactly under the plan with no anchor
+        ///      fix-ups, whatever directions the stair takes.
+        /// A flight is CUT (hatched) when the plane physically passes through its body — its centre lies
+        /// within half the stair width of the plane (<paramref name="depth"/> = signed perpendicular
+        /// distance to the plane) — so hatching is correct for EVERY cut position and direction, forward
+        /// or reversed. <paramref name="front"/> says whether a world point is on the visible side
+        /// (solid) or behind the plane (dashed).
+        /// </summary>
+        public static FoldedResult Projected(IList<Point3d> cl, double riser, double going, double width,
+                                             int totalRisers, Func<Point3d, double> along,
+                                             Func<Point3d, bool> front, Func<Point3d, double> depth,
+                                             bool rail)
+        {
+            var res = new FoldedResult();
+            if (cl == null || cl.Count < 2 || going <= 1e-9 || riser <= 1e-9)
+                return res;
+            double slabT = Math.Max(riser * 1.5, 150.0);
+            double half = width / 2.0, fl = Math.Max(going, 400.0);
+            double[] vd = CumulativeVertexDist(cl);
+            double total = vd[vd.Length - 1];
+            int maxTreads = Math.Max(1, totalRisers - 1);
+
+            Point3d W(double d)
+            {
+                WallBuilder.PointAtDist(cl, Math.Max(0.0, Math.Min(total, d)), out Point3d p, out _);
+                return p;
+            }
+
+            // 1) COUNT — the plan walk: ordered treads with the segment each sits on.
+            var treads = new List<(double d, int seg)>();
+            for (int i = 1; treads.Count < maxTreads; i++)
+            {
+                double d = i * going;
+                if (d > total + 1e-6) break;
+                if (InLanding(d, vd, half)) continue;
+                treads.Add((d, SegmentOf(d, vd)));
+            }
+            // Consecutive treads on the SAME segment = one flight, in path order.
+            var flights = new List<(int seg, double d0, double d1, int t)>();
+            foreach ((double d, int seg) tr in treads)
+            {
+                if (flights.Count > 0 && flights[flights.Count - 1].seg == tr.seg)
+                { var f = flights[flights.Count - 1]; flights[flights.Count - 1] = (f.seg, f.d0, tr.d, f.t + 1); }
+                else flights.Add((tr.seg, tr.d, tr.d, 1));
+            }
+            if (flights.Count == 0)
+                return res;
+            // Reconcile: if the plan couldn't fit all N−1 treads, the remainder extends the longest flight.
+            int placedT = 0;
+            foreach ((int seg, double d0, double d1, int t) f in flights) placedT += f.t;
+            int rem = maxTreads - placedT;
+            if (rem != 0)
+            {
+                int big = 0;
+                for (int i = 1; i < flights.Count; i++) if (flights[i].t > flights[big].t) big = i;
+                var fb = flights[big];
+                flights[big] = (fb.seg, fb.d0, fb.d1, Math.Max(1, fb.t + rem));
+            }
+
+            // 2) + 3) STACK & RENDER — risers accumulate continuously; X is projected from the plan.
+            double z = 0;
+            var cutFlags = new bool[flights.Count];
+            bool prevEndOn = false;   // was the previous flight drawn end-on (a mid band)?
+            double prevEndX = 0, prevB0 = 0, prevB1 = 0;   // where the previous flight's render ends
+            for (int fi = 0; fi < flights.Count; fi++)
+            {
+                (int seg, double d0, double d1, int t) = flights[fi];
+                bool last = fi == flights.Count - 1;
+                int risers = t + (last ? 1 : 0);          // the closing riser lands on the top floor
+                // Nosing convention: the plan draws its tread LINES at d0..d1 (one every `going`); each
+                // riser face in the section lands EXACTLY on its projected plan line, and the tread
+                // surface runs one going forward of the nosing — so every step sits precisely over the
+                // plan and the landings/mid band inherit the same alignment.
+                double xa = along(W(d0)), xb = along(W(d1));
+                double pa = along(W(Math.Max(0.0, d0 - going * 0.5)));
+                double pb = along(W(Math.Min(total, d1 + going * 0.5)));
+                bool parallel = Math.Abs(pb - pa) > 0.5 * (t * going);
+                // CUT when the plane passes through this flight's body (centre within half a width).
+                bool isCut = parallel && Math.Abs(depth(W((d0 + d1) * 0.5))) <= half + 1.0;
+                cutFlags[fi] = isCut;
+                bool vis = front(W((d0 + d1) * 0.5));
+
+                // The mid (end-on) flight's band footprint — precomputed so the landing at its FOOT can
+                // take EXACTLY this span (landing length = the mid flight's width), per drawing convention.
+                double b0 = 0, b1 = 0;
+                if (!parallel)
+                {
+                    double xc = along(W((d0 + d1 + going) * 0.5));   // centre of the run's true plan extent
+                    b0 = xc - half; b1 = xc + half;
+                }
+
+                // LANDING between the previous flight and this one — flat, at the accumulated height,
+                // spanning from where the previous flight actually ENDS to where this one STARTS, so
+                // flights and landings always CONNECT with no gaps.
+                if (fi > 0)
+                {
+                    double lo = 0, hi = -1; bool lHatch = false;
+                    if (prevEndOn)
+                    {
+                        // The band's top slab IS the landing over its own width; draw only the part that
+                        // reaches out to THIS flight's start (outside the band → no line across the steps).
+                        double sx = parallel ? xa : b0;
+                        if (sx < prevB0) { lo = sx; hi = prevB0; }
+                        else if (sx > prevB1) { lo = prevB1; hi = sx; }
+                        lHatch = isCut;
+                    }
+                    else if (!parallel)
+                    {
+                        // Foot of the mid flight: the band width, stretched to meet the lower flight's end.
+                        lo = Math.Min(b0, prevEndX); hi = Math.Max(b1, prevEndX);
+                        lHatch = cutFlags[fi - 1];
+                    }
+                    else
+                    {
+                        // Between two profile flights: previous rendered end → this flight's first nosing.
+                        lo = Math.Min(prevEndX, xa); hi = Math.Max(prevEndX, xa);
+                        if (hi - lo < half) { double c = (lo + hi) * 0.5; lo = c - half; hi = c + half; }
+                        lHatch = cutFlags[fi - 1] || isCut;
+                    }
+                    if (hi - lo > 1)
+                    {
+                        AddLandingSlab(res, lo, hi, z, slabT, hatch: lHatch, solid: lHatch || vis);
+                        if (rail && (lHatch || vis))
+                            res.DetailSegs.Add(new StairSeg(new Point3d(lo, z + RailHeight, 0),
+                                                            new Point3d(hi, z + RailHeight, 0)));
+                        res.Trace.Add($"Landing [{lo:0},{hi:0}] @z={z:0}");
+                    }
+                }
+
+                if (parallel)
+                {
+                    // SIDE PROFILE — the flight runs along the cut; nosings at d0..d1 project to the plan's
+                    // tread lines, so the uniform step is (xb−xa)/(t−1) between them.
+                    double step = t > 1 ? (xb - xa) / (t - 1) : (pb >= pa ? going : -going);
+                    double x = xa, zStart = z;
+                    var top = new List<Point3d> { new Point3d(x, z, 0) };
+                    for (int r = 1; r <= risers; r++)
+                    {
+                        z += riser;
+                        top.Add(new Point3d(x, z, 0));
+                        if (r <= t) { x += step; top.Add(new Point3d(x, z, 0)); }
+                    }
+                    var loop = new List<Point3d>(top)
+                    {
+                        new Point3d(x, z - slabT, 0),
+                        new Point3d(top[0].X, top[0].Y - slabT, 0),
+                    };
+                    res.Boundaries.Add(new StairBoundary(loop, solid: isCut || vis, hatch: isCut, "Flight"));
+                    res.FlightCount++;
+                    res.Trace.Add($"Flight seg{seg} {t}t/{risers}r profile x[{xa:0}->{x:0}] z->{z:0} cut={isCut}");
+                    if (isCut)
+                    {
+                        int sgn = step >= 0 ? 1 : -1;
+                        var off = new List<Point3d>();
+                        foreach (Point3d p in top)
+                            off.Add(new Point3d(p.X - sgn * FinishThickness, p.Y + FinishThickness, 0));
+                        for (int i = 0; i < off.Count - 1; i++) res.FinishSegs.Add(new StairSeg(off[i], off[i + 1]));
+                        res.FinishSegs.Add(new StairSeg(top[0], off[0]));
+                        res.FinishSegs.Add(new StairSeg(top[top.Count - 1], off[off.Count - 1]));
+                    }
+                    if (fi == 0) AddFloorSlab(res, top[0], step >= 0 ? -1 : 1, fl, slabT, isCut, vis);
+                    if (last) AddFloorSlab(res, new Point3d(x, z, 0), step >= 0 ? 1 : -1, fl, slabT, isCut, vis);
+
+                    // RAILING over the flight (visible flights only): post at each end + the sloped
+                    // handrail parallel to the nosing line, RailHeight above it.
+                    if (rail && (isCut || vis))
+                    {
+                        res.DetailSegs.Add(new StairSeg(new Point3d(xa, zStart, 0), new Point3d(xa, zStart + RailHeight, 0)));
+                        res.DetailSegs.Add(new StairSeg(new Point3d(xa, zStart + RailHeight, 0), new Point3d(x, z + RailHeight, 0)));
+                        res.DetailSegs.Add(new StairSeg(new Point3d(x, z, 0), new Point3d(x, z + RailHeight, 0)));
+                    }
+                    prevEndX = x;
+                }
+                else
+                {
+                    // FRONT VIEW — the flight runs toward/away from the viewer: a band the stair's width
+                    // (the width is parallel to the cut) with the risers stacked as horizontal lines. The
+                    // band rises the FULL height: its top slab-depth IS the landing above (merged — no
+                    // separate slab, no landing bottom line across the band).
+                    double zTop = z + risers * riser;
+                    double zCap = last ? zTop : zTop - slabT;   // stacked lines stop below the landing mass
+                    res.Boundaries.Add(new StairBoundary(new[]
+                    {
+                        new Point3d(b0, z, 0), new Point3d(b1, z, 0),
+                        new Point3d(b1, zTop, 0), new Point3d(b0, zTop, 0),
+                    }, solid: vis, hatch: false, "Connector"));
+                    res.FlightCount++;
+                    res.Trace.Add($"Flight seg{seg} {t}t/{risers}r end-on x[{b0:0},{b1:0}] z->{zTop:0}");
+                    if (vis)
+                        for (int i = 1; i < risers; i++)
+                        {
+                            double ly = z + i * riser;
+                            if (ly < zCap - 1)
+                                res.DetailSegs.Add(new StairSeg(new Point3d(b0, ly, 0), new Point3d(b1, ly, 0)));
+                        }
+                    z = zTop;
+                    if (fi == 0) AddFloorSlab(res, new Point3d(b0, 0, 0), -1, fl, slabT, false, vis);
+                    if (last) AddFloorSlab(res, new Point3d(b1, z, 0), 1, fl, slabT, false, vis);
+                    prevB0 = b0; prevB1 = b1; prevEndX = b1;
+                }
+
+                prevEndOn = !parallel;
+            }
+
+            res.TotalRise = z;
+            double minX = double.MaxValue, maxX = double.MinValue;
+            foreach (StairBoundary b in res.Boundaries)
+                foreach (Point3d p in b.Pts) { if (p.X < minX) minX = p.X; if (p.X > maxX) maxX = p.X; }
+            res.MinX = minX; res.MaxX = maxX;
             return res;
         }
 

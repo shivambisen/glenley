@@ -209,16 +209,9 @@ namespace CarsonCore
                 if (!seenStair.Add($"{sgid:N}|{cc.X:0}|{cc.Y:0}")) continue;
                 stairs.Add((inst, NearestOrigin(cc)));
             }
-            Log($"[sec] stairs: {stairBlocks} block(s) — {selfDesc} self-describing, {fromRec} from record, "
-              + $"{stairNoData} with no data; {stairs.Count} instance(s) to draw");
             if (stairNoData > 0)
-                Log($"[sec]   {stairNoData} stair block(s) carry neither XData params nor a NOD record "
+                Log($"[sec] {stairNoData} stair block(s) carry neither XData params nor a NOD record "
                   + "(pasted via clipboard before the fix) — redraw them once with CCSTAIR.");
-            foreach ((StairRecord s, Vec2 origin) in stairs)
-            {
-                Vec2 c = Centroid(s.Path);
-                Log($"[sec]   inst {s.Id.ToString("N").Substring(0, 8)} center=({c.X:0},{c.Y:0}) origin=({origin.X:0},{origin.Y:0}) pathPts={s.Path.Count} risers={s.Risers}");
-            }
             rooms = RoomStore.LoadAll(tr, db);   // to detect a mumty (room above the stair)
 
             // Which level marks are real: a level carries a beam if a beam object sits on it; a parapet
@@ -449,58 +442,32 @@ namespace CarsonCore
                 Level home = levels.Where(l => Belongs(origin, l)).OrderBy(l => l.FFL).FirstOrDefault()
                              ?? levels.OrderBy(l => l.FFL).First();
                 var pl = new Plane { A = fA + V(home.PlanOrigin), U = u, N = u.Perp, Len = len };
-                Vec2 cutA = pl.A, cutB = pl.A + pl.U * pl.Len;
 
-                // Insertion X comes from where the section line meets the stair (centerline crossing, or —
-                // for a cut running along the flights — the flight footprint the plane overlaps most).
+                // CUT when the section line meets the stair (centerline crossing, or — for a cut running
+                // along the flights — the flight footprint the plane overlaps); otherwise a beyond
+                // elevation when the stair is in front of the plane and inside the view.
                 List<Point3d> cl = StairPath.Centerline(s.Path, s.Width, s.Side);
-                bool hit = StairCut(cl, pl, s.Width, out int segHit, out double along0);
-
-                string sid = s.Id.ToString("N").Substring(0, 8);
-                Log($"[sec] draw stair {sid}: home L{home.Index} FFL={home.FFL:0} clPts={cl.Count} "
-                  + $"segHit={segHit} hit={hit} cut=({cutA.X:0},{cutA.Y:0})->({cutB.X:0},{cutB.Y:0})");
-
+                StairCut(cl, pl, s.Width, out int segHit, out double _);
                 double amin = cl.Min(p => pl.Along(V(p))), amax = cl.Max(p => pl.Along(V(p)));
-                Log($"[sec]   footprint along cut: [{amin:0},{amax:0}] len={amax - amin:0} "
-                  + $"cl0Along={pl.Along(V(cl[0])):0} clNAlong={pl.Along(V(cl[cl.Count - 1])):0}");
 
                 if (segHit >= 0)
-                {
-                    int nseg = cl.Count - 1;
-                    int cutFlight = segHit < nseg / 2.0 ? 1 : -1;
-                    Vec2 beyondRep = cutFlight == -1 ? V(cl[0]) : V(cl[cl.Count - 1]);
-                    StairPath.SectionDir sdir = Front(pl, beyondRep) ? StairPath.SectionDir.Toward : StairPath.SectionDir.Against;
-                    Log($"[sec]   -> CUT flight={cutFlight} anchor(amin)={amin:0}");
-                    // Anchor the developed stair's left edge to the stair's left edge along the cut.
-                    DrawStair(s, amin, home.FFL, home.Index, cutFlight, sdir, beyond: false);
-                }
-                else if (Front(pl, Centroid(s.Path)))
-                {
-                    Log($"[sec]   -> not cut; BEYOND draw={(amax >= 0 && amin <= pl.Len)}");
-                    if (amax >= 0 && amin <= pl.Len)
-                        DrawStair(s, amin, home.FFL, home.Index, 0, StairPath.SectionDir.Toward, beyond: true);
-                }
-                else
-                {
-                    Log($"[sec]   -> SKIPPED (not cut, and centroid is behind the plane / not in front)");
-                }
+                    DrawStair(s, pl, home.FFL, home.Index, beyond: false);
+                else if (Front(pl, Centroid(s.Path)) && amax >= 0 && amin <= pl.Len)
+                    DrawStair(s, pl, home.FFL, home.Index, beyond: true);
             }
         }
 
-        private void DrawStair(StairRecord s, double anchorAlong, double ffl, int homeLevel, int cutFlight, StairPath.SectionDir dir, bool beyond)
+        /// <summary>Direction-aware PROJECTED stair section: counts per plan segment, risers stacked
+        /// continuously, each flight rendered by its direction relative to the cut (side profile when
+        /// parallel, front-view band when perpendicular), positions projected straight from the plan —
+        /// so the section always sits exactly where the plan says, whatever directions the stair takes.</summary>
+        private void DrawStair(StairRecord s, Plane pl, double ffl, int homeLevel, bool beyond)
         {
             List<Point3d> cl = StairPath.Centerline(s.Path, s.Width, s.Side);
-            List<StairPath.StairRun> runs = StairPath.Runs(cl, s.Risers, s.Going, s.Width);
-            StairPath.FoldedResult sec = StairPath.Folded(Point3d.Origin, s.Riser, s.Going, s.Width, runs, cutFlight, dir);
-            // Faithful developed section: anchor the developed LEFT edge (sec.MinX) to anchorAlong — the
-            // stair's true left edge along the cut — so the section lines up horizontally under the plan
-            // stair, instead of being pinned at the cut-crossing point.
-            double along0 = anchorAlong - sec.MinX;
-            Log($"[sec.stair] anchor={anchorAlong:0} devX=[{sec.MinX:0},{sec.MaxX:0}] devLen={sec.MaxX - sec.MinX:0} along0={along0:0} runs={runs.Count}");
-            foreach (StairPath.StairRun r in runs)
-                Log($"[sec.stair]   {(r.Landing ? (r.Steps > 0 ? "SplitTurn" : "Landing") : "Flight")} "
-                  + $"risers={r.Risers} steps={r.Steps} len={r.Length:0} len2={r.Length2:0} dir={r.Dir}");
-            DrawFolded(sec, along0, ffl, Math.Max(s.Going * 0.12, 12.0), beyond, homeLevel, s.Width);
+            StairPath.FoldedResult sec = StairPath.Projected(cl, s.Riser, s.Going, s.Width, s.Risers,
+                p => pl.Along(V(p)), p => Front(pl, V(p)), p => pl.Depth(V(p)),
+                rail: s.Rail != (int)RailMode.None);
+            DrawFolded(sec, 0.0, ffl, Math.Max(s.Going * 0.12, 12.0), beyond, homeLevel, s.Width);
         }
 
         /// <summary>Insert a stair <see cref="StairPath.FoldedResult"/> at (along0, ffl) — ONE consistent
@@ -738,15 +705,13 @@ namespace CarsonCore
 
                 var pl = new Plane { A = fA + V(home.PlanOrigin), U = u, N = u.Perp, Len = len };
                 List<Point3d> cl = StairPath.Centerline(s.Path, s.Width, s.Side);
-                if (!StairCut(cl, pl, s.Width, out int segHit, out double along0))
+                if (!StairCut(cl, pl, s.Width, out int _, out double _))
                     continue;   // the cut doesn't meet this stair
 
-                int nseg = cl.Count - 1;
-                int cutFlight = segHit < nseg / 2.0 ? 1 : -1;
-                Vec2 beyondRep = cutFlight == -1 ? V(cl[0]) : V(cl[cl.Count - 1]);
-                StairPath.SectionDir dir = Front(pl, beyondRep) ? StairPath.SectionDir.Toward : StairPath.SectionDir.Against;
-                List<StairPath.StairRun> runs = StairPath.Runs(cl, s.Risers, s.Going, s.Width);
-                StairPath.FoldedResult sec = StairPath.Folded(Point3d.Origin, s.Riser, s.Going, s.Width, runs, cutFlight, dir);
+                // The SAME projected geometry the renderer draws, so the opening lines up with the stair.
+                // (rail: false — the railing is overlay linework and never widens the stairwell void.)
+                StairPath.FoldedResult sec = StairPath.Projected(cl, s.Riser, s.Going, s.Width, s.Risers,
+                    p => pl.Along(V(p)), p => Front(pl, V(p)), p => pl.Depth(V(p)), rail: false);
 
                 // Cut the ceiling only where the stair is within StairHeadroom of it.
                 double threshold = (home.FFL + home.Height) - StairHeadroom;
@@ -755,7 +720,7 @@ namespace CarsonCore
                     foreach (Point3d p in b.Pts)
                     {
                         if (home.FFL + p.Y <= threshold) continue;   // enough headroom here → slab stays
-                        double aw = along0 + p.X;
+                        double aw = p.X;   // projected coords are already section-along
                         if (aw < lo) lo = aw; if (aw > hi) hi = aw;
                     }
                 lo = Math.Max(lo, 0); hi = Math.Min(hi, len);
@@ -1304,6 +1269,13 @@ namespace CarsonCore
             Outline(frame, layer);
             if (win) Line(SP((a0 + a1) / 2, z0), SP((a0 + a1) / 2, z1), layer);
             else Line(SP(a0 + (a1 - a0) * 0.85, z0), SP(a0 + (a1 - a0) * 0.85, z1), layer);
+
+            // CHAJJA over the elevation opening: the projecting sunshade slab above the head, seen in
+            // elevation as a thin band extending a little past each jamb (windows and doors alike).
+            double cExt = 150.0, cThk = 75.0;
+            double c0 = Math.Max(0, a0 - cExt), c1 = Math.Min(len, a1 + cExt);
+            if (c1 - c0 > 1)
+                Outline(new[] { SP(c0, z1), SP(c1, z1), SP(c1, z1 + cThk), SP(c0, z1 + cThk) }, "S-SLAB");
         }
 
         // ---- primitives ----
