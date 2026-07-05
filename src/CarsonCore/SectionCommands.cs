@@ -78,7 +78,21 @@ namespace CarsonCore
                 SectionGenerator.Build(tr, db, view);
                 SectionStore.Save(tr, db, view);
             });
+            SectionReactor.Start();   // the view is LIVE from now on (12E)
             ed.WriteMessage($"\nSection generated across {levels.Count} level(s), reference level {refLevel}.");
+        }
+
+        /// <summary>Force-rebuild every stored section/elevation NOW (12E's manual override — the auto
+        /// reactor normally does this on idle whenever the model changes).</summary>
+        [CommandMethod("CCSECTIONUPDATE")]
+        public void CcSectionUpdate()
+        {
+            Editor ed = Doc.Editor;
+            SectionReactor.Start();
+            int n = SectionReactor.Regenerate(force: true);
+            ed.WriteMessage(n > 0
+                ? $"\n{n} section/elevation view(s) rebuilt."
+                : "\nNo section/elevation views stored — draw one with CCSECTION or CCELEVATION.");
         }
 
         /// <summary>CCELEVATION (12F): pick which FACE of the building to elevate; the view line is placed
@@ -176,6 +190,7 @@ namespace CarsonCore
                 SectionGenerator.Build(tr, db, view);
                 SectionStore.Save(tr, db, view);
             });
+            SectionReactor.Start();   // the view is LIVE from now on (12E)
             ed.WriteMessage($"\n{face} elevation generated across {levels.Count} level(s).");
         }
     }

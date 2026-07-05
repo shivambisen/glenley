@@ -29,6 +29,10 @@ namespace CarsonCore
             try { WallReactor.Start(); }
             catch { /* never let a reactor hiccup block load */ }
 
+            // Start the live-section engine (auto-regenerates stale sections/elevations on edit).
+            try { SectionReactor.Start(); }
+            catch { /* never let a reactor hiccup block load */ }
+
             // Right-click + double-click "Edit (type & size)" panel on Carson openings.
             try { SwapUi.Register(); }
             catch { }
@@ -36,6 +40,8 @@ namespace CarsonCore
 
         public void Terminate()
         {
+            try { SectionReactor.Stop(); }
+            catch { /* ignore */ }
             try { WallReactor.Stop(); }
             catch { /* ignore */ }
             try { SwapUi.Unregister(); }
