@@ -98,6 +98,10 @@ namespace CarsonCore
             try { RefEditFlow.Start(); }
             catch { }
 
+            // Building-index freshness: mark index entries dirty as objects change (Stage 15).
+            try { IndexTracker.Start(); }
+            catch { }
+
             // Right-click + double-click "Edit (type & size)" panel on Carson openings.
             try { SwapUi.Register(); }
             catch { }
@@ -105,6 +109,8 @@ namespace CarsonCore
 
         public void Terminate()
         {
+            try { IndexTracker.Stop(); }
+            catch { /* ignore */ }
             try { RefEditFlow.Stop(); }
             catch { /* ignore */ }
             try { ProjectWatcher.Stop(); }

@@ -61,7 +61,9 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCFURNISH` | **Auto-furnish a room.** Pick inside a room → (confirm/assign type) → the solver places the template's furniture so everything fits **inside** and nothing overlaps walls / columns / stairs / door-swings / other furniture; counters run along walls and kitchen/bath get a **floor tile hatch** (scale 100, ~70% transparent, islanded around every fixture so the grid never draws over the WC/basin/shower); TV/mirror are **wall-mounted**. Shows a faded **ghost preview** — `Next` cycles alternate arrangements, `Accept` commits, `Cancel`/Esc draws nothing — and reports anything that didn't fit. |
 | *(rooms auto-update)* | When a bounding wall moves, each room **re-traces its boundary** and the area/tag update (via the heal cycle). |
 | *(CCSWAP / double-click a component)* | Property editor with a **live plan preview** of the selected variant — switch between catalog variants (**learned preset ↔ procedural**) and edit **rotation** + **size %**; regenerated in place. |
-| `CCAGENT` | Open the **Carson AI chat palette** (WebView2, monochrome): streamed Claude chat with per-message **token/cache badges**, a **provider toggle** (Claude subscription ↔ billed API key) and a live **drawing summary** as context — it can answer "what's in this drawing". Chat only for now (Stage 14); tool execution lands in Stage 15. |
+| `CCAGENT` | Open the **Carson AI chat palette** (WebView2, monochrome): streamed Claude chat with per-message **token/cache badges**, a **provider toggle** (Claude subscription ↔ billed API key) and a live **drawing summary** as context — it can answer "what's in this drawing". Chat only for now (Stage 14); tool execution comes with the executor stage. |
+| `CCINDEX` | Build/refresh the **Building Index** over **all project files** (host + side-loaded floors/components): every CC object → `{handle, file, level, type, layer, room, bbox, params, provenance}` + a short description embedded **locally** for NL retrieval. `Update` (default) rescans only **stale** files (tracker-touched or changed on disk), `Rebuild` scans all, `Status` reports staleness. Persists to `<host>.ccindex.json`. |
+| `CCINDEXQ` | Query the index from the command line (the target finder's API): `level=1 type=stair`, `type=door room=kitchen`, `file=L2`, `top=10`, plus free words as a **semantic text query** over the descriptions. |
 
 ## Doors & windows (procedural types + swap)
 
@@ -286,6 +288,37 @@ Files: `src/CarsonCore/Ai/` — `LlmAuth.cs` (provider/auth/refresh), `LlmClient
 (embedded UI), `DrawingSummary.cs`, `MainThread.cs` (background→UI-thread marshal),
 `AgentCommands.cs` (CCAGENT).
 
+## Building index (Stage 15)
+
+Cursor's "codebase index" for the building (`ai-controller.md` §3) — the substrate the target
+finder (next stage) resolves against.
+
+- **Scanner** (`CCINDEX`): walks the host + every manifest floor/component DWG (side-loaded,
+  read-only, one entry per displayed xref instance in **host coordinates**) and reads each CC
+  object into an `IndexRecord`: handle, file, level (stored index for structs, nearest plan
+  origin otherwise), type + subtype (wall role / opening type / component family), layer,
+  containing room, bbox, compact params, and reserved `lspBlockId`/`lineRange` provenance fields.
+  Walls/columns/structs come from XData; openings/rooms/stairs/components/section-views from
+  their NOD records (entity handles matched back via markers).
+- **Semantic layer:** every record gets a short deterministic description ("exterior wall 230mm
+  thick, 4.2m long, level 1 (Level 1), file 2bhk-L1.dwg, in room Kitchen") embedded with a
+  **local feature-hash vector** (FNV-1a bag-of-words, 128-dim, L2-normalized — deterministic, no
+  network; it's retrieval, not design). `IndexFilter.Text` ranks by cosine.
+- **Freshness:** `IndexTracker` hooks every open document's `ObjectAppended/Modified/Erased` and
+  marks the touched file + handle dirty (Carson-marked entities only); edits that bypass open
+  documents (routed commands, auto-push, REFCLOSE) are caught by **file write-time stamps**
+  recorded at scan. `CCINDEX` Update rescans exactly the stale files and keeps the rest.
+- **Persistence:** `<host>.ccindex.json` in the project folder — reloaded lazily on first use
+  after reopen (`CCINDEX Status` shows what went stale while closed).
+- **Query API:** `BuildingIndex.Query(db, new IndexFilter { Level=4, Type="stair", Room=…,
+  Text=… })` — `CCINDEXQ` is its command-line face.
+
+Test: open the project host → `CCINDEX` Rebuild → per-type counts print. `CCINDEXQ` →
+`level=1 type=stair` → exactly the level-1 stair(s). Move a wall (or CCFURNISH a room) →
+`CCINDEX Status` shows the file stale with N object(s) touched → `CCINDEX` Update rescans just
+that file. Close + reopen AutoCAD → `CCINDEXQ` still answers (persisted index), `CCINDEX Status`
+reports any files edited while closed.
+
 ## Reactive walls
 
 The **centerline polyline is the editable master** (on the `CENTERLINE` layer, carrying
@@ -356,7 +389,10 @@ carson_2/
       ├─ chat.html             # embedded monochrome chat UI
       ├─ DrawingSummary.cs     # live "what's in this drawing" context block
       ├─ MainThread.cs         # background->AutoCAD-main-thread marshal
-      └─ AgentCommands.cs      # CCAGENT
+      ├─ AgentCommands.cs      # CCAGENT
+      ├─ BuildingIndex.cs      # Stage 15 — cross-file object index + local embeddings + query API
+      ├─ IndexTracker.cs       # Stage 15 — dirty-marking reactor (add/move/edit/delete)
+      └─ IndexCommands.cs      # Stage 15 — CCINDEX / CCINDEXQ
 ```
 
 ## Build
