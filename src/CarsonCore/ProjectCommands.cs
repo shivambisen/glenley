@@ -478,6 +478,224 @@ namespace CarsonCore
                 : $"\nCCSYNC: {issues} difference(s) — mode {mode}.");
         }
 
+        // ---- CCOPEN: jump into the floor file under a picked point ----
+
+        /// <summary>The project's answer to "edit this xref": pick inside a floor's xref in the host →
+        /// its source DWG opens in its own tab, where every CC command works normally (walls, doors,
+        /// windows, stairs…). CC commands cannot edit xref geometry in place — openings/stairs/rooms
+        /// keep their records in the floor FILE's dictionaries and the heal engine runs per-file — so
+        /// the file itself is where edits happen. With CCWATCH on, switching back to the host
+        /// auto-saves the floor, auto-reloads its xref and rebuilds the stale sections.</summary>
+        [CommandMethod("CCOPEN")]
+        public void CcOpen()
+        {
+            Editor ed = Doc.Editor;
+            List<Level> levels = Txn.Run((tr, db) => BuildingModel.Load(tr, db));
+            if (!levels.Any(l => !string.IsNullOrEmpty(l.SourceFile)))
+            {
+                ed.WriteMessage("\nNo file-bound floors here — add them with CCFLOOR.");
+                return;
+            }
+
+            PromptPointResult pp = ed.GetPoint("\nPick inside the floor plan to open: ");
+            if (pp.Status != PromptStatus.OK) return;
+            Point3d pick = pp.Value;
+
+            // The floor xref under the pick: the smallest xref extents containing it, else the
+            // nearest xref insertion (a still-empty floor has no extents to hit).
+            string chosen = null;
+            Txn.Run((tr, db) =>
+            {
+                var floorPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (Level l in levels)
+                    if (!string.IsNullOrEmpty(l.SourceFile))
+                    {
+                        string abs = ProjectModel.Resolve(db, l.SourceFile);
+                        if (abs != null) floorPaths.Add(abs);
+                    }
+
+                var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+                var msr = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+                string containHit = null, nearHit = null;
+                double bestArea = double.MaxValue, bestDist = double.MaxValue;
+                foreach (ObjectId oid in msr)
+                {
+                    if (!(tr.GetObject(oid, OpenMode.ForRead) is BlockReference br)) continue;
+                    if (!(tr.GetObject(br.BlockTableRecord, OpenMode.ForRead) is BlockTableRecord btr)
+                        || !btr.IsFromExternalReference) continue;
+                    string p = btr.PathName ?? "";
+                    if (!Path.IsPathRooted(p))
+                    {
+                        string dir = ProjectModel.ProjectDir(db);
+                        if (dir == null) continue;
+                        p = Path.Combine(dir, p);
+                    }
+                    string full;
+                    try { full = Path.GetFullPath(p); } catch { continue; }
+                    if (!floorPaths.Contains(full)) continue;
+
+                    try
+                    {
+                        Extents3d ex = br.GeometricExtents;
+                        if (pick.X >= ex.MinPoint.X && pick.X <= ex.MaxPoint.X
+                            && pick.Y >= ex.MinPoint.Y && pick.Y <= ex.MaxPoint.Y)
+                        {
+                            double area = (ex.MaxPoint.X - ex.MinPoint.X) * (ex.MaxPoint.Y - ex.MinPoint.Y);
+                            if (area < bestArea) { bestArea = area; containHit = full; }
+                        }
+                    }
+                    catch { }
+                    double dist = br.Position.DistanceTo(pick);
+                    if (dist < bestDist) { bestDist = dist; nearHit = full; }
+                }
+                chosen = containHit ?? nearHit;
+            });
+
+            if (chosen == null || !File.Exists(chosen))
+            {
+                ed.WriteMessage("\nNo floor xref found under/near the pick.");
+                return;
+            }
+
+            // Already open? Just activate its tab. Otherwise open it — DEFERRED to the next idle,
+            // because opening/switching documents needs the application context, not this command's.
+            foreach (Document d in Application.DocumentManager)
+            {
+                string dPath = null;
+                try { dPath = Path.GetFullPath(d.Database.Filename); } catch { }
+                if (string.Equals(dPath, chosen, StringComparison.OrdinalIgnoreCase))
+                {
+                    pendingActivate = d;
+                    Application.Idle += ActivateOnIdle;
+                    ed.WriteMessage($"\n{Path.GetFileName(chosen)} is already open — switching to it.");
+                    return;
+                }
+            }
+            pendingOpen = chosen;
+            Application.Idle += OpenOnIdle;
+            ed.WriteMessage($"\nOpening {Path.GetFileName(chosen)} — edit there with any CC command; " +
+                            "switching back to the host auto-saves and reloads (CCWATCH).");
+        }
+
+        private static string pendingOpen;
+        private static Document pendingActivate;
+
+        private static void OpenOnIdle(object sender, EventArgs e)
+        {
+            try { Application.Idle -= OpenOnIdle; } catch { }
+            string path = pendingOpen;
+            pendingOpen = null;
+            if (path == null) return;
+            try { Application.DocumentManager.Open(path, false); }
+            catch (System.Exception ex)
+            {
+                try
+                {
+                    Application.DocumentManager.MdiActiveDocument?.Editor
+                        .WriteMessage($"\n[project] open failed: {ex.Message}");
+                }
+                catch { }
+            }
+        }
+
+        private static void ActivateOnIdle(object sender, EventArgs e)
+        {
+            try { Application.Idle -= ActivateOnIdle; } catch { }
+            Document d = pendingActivate;
+            pendingActivate = null;
+            if (d == null) return;
+            try { Application.DocumentManager.MdiActiveDocument = d; } catch { }
+        }
+
+        // ---- CCXEDIT / CCDONE: grip-edit a floor xref IN the host, saved back to its file ----
+        // (CCEDIT was taken — it's the opening type/size editor in OpeningCommands.)
+
+        /// <summary>Command-line entry into the seamless in-place edit (see <see cref="RefEditFlow"/>;
+        /// DOUBLE-CLICKING the floor's plan does the same with no command at all). The floor is
+        /// checked out in place — normal tools + UNDO work on its geometry — and ESC / double-click
+        /// on empty space / CCDONE saves it back into the floor's DWG. For plain geometry edits; CC
+        /// commands (walls/doors/rooms/furnish) already route into the floor file by themselves and
+        /// are refused during the session.</summary>
+        [CommandMethod("CCXEDIT")]
+        public void CcXEdit()
+        {
+            Editor ed = Doc.Editor;
+            if (ProjectEdit.InRefEdit())
+            {
+                ed.WriteMessage("\nA reference edit session is already open — ESC or CCDONE saves it first.");
+                return;
+            }
+
+            var peo = new PromptEntityOptions("\nPick an object in the floor plan to edit in place: ");
+            PromptEntityResult per = ed.GetEntity(peo);
+            if (per.Status != PromptStatus.OK) return;
+
+            string abs = Txn.Run((tr, db) => RefEditFlow.ResolveXref(tr, db, per.ObjectId));
+            if (abs == null)
+            {
+                ed.WriteMessage("\nThat object lives in THIS drawing, not in an xref — edit it normally " +
+                                "(the watcher pushes it into the floor file underneath, if any).");
+                return;
+            }
+            RefEditFlow.Begin(abs, per.PickedPoint);   // runs on the next idle (application context)
+        }
+
+        /// <summary>Finish the in-place session: saves the edits back into the floor's DWG (REFCLOSE
+        /// Save, confirm alert auto-OK'd). ESC or double-click on empty space does the same. The
+        /// watcher then reloads the xref and rebuilds stale sections.</summary>
+        [CommandMethod("CCDONE")]
+        public void CcDone()
+        {
+            if (!ProjectEdit.InRefEdit())
+            {
+                Doc.Editor.WriteMessage("\nNo in-place edit session is open — double-click a floor plan " +
+                                        "(or CCXEDIT) to start one.");
+                return;
+            }
+            RefEditFlow.QueueClose();
+        }
+
+        // ---- CCPUSH: migrate host geometry drawn over floor xrefs into their floor files ----
+
+        /// <summary>Push every Carson entity drawn in THIS drawing on top of a floor's xref into that
+        /// floor's FILE (translated to file coordinates, opening/stair/room/component records carried,
+        /// healed there, saved) and erase the host copies — the xref reload then shows the identical
+        /// geometry living where it belongs. This also runs automatically after host commands while
+        /// CCWATCH is on; the command is the manual/explicit trigger.</summary>
+        [CommandMethod("CCPUSH")]
+        public void CcPush()
+        {
+            Editor ed = Doc.Editor;
+            ProjectManifest m = Txn.Run((tr, db) => ProjectModel.Load(tr, db));
+            if (m == null) { ed.WriteMessage("\nNo project here — run CCPROJECT first."); return; }
+            int n = ProjectPush.PushAll(Doc);
+            ed.WriteMessage(n > 0
+                ? $"\nCCPUSH: {n} entity(ies) migrated into their floor files (records carried, files saved)."
+                : "\nCCPUSH: nothing to push — no Carson geometry sits over a floor xref.");
+        }
+
+        // ---- CCWATCH: toggle the project automation ----
+
+        /// <summary>The Stage-13 automation switch: auto-save a modified floor/component tab when you
+        /// switch away from it, auto-reload the host's xrefs when a project file changes on disk, and
+        /// auto-regenerate the sections that went stale. On by default; Off returns to the manual
+        /// save + XREF-Reload workflow.</summary>
+        [CommandMethod("CCWATCH")]
+        public void CcWatch()
+        {
+            Editor ed = Doc.Editor;
+            var ko = new PromptKeywordOptions("\nProject automation [On/Off/Status] <Status>: ");
+            ko.Keywords.Add("On"); ko.Keywords.Add("Off"); ko.Keywords.Add("Status");
+            ko.Keywords.Default = "Status"; ko.AllowNone = true;
+            PromptResult kr = ed.GetKeywords(ko);
+            if (kr.Status != PromptStatus.OK && kr.Status != PromptStatus.None) return;
+            string mode = kr.Status == PromptStatus.OK ? kr.StringResult : "Status";
+
+            if (mode == "On") ProjectWatcher.SetEnabled(true);
+            else if (mode == "Off") ProjectWatcher.SetEnabled(false);
+            ProjectWatcher.Report(ed);
+        }
+
         // ---- helpers ----
 
         private static void Print(Editor ed, ProjectManifest m)

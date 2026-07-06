@@ -48,12 +48,17 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCSLAB` | Draw a floor **slab** boundary at a level with thickness on `S-SLAB`. |
 | `CCPLINTH` / `CCPARAPET` | Slab-like **plinth/foundation** (`S-FNDN`) and **parapet/terrace** (`S-PARAPET`) bands, each with their own level + thickness/height. |
 | `CCSTRUCTINFO` | Read back a structural object: its marker, level (name + FFL), and derived levels (beam bottom / slab soffit / parapet top). |
-| `CCSECTION` | Pick a **cut line** in a reference plan + a placement point → generate a **combined full-height section** across all levels: walls/columns poché where cut, beams solid-black at slabs, slab/roof bands, stair stepped between FFLs, doors/windows at sill/head, plinth + earth hatch + parapet. Stored as a live `SectionView`. Reads across **all project files** (floor + component DWGs, Stage 13). |
+| `CCSECTION` | Pick a **cut line** in a reference plan + a placement point → generate a **combined full-height section** across all levels: walls/columns poché where cut, beams solid-black at slabs, slab/roof bands, stair stepped between FFLs, doors/windows at sill/head, plinth + earth hatch + parapet. **Intermediate floor slabs are synthesised on the envelope** (broken over the stairwell) for any level without a modeled `CCSLAB` — a modeled slab always wins (true edges/cantilevers) — and are **SUNK 200 under wet rooms** (toilet/bath the cut passes through, for floor traps/pipes). Every open terrace stair void gets a **mumty/stair tower** (walls + head slab, exit door on the topmost arriving stair's side). Stored as a live `SectionView`. Reads across **all project files** (floor + component DWGs, Stage 13). |
 | `CCPROJECT` | Create/open a **project**: the saved host DWG becomes the coordinator, and a **manifest** (`<host>.ccproj.json` in the project folder, mirrored in the NOD) records floors→files→levels and components→files. Re-running prints the project and refreshes both mirrors. |
 | `CCFLOOR` | Add a **floor file bound to a level**: level index (created with CCLEVEL-style defaults if new), floor DWG (created blank if missing — draw its plan around **(0,0)** in that file), and a placement point → the floor is **xref'd into the host** there, the level records its `SourceFile`, and the manifest is updated. |
 | `CCXCOMP` | Define a **shared component** (stair-core / lift-core / grid …) as its own DWG: select entities + a base point → WBLOCK'd out (wall-master **opening records carried over**), optionally erase the originals — then **attach it as an xref into the floor files** that use it (at each floor's plan origin). Recorded in the manifest with its `usedBy` levels. |
 | `CCSYNC` | Reconcile **manifest ↔ actual xrefs**: reports per floor/component `[OK] [MISSING] [MOVED] [EXTRA] [UNLISTED]`. `Adopt` = manifest ← drawing (record moved inserts, manually added/removed xrefs); `Restore` = drawing ← manifest (re-attach what's missing); `Report` = read-only. |
-| `CCFURNISH` | **Auto-furnish a room.** Pick inside a room → (confirm/assign type) → the solver places the template's furniture so everything fits **inside** and nothing overlaps walls / columns / stairs / door-swings / other furniture; counters run along walls and kitchen/bath get **floor tile hatch**; TV/mirror are **wall-mounted**. Shows a faded **ghost preview** — `Next` cycles alternate arrangements, `Accept` commits, `Cancel`/Esc draws nothing — and reports anything that didn't fit. |
+| `CCWATCH` | Toggle the **project automation** (on by default): switching away from a modified floor/component tab **auto-saves** it; a project file changed on disk **auto-reloads** the host's xref (a changed component reloads the floors using it); stale sections/elevations **auto-regenerate**. `Off` returns to manual save + XREF-Reload. |
+| `CCOPEN` | Pick inside a floor's **xref in the host** → its source DWG opens in its own tab, where every CC command works. With `CCWATCH` on, switching back auto-saves + reloads. |
+| *(double-click a floor plan)* | **Seamless in-place editing** — a floor xref behaves like a normal drawing: **double-click** anywhere on its plan → it is checked out in place silently (command-line REFEDIT driven with defaults, no dialog; the floor's open tab is saved+closed first since its lock is what breaks raw REFEDIT; the push/reload automation stands down for the session). Edit with normal tools — grips, MOVE, ERASE, STRETCH — **and UNDO works inside the session**. **ESC** (with nothing selected) or **double-click on empty space** → the session **saves back into the floor's DWG** (REFCLOSE Save, confirm alert auto-OK'd), the watcher reloads the xref and rebuilds stale sections. `CCXEDIT` / `CCDONE` are the command-line equivalents (`CCEDIT` is the opening editor). For plain geometry; CC commands are refused mid-session (they route into the floor file by themselves — see below). `XDBLCLKEDIT` is held at 0 while the plugin is loaded so AutoCAD's Reference Edit dialog never competes. |
+| *(xref-aware commands)* | `CCWALL` / `CCDOOR` / `CCWINDOW` / `CCROOM` / `CCAREA` / `CCROOMTYPE` / `CCFURNISH` issued **in the host** with picks over a floor's xref are **routed into the floor file**: picks translate to file coordinates, records + heal + furnishing solve happen against that file's database (the open tab's live db, or side-loaded), the file saves itself, and the watcher reloads the xref — the edit appears in the host without leaving it (CCFURNISH even ghost-previews at the xref position while solving in file coords). Moving/erasing *existing* floor geometry from the host goes through `CCEDIT`/`CCDONE` (or open the tab with `CCOPEN`). The automation stands down while a reference edit session holds the xref lock. |
+| `CCPUSH` | **Push-down**: any Carson geometry drawn in the host **on top of a floor's xref** (walls, openings, rooms, tile, fixtures, stairs, beams/slabs) is migrated **into that floor's file** — translated to file coordinates, its opening/stair/room/component records carried into the file's dictionaries, healed there, file saved, host copies erased; the xref reload shows it unchanged. Runs **automatically** after host commands while `CCWATCH` is on. Caveat: host-side UNDO after a push restores the host copies but can't un-save the floor file — re-pushing would duplicate; edit forward instead. |
+| `CCFURNISH` | **Auto-furnish a room.** Pick inside a room → (confirm/assign type) → the solver places the template's furniture so everything fits **inside** and nothing overlaps walls / columns / stairs / door-swings / other furniture; counters run along walls and kitchen/bath get a **floor tile hatch** (scale 100, ~70% transparent, islanded around every fixture so the grid never draws over the WC/basin/shower); TV/mirror are **wall-mounted**. Shows a faded **ghost preview** — `Next` cycles alternate arrangements, `Accept` commits, `Cancel`/Esc draws nothing — and reports anything that didn't fit. |
 | *(rooms auto-update)* | When a bounding wall moves, each room **re-traces its boundary** and the area/tag update (via the heal cycle). |
 | *(CCSWAP / double-click a component)* | Property editor with a **live plan preview** of the selected variant — switch between catalog variants (**learned preset ↔ procedural**) and edit **rotation** + **size %**; regenerated in place. |
 
@@ -216,8 +221,17 @@ beams/slabs, openings, stairs, rooms and the plan grid are all read this way, so
 the host sections geometry from **every** file. The section content hash also folds in the floor /
 component files' **write times**, so saving a floor file marks dependent sections stale.
 
-> The host reads the floor **files on disk** — after editing a floor DWG, **save it** (and
-> `XREF → Reload` in the host to refresh the display) before regenerating sections.
+**Automation (`ProjectWatcher`, toggled by `CCWATCH`).** The host reads the floor **files on
+disk**, so the whole edit loop is automated: switching away from a modified floor/component tab
+**auto-saves** it; a `FileSystemWatcher` on the project folder (plus a check on host activation)
+detects changed files and **auto-reloads** the matching xrefs (a changed component reloads the
+floor xrefs that use it — nested refs re-resolve with their parent); the 12E reactor then rebuilds
+the sections whose content hash went stale. Both reactors also **flush their queued work before any
+SAVE**, so a drawing no longer re-flags itself modified a second after `QSAVE` (previously the
+coalesced idle heal landed just behind the save).
+
+> With `CCWATCH Off`: save floor files manually and `XREF → Reload` in the host before
+> regenerating sections.
 
 ### Stage-13 test steps
 
@@ -301,7 +315,8 @@ carson_2/
    ├─ SectionGenerator.cs      # one cut -> stacked multi-floor section (12C)
    ├─ SectionCommands.cs       # CCSECTION / CCELEVATION / CCSECTIONUPDATE (12C/12E/12F)
    ├─ ProjectModel.cs          # manifest (JSON + NOD mirror) + xref/side-load seams + file-aware levels (13)
-   └─ ProjectCommands.cs       # CCPROJECT / CCFLOOR / CCXCOMP / CCSYNC (13)
+   ├─ ProjectCommands.cs       # CCPROJECT / CCFLOOR / CCXCOMP / CCSYNC / CCWATCH (13)
+   └─ ProjectWatcher.cs        # auto-save floor tabs + auto-reload changed xrefs + auto-regen (13)
 ```
 
 ## Build

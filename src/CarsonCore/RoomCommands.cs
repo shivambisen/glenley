@@ -52,9 +52,36 @@ namespace CarsonCore
                 HasTag = false,
             };
 
+            // Stage 13: a room traced over a floor XREF belongs to the floor FILE — its record and
+            // boundary are written there (shifted to file coordinates) so furnishing, schedules and
+            // sections all find it where the walls live. The watcher reloads the xref to show it.
+            ProjectEdit.FloorHit hit = null;
+            Txn.Run((tr, db) => hit = ProjectEdit.HitTest(tr, db, pp.Value));
+            if (hit != null)
+            {
+                rec.Seed = pp.Value - hit.Offset;
+                var fileB = new List<Point3d>(boundary.Count);
+                foreach (Point3d p in boundary) fileB.Add(p - hit.Offset);
+                bool ok = ProjectEdit.EditFloor(hit.AbsPath, (t, d) =>
+                {
+                    rec.Boundary = RoomBuilder.RectifyAtOpenings(t, d, fileB);
+                    rec.TagLoc = RoomGeometry.Centroid(rec.Boundary);
+                    rec.Doors = RoomBuilder.FindBoundaryDoors(t, d, rec.Boundary);
+                    RoomStore.Save(t, d, rec);
+                    RoomBuilder.Draw(t, d, rec);
+                });
+                ed.WriteMessage(ok
+                    ? $"\nRoom created in {hit.File}: {rec.Area / 1.0e6:0.00} m², {rec.Doors.Count} boundary " +
+                      "opening(s) — the xref reloads automatically. CCFURNISH/CCAREA find it right here."
+                    : $"\nRoom creation in {hit.File} failed.");
+                return;
+            }
+
             Txn.Run((tr, db) =>
             {
-                rec.Doors = RoomBuilder.FindBoundaryDoors(tr, db, boundary);
+                rec.Boundary = RoomBuilder.RectifyAtOpenings(tr, db, boundary);   // straighten door detours
+                rec.TagLoc = RoomGeometry.Centroid(rec.Boundary);
+                rec.Doors = RoomBuilder.FindBoundaryDoors(tr, db, rec.Boundary);
                 RoomStore.Save(tr, db, rec);
                 RoomBuilder.Draw(tr, db, rec);
             });
@@ -87,6 +114,26 @@ namespace CarsonCore
                 found = true;
             });
 
+            // Stage 13: the pick may be over a floor XREF whose room lives in the floor file.
+            if (!found && FindFloorRoom(pp.Value, out ProjectEdit.FloorHit fh, out Point3d filePick))
+            {
+                bool ok = ProjectEdit.EditFloor(fh.AbsPath, (t, d) =>
+                {
+                    RoomRecord hit = RoomStore.LoadAll(t, d).FirstOrDefault(r => RoomGeometry.Contains(r.Boundary, filePick));
+                    if (hit == null) throw new InvalidOperationException("room not found in the floor file");
+                    hit.HasTag = true;
+                    hit.TagLoc = RoomGeometry.Centroid(hit.Boundary);
+                    RoomStore.Save(t, d, hit);
+                    RoomBuilder.Draw(t, d, hit);
+                    area = hit.Area;
+                });
+                if (ok)
+                {
+                    ed.WriteMessage($"\nArea tag in {fh.File}: {area / 1.0e6:0.00} m² — the xref reloads automatically.");
+                    return;
+                }
+            }
+
             ed.WriteMessage(found
                 ? $"\nArea tag: {area / 1.0e6:0.00} m²."
                 : "\nNo room there. Run CCROOM on the space first.");
@@ -100,44 +147,57 @@ namespace CarsonCore
             if (pp.Status != PromptStatus.OK)
                 return;
 
-            // Find the room (resolve + apply inside one transaction).
-            string summary = null;
+            // Find the room — in THIS drawing, or (Stage 13) in the floor file whose xref the pick
+            // sits over. The prompts run outside any file session; only the save routes.
+            RoomRecord room = null;
             Txn.Run((tr, db) =>
+                room = RoomStore.LoadAll(tr, db).FirstOrDefault(r => RoomGeometry.Contains(r.Boundary, pp.Value)));
+            ProjectEdit.FloorHit fh = null;
+            Point3d filePick = pp.Value;
+            if (room == null && FindFloorRoom(pp.Value, out fh, out filePick))
+                ProjectEdit.ReadFloor(fh.AbsPath, (t, d) =>
+                    room = RoomStore.LoadAll(t, d).FirstOrDefault(r => RoomGeometry.Contains(r.Boundary, filePick)));
+            if (room == null)
             {
-                List<RoomRecord> rooms = RoomStore.LoadAll(tr, db);
-                RoomRecord hit = rooms.FirstOrDefault(r => RoomGeometry.Contains(r.Boundary, pp.Value));
-                if (hit == null)
-                    return;
-
-                ed.WriteMessage($"\nCurrent: {(string.IsNullOrEmpty(hit.Building) ? "—" : RoomTaxonomy.BuildingDisplay(hit.Building))}" +
-                                $" / {(string.IsNullOrEmpty(hit.Type) ? "—" : RoomTaxonomy.Display(hit.Type))}");
-
-                string building = PromptBuilding(ed, hit.Building);
-                if (building == null)
-                {
-                    summary = "cancelled";
-                    return;
-                }
-                string type = PromptTaxonomyType(ed, building);
-                if (type == null)
-                {
-                    summary = "cancelled";
-                    return;
-                }
-
-                hit.Building = building;
-                hit.Type = type;
-                RoomStore.Save(tr, db, hit);
-                RoomBuilder.Draw(tr, db, hit); // refresh the tag with the new type
-                summary = FurnishingTemplates.Has(type)
-                    ? "\n" + FurnishingTemplates.Describe(type)
-                    : $"\n{RoomTaxonomy.Display(type)}: no furnishing template (engine leaves it empty for now).";
-            });
-
-            if (summary == null)
                 ed.WriteMessage("\nNo room there. Run CCROOM on the space first.");
-            else if (summary != "cancelled")
-                ed.WriteMessage("\nRoom type set." + summary);
+                return;
+            }
+
+            ed.WriteMessage($"\nCurrent: {(string.IsNullOrEmpty(room.Building) ? "—" : RoomTaxonomy.BuildingDisplay(room.Building))}" +
+                            $" / {(string.IsNullOrEmpty(room.Type) ? "—" : RoomTaxonomy.Display(room.Type))}");
+
+            string building = PromptBuilding(ed, room.Building);
+            if (building == null)
+                return;
+            string type = PromptTaxonomyType(ed, building);
+            if (type == null)
+                return;
+
+            room.Building = building;
+            room.Type = type;
+            bool saved;
+            if (fh != null && !RoomGeometry.Contains(room.Boundary, pp.Value))
+            {
+                saved = ProjectEdit.EditFloor(fh.AbsPath, (t, d) =>
+                {
+                    RoomStore.Save(t, d, room);
+                    RoomBuilder.Draw(t, d, room);
+                });
+                if (saved) ed.WriteMessage($"\n(saved into {fh.File} — the xref reloads automatically)");
+            }
+            else
+            {
+                Txn.Run((tr, db) =>
+                {
+                    RoomStore.Save(tr, db, room);
+                    RoomBuilder.Draw(tr, db, room); // refresh the tag with the new type
+                });
+                saved = true;
+            }
+            if (saved)
+                ed.WriteMessage("\nRoom type set." + (FurnishingTemplates.Has(type)
+                    ? "\n" + FurnishingTemplates.Describe(type)
+                    : $"\n{RoomTaxonomy.Display(type)}: no furnishing template (engine leaves it empty for now)."));
         }
 
         [CommandMethod("CCTEMPLATE")]
@@ -199,6 +259,17 @@ namespace CarsonCore
             pko.Keywords.Default = map.Keys.First();
             PromptResult r = ed.GetKeywords(pko);
             return r.Status == PromptStatus.OK && map.TryGetValue(r.StringResult, out string k) ? k : null;
+        }
+
+        /// <summary>The floor xref under the pick + the pick translated to file coordinates —
+        /// for routing room reads/edits into the floor file (Stage 13).</summary>
+        private static bool FindFloorRoom(Point3d pick, out ProjectEdit.FloorHit hit, out Point3d filePick)
+        {
+            ProjectEdit.FloorHit h = null;
+            Txn.Run((tr, db) => h = ProjectEdit.HitTest(tr, db, pick));
+            hit = h;
+            filePick = h == null ? pick : pick - h.Offset;
+            return h != null;
         }
 
         /// <summary>Optional room-type chooser (stub taxonomy + None).</summary>

@@ -59,6 +59,7 @@ namespace CarsonCore
         private List<Vec2> origins;   // distinct level plan origins
         // Multi-file collection state (Stage 13): stair dedup spans sources; legacy stairs warned once.
         private readonly HashSet<string> seenStair = new HashSet<string>();
+        private readonly HashSet<string> seenRoom = new HashSet<string>();
         private int stairNoData;
         // Plan grid candidates (AXIS-layer lines + bubble texts, no Carson XData), collected across all
         // files so a shared "grid" component xref'd into the floors still annotates the section.
@@ -71,6 +72,7 @@ namespace CarsonCore
         // terrace slab + parapet wall sit on the building envelope (the cut exterior walls of the top level).
         private bool anyParapetObject;                                       // model carries a CCPARAPET object
         private bool hasParapet;                                             // a parapet was drawn (object or synthesised)
+        private readonly HashSet<int> slabObjectLevels = new HashSet<int>(); // levels whose floor band a CCSLAB object drew
         private readonly HashSet<int> beamLevels = new HashSet<int>();       // levels that carry a beam object
         private readonly HashSet<int> openingCutLevels = new HashSet<int>(); // levels with an opening the cut crosses
         private readonly Dictionary<int, List<(double a0, double a1)>> extWallSpans = new Dictionary<int, List<(double, double)>>();
@@ -78,9 +80,9 @@ namespace CarsonCore
         // trimmed by these so the floor is never drawn across the stair void (unless a mumty closes it).
         private List<(double a0, double a1)> stairVoids = new List<(double, double)>();
         private double voidBaseFFL = double.MaxValue;   // lowest open-stairwell base FFL; slabs at/below it stay solid
-        // Terrace stair exits (stairs whose home is the TOP level): section-X of each stair's top end, so
-        // a STAIR TOWER (mumty + exit door) can be raised over its open void on the terrace.
-        private readonly List<double> towerExits = new List<double>();
+        // Stair exits: section-X of each stair's top end + its home FFL. The TOPMOST stair arriving at
+        // an open terrace void decides which side the STAIR TOWER's (mumty's) exit door goes.
+        private readonly List<(double X, double FFL)> towerExits = new List<(double, double)>();
 
         private const double ConcScale = 0.5;       // AR-CONC poché scale (concrete members)
         private const string MasonryPattern = "ANSI31";
@@ -150,6 +152,7 @@ namespace CarsonCore
                 var pl = new Plane { A = fA + V(L.PlanOrigin), U = u, N = u.Perp, Len = len };
                 g.SliceLevel(L, pl);
             }
+            g.DrawFloorSlabs(levels, fA, u, len);   // intermediate floor slabs (sunk under wet rooms)
             g.DrawRoofAndParapet(levels);       // terrace slab (open over the stair) + perimeter parapet
             g.DrawStairTowers(levels);          // mumty + exit door over each terrace stair exit
             g.DrawStairs(levels, fA, u, len);   // exactly once each, via the CCSTAIRSEC engine
@@ -288,6 +291,10 @@ namespace CarsonCore
                     room.Boundary = Shifted(room.Boundary, shift);
                     room.Seed += shift;
                 }
+                // The same record can exist in the host AND its floor file (a host-side undo after
+                // a push resurrects the host copy) — one label/wet-span per room, not two.
+                Vec2 rc = room.Boundary != null && room.Boundary.Count > 0 ? Centroid(room.Boundary) : V(room.Seed);
+                if (!seenRoom.Add($"{room.Id:N}|{rc.X:0}|{rc.Y:0}")) continue;
                 rooms.Add(room);
             }
 
@@ -393,8 +400,11 @@ namespace CarsonCore
             foreach ((string marker, Vec2 origin, List<Point3d> path, double w, double d) in structs)
                 if (Belongs(origin, L) && marker == WallXData.SlabMarker)
                     foreach ((double a0, double a1) in CutSpans(ToVec(path), pl))
+                    {
+                        slabObjectLevels.Add(L.Index);   // a modeled slab owns this level's floor band
                         foreach ((double s0, double s1) in TrimSlabByVoids(a0, a1, ffl, L.Index))
                             if (s1 - s0 > 1) Cut(Rect(s0, s1, ffl - w, ffl), Material.Concrete, "S-SLAB");
+                    }
 
             // PARAPET (masonry) — from a CCPARAPET object on this level.
             foreach ((string marker, Vec2 origin, List<Point3d> path, double w, double d) in structs)
@@ -826,6 +836,85 @@ namespace CarsonCore
             }
         }
 
+        private const double ToiletSunk = 200.0;   // wet-room slab sunk for the floor traps/pipes, mm
+
+        /// <summary>Intermediate FLOOR slabs between storeys, synthesised on the building envelope the same
+        /// way the terrace slab is — but ONLY for a level whose floor band no modeled CCSLAB object drew
+        /// (a modeled slab owns its true edges/cantilevers; never doubled). Each band spans the level
+        /// below's cut exterior walls at that level's slab thickness, filling exactly the gap the walls
+        /// already leave (they stop at their soffit), and is BROKEN over the open stairwell so the floor
+        /// never crosses the stair void. Where the cut passes through a WET room (toilet/bath), the band
+        /// is SUNK by <see cref="ToiletSunk"/> — the dropped structural slab that carries the floor traps
+        /// and pipes, stepping back up at the room's walls.</summary>
+        private void DrawFloorSlabs(List<Level> levels, Vec2 fA, Vec2 u, double len)
+        {
+            for (int i = 1; i < levels.Count; i++)
+            {
+                Level below = levels[i - 1], above = levels[i];
+                if (slabObjectLevels.Contains(above.Index)) continue;
+                if (!extWallSpans.TryGetValue(below.Index, out List<(double, double)> raw) || raw == null || raw.Count == 0)
+                    continue;   // nothing cut at the level below to bear this floor on
+                List<(double a0, double a1)> spans = MergeSpans(new List<(double, double)>(raw));
+                if (spans.Count == 0) continue;
+                double env0 = spans[0].a0, env1 = spans[spans.Count - 1].a1;
+                double top = below.FFL + below.Height, thk = below.SlabThickness;
+                if (env1 - env0 <= 1 || thk <= 1) continue;
+
+                // Wet-room spans on the level ABOVE this slab (the toilet whose floor it is).
+                var plane = new Plane { A = fA + V(above.PlanOrigin), U = u, N = u.Perp, Len = len };
+                List<(double a0, double a1)> wet = WetRoomSpans(above, plane);
+
+                foreach ((double s0, double s1) in TrimSlabByVoids(env0, env1, top, above.Index))
+                {
+                    if (s1 - s0 <= 1) continue;
+                    foreach ((double d0, double d1) in SubtractSpans(s0, s1, wet))
+                        if (d1 - d0 > 1) Cut(Rect(d0, d1, top - thk, top), Material.Concrete, "S-SLAB");
+                    foreach ((double w0, double w1) in wet)
+                    {
+                        double lo = Math.Max(s0, w0), hi = Math.Min(s1, w1);
+                        if (hi - lo > 1) Cut(Rect(lo, hi, top - thk - ToiletSunk, top - ToiletSunk),
+                                             Material.Concrete, "S-SLAB");
+                    }
+                }
+            }
+        }
+
+        /// <summary>Along-spans where the cut passes through a WET room (toilet/bath) of this level —
+        /// read from the room model (never invented), merged, clamped to the section length.</summary>
+        private List<(double a0, double a1)> WetRoomSpans(Level L, Plane pl)
+        {
+            var spans = new List<(double, double)>();
+            if (rooms == null) return spans;
+            foreach (RoomRecord room in rooms)
+            {
+                if (room.Boundary == null || room.Boundary.Count < 3 || !IsWetRoom(room.Type)) continue;
+                if (!Belongs(NearestOrigin(Centroid(room.Boundary)), L)) continue;   // another level's room
+                var xs = new List<double>();
+                for (int i = 0; i < room.Boundary.Count; i++)
+                {
+                    Vec2 p = V(room.Boundary[i]), q = V(room.Boundary[(i + 1) % room.Boundary.Count]);
+                    double dp = pl.Depth(p), dq = pl.Depth(q);
+                    if (dp * dq >= 0 || Math.Abs(dp - dq) < 1e-9) continue;   // edge doesn't straddle the cut
+                    double t = dp / (dp - dq);
+                    xs.Add(pl.Along(p + (q - p) * t));
+                }
+                xs.Sort();
+                for (int i = 0; i + 1 < xs.Count; i += 2)
+                {
+                    double lo = Math.Max(0, xs[i]), hi = Math.Min(pl.Len, xs[i + 1]);
+                    if (hi - lo > 1) spans.Add((lo, hi));
+                }
+            }
+            return MergeSpans(spans);
+        }
+
+        private static bool IsWetRoom(string typeKey)
+        {
+            if (string.IsNullOrEmpty(typeKey)) return false;
+            string t = typeKey.ToLowerInvariant();
+            return t.Contains("toilet") || t.Contains("bath") || t.Contains("wc") || t.Contains("wash");
+        }
+
         /// <summary>Cap the building: the TERRACE slab and the PARAPET wall, sat on the top level's cut
         /// EXTERIOR walls (the building envelope). The slab spans the envelope at the top level's slab
         /// thickness but is BROKEN OVER THE STAIRWELL (the stair void stays open up to the terrace) — unless
@@ -870,33 +959,35 @@ namespace CarsonCore
         /// with it the synthesized tower).</summary>
         private void DrawStairTowers(List<Level> levels)
         {
-            if (towerExits.Count == 0 || levels.Count == 0) return;
+            if (levels.Count == 0) return;
             Level topL = levels[levels.Count - 1];
             double roof = topL.FFL + topL.Height;
             const double thk = 230.0, doorH = 2100.0, lintel = 150.0, slabT = 150.0;
             double wTop = roof + doorH + lintel;
 
+            // EVERY open clear void in the terrace slab gets a tower — an uncapped hole in the roof is
+            // never intended; a void only exists where a stair rises through it, so a mumty belongs.
             List<(double a0, double a1)> clear = ClearVoidsAt(topL.Index);
             if (clear == null || clear.Count == 0) return;
-            var done = new HashSet<int>();
-            foreach (double exit in towerExits)
+            foreach ((double v0, double v1) in clear)
             {
-                // The clear void this exit belongs to (nearest span; each void gets ONE tower).
-                int best = -1; double bd = double.MaxValue;
-                for (int i = 0; i < clear.Count; i++)
+                if (v1 - v0 <= 1) continue;
+
+                // The TOPMOST stair arriving at/near this void decides which side the exit door goes.
+                double exit = double.NaN, bestF = double.MinValue;
+                foreach ((double x, double f) in towerExits)
                 {
-                    (double a0, double a1) = clear[i];
-                    double d = exit < a0 ? a0 - exit : exit > a1 ? exit - a1 : 0;
-                    if (d < bd) { bd = d; best = i; }
+                    double d = x < v0 ? v0 - x : x > v1 ? x - v1 : 0;
+                    if (d > 2000.0) continue;
+                    if (f > bestF) { bestF = f; exit = x; }
                 }
-                if (best < 0 || !done.Add(best)) continue;
-                (double v0, double v1) = clear[best];
-                bool exitLeft = Math.Abs(exit - v0) <= Math.Abs(exit - v1);
+                bool hasDoor = !double.IsNaN(exit);
+                bool exitLeft = hasDoor && Math.Abs(exit - v0) <= Math.Abs(exit - v1);
 
                 // Walls sit OVER the void's supporting edges (where the terrace slab bears), the exit door
                 // in the side the stair arrives at, and the tower's own roof slab across the top.
-                DrawTowerWall(v0 - thk, v0, roof, wTop, door: exitLeft, doorH);
-                DrawTowerWall(v1, v1 + thk, roof, wTop, door: !exitLeft, doorH);
+                DrawTowerWall(v0 - thk, v0, roof, wTop, door: hasDoor && exitLeft, doorH);
+                DrawTowerWall(v1, v1 + thk, roof, wTop, door: hasDoor && !exitLeft, doorH);
                 Cut(Rect(v0 - thk, v1 + thk, wTop, wTop + slabT), Material.Concrete, "S-SLAB");
             }
         }
@@ -953,10 +1044,11 @@ namespace CarsonCore
                 {
                     voids.Add((lo, hi));
                     if (home.FFL < voidBaseFFL) voidBaseFFL = home.FFL;
-                    // The stair serving the TOP level exits onto the terrace: remember its top-end X so a
-                    // stair tower (mumty) with its exit door can be raised over this void.
-                    if (home.Index == levels[levels.Count - 1].Index)
-                        towerExits.Add(pl.Along(V(cl[cl.Count - 1])));
+                    // Every stair's top-end X is a candidate exit; DrawStairTowers picks the TOPMOST
+                    // one near each open terrace void for the mumty's door side. (Recording all of
+                    // them — not just the top level's — means the mumty never silently disappears
+                    // when the top stair instance isn't detected as home to the top level.)
+                    towerExits.Add((pl.Along(V(cl[cl.Count - 1])), home.FFL));
                 }
             }
             stairVoids = MergeSpans(voids);
@@ -1225,8 +1317,11 @@ namespace CarsonCore
                 if (mid < 0 || mid > len) continue;
                 string name = !string.IsNullOrWhiteSpace(room.Name) ? room.Name : RoomTypes.Display(room.Type);
                 if (string.IsNullOrWhiteSpace(name)) continue;
-                foreach (Level L in levels)
-                    AddText(SP(mid, L.FFL + L.Height * 0.5), th, name.ToUpperInvariant(), "A-ANNO", TextHorizontalMode.TextCenter);
+                // Only in the storey the room actually lives in (its plan's level) — stamping every
+                // level doubled the label wherever floors stack the same layout.
+                Level L = levels.FirstOrDefault(l => Belongs(NearestOrigin(Centroid(room.Boundary)), l));
+                if (L == null) continue;
+                AddText(SP(mid, L.FFL + L.Height * 0.5), th * 0.75, name.ToUpperInvariant(), "A-ANNO", TextHorizontalMode.TextCenter);
             }
         }
 

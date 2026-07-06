@@ -36,6 +36,7 @@ namespace CarsonCore
         public const string RoomTagMarker = "ROOMTAG"; // a room name/area label
         public const string FurnishMarker = "FURNISH"; // furnishing-derived fill (floor tile hatch)
         public const string BeamMarker = "BEAM";       // structural beam (path master)
+        public const string StructEdgeMarker = "STRUCTEDGE"; // beam/parapet edge line (cosmetic, follows its master)
         public const string SlabMarker = "SLAB";       // floor slab (boundary)
         public const string PlinthMarker = "PLINTH";   // plinth / foundation band
         public const string ParapetMarker = "PARAPET"; // parapet / terrace edge

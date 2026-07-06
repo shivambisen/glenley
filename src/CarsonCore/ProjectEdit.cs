@@ -1,0 +1,211 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Autodesk.AutoCAD.ApplicationServices;
+using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.Geometry;
+
+namespace CarsonCore
+{
+    /// <summary>
+    /// Stage-13 cross-file edit routing: lets a CC command issued in the HOST act on a floor that
+    /// lives in its own xref'd DWG. An xref is a read-only display, so the edit can't happen on the
+    /// xref itself — instead the pick is hit-tested to a floor file, translated into that file's
+    /// coordinates, executed against that file's DATABASE (the open tab's live db when the floor is
+    /// open, else side-loaded), healed there, and saved. The ProjectWatcher then reloads the host's
+    /// xref and regenerates stale sections — so from the user's side, the edit "happened in the
+    /// host and kept saving into the xref file".
+    /// </summary>
+    public static class ProjectEdit
+    {
+        /// <summary>A floor xref under a picked host point: its file + the display offset
+        /// (host coords = file coords + <see cref="Offset"/>).</summary>
+        public sealed class FloorHit
+        {
+            public string File = "";       // manifest-relative
+            public string AbsPath = "";
+            public Vector3d Offset;        // the xref's insertion in the host
+        }
+
+        /// <summary>True while a REFEDIT (edit-reference-in-place) session is open — the xref source
+        /// file is locked by AutoCAD, so file-routed edits and pushes must wait for REFCLOSE.</summary>
+        public static bool InRefEdit()
+        {
+            try { return !string.IsNullOrEmpty(Convert.ToString(Application.GetSystemVariable("REFEDITNAME"))); }
+            catch { return false; }
+        }
+
+        /// <summary>Which file-bound floor's xref the pick sits over — containment in the xref's
+        /// extents (smallest wins; a small margin catches edge walls). Null when the pick isn't over
+        /// any floor xref, i.e. the command should act on the host natively.</summary>
+        public static FloorHit HitTest(Transaction tr, Database db, Point3d pick)
+        {
+            const double margin = 500.0;
+            var floorByPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (Level l in BuildingModel.Load(tr, db))
+                if (!string.IsNullOrEmpty(l.SourceFile))
+                {
+                    string abs = ProjectModel.Resolve(db, l.SourceFile);
+                    if (abs != null && !floorByPath.ContainsKey(abs)) floorByPath[abs] = l.SourceFile;
+                }
+            if (floorByPath.Count == 0)
+                return null;
+
+            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+            var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+            FloorHit best = null;
+            double bestArea = double.MaxValue;
+            foreach (ObjectId oid in ms)
+            {
+                if (!(tr.GetObject(oid, OpenMode.ForRead) is BlockReference br)) continue;
+                if (!(tr.GetObject(br.BlockTableRecord, OpenMode.ForRead) is BlockTableRecord btr)
+                    || !btr.IsFromExternalReference) continue;
+                string p = btr.PathName ?? "";
+                if (!Path.IsPathRooted(p))
+                {
+                    string dir = ProjectModel.ProjectDir(db);
+                    if (dir == null) continue;
+                    p = Path.Combine(dir, p);
+                }
+                string full;
+                try { full = Path.GetFullPath(p); } catch { continue; }
+                if (!floorByPath.TryGetValue(full, out string rel)) continue;
+                try
+                {
+                    Extents3d ex = br.GeometricExtents;
+                    if (pick.X < ex.MinPoint.X - margin || pick.X > ex.MaxPoint.X + margin
+                        || pick.Y < ex.MinPoint.Y - margin || pick.Y > ex.MaxPoint.Y + margin) continue;
+                    double area = (ex.MaxPoint.X - ex.MinPoint.X) * (ex.MaxPoint.Y - ex.MinPoint.Y);
+                    if (area < bestArea)
+                    {
+                        bestArea = area;
+                        best = new FloorHit { File = rel, AbsPath = full, Offset = br.Position.GetAsVector() };
+                    }
+                }
+                catch { /* an unloaded/empty xref has no extents — skip */ }
+            }
+            return best;
+        }
+
+        /// <summary>Read-only visit of a floor file's database — the open tab's live db when the
+        /// floor is open (so unsaved edits are seen), else side-loaded from disk.</summary>
+        public static void ReadFloor(string absPath, Action<Transaction, Database> read)
+        {
+            Document open = FindOpenDoc(absPath);
+            if (open != null)
+            {
+                using (open.LockDocument())
+                using (Transaction t = open.Database.TransactionManager.StartTransaction())
+                {
+                    read(t, open.Database);
+                    t.Commit();
+                }
+                return;
+            }
+            using (var side = new Database(false, true))
+            {
+                side.ReadDwgFile(absPath, FileOpenMode.OpenForReadAndAllShare, true, null);
+                side.CloseInput(true);
+                using (Transaction t = side.TransactionManager.StartTransaction())
+                {
+                    read(t, side);
+                    t.Commit();
+                }
+            }
+        }
+
+        /// <summary>Run an edit INSIDE a floor file and persist it to disk. The floor's open tab is
+        /// edited live when it exists (then saved, so the host xref sees it); otherwise the file is
+        /// side-loaded, edited and saved back. Reactors are suspended (the heal runs explicitly in
+        /// the edit callback) and WorkingDatabase is pointed at the target so hatches/regions the
+        /// heal creates evaluate against the right database. False on failure (reported).</summary>
+        public static bool EditFloor(string absPath, Action<Transaction, Database> edit)
+        {
+            if (InRefEdit())
+            {
+                RefEditFlow.QueueClose();   // save & close the session for the user right away
+                try
+                {
+                    Application.DocumentManager.MdiActiveDocument?.Editor.WriteMessage(
+                        $"\n[project] {Path.GetFileName(absPath)} was locked by the in-place edit session — " +
+                        "the session is being saved & closed now; run the command again.");
+                }
+                catch { }
+                return false;
+            }
+            Document open = FindOpenDoc(absPath);
+            Database prevWdb = HostApplicationServices.WorkingDatabase;
+            WallReactor.Suspend();
+            SectionReactor.Suspend();
+            try
+            {
+                if (open != null)
+                {
+                    using (open.LockDocument())
+                    {
+                        HostApplicationServices.WorkingDatabase = open.Database;
+                        try
+                        {
+                            using (Transaction t = open.Database.TransactionManager.StartTransaction())
+                            {
+                                edit(t, open.Database);
+                                t.Commit();
+                            }
+                        }
+                        finally { HostApplicationServices.WorkingDatabase = prevWdb; }
+                        open.Database.SaveAs(absPath, true, DwgVersion.Current, open.Database.SecurityParameters);
+                    }
+                    return true;
+                }
+
+                using (var side = new Database(false, true))
+                {
+                    side.ReadDwgFile(absPath, FileOpenMode.OpenForReadAndAllShare, true, null);
+                    side.CloseInput(true);
+                    HostApplicationServices.WorkingDatabase = side;
+                    try
+                    {
+                        using (Transaction t = side.TransactionManager.StartTransaction())
+                        {
+                            edit(t, side);
+                            t.Commit();
+                        }
+                    }
+                    finally { HostApplicationServices.WorkingDatabase = prevWdb; }
+                    side.SaveAs(absPath, DwgVersion.Current);
+                }
+                return true;
+            }
+            catch (System.Exception ex)
+            {
+                try
+                {
+                    Application.DocumentManager.MdiActiveDocument?.Editor
+                        .WriteMessage($"\n[project] edit in {Path.GetFileName(absPath)} failed: {ex.Message}");
+                }
+                catch { }
+                return false;
+            }
+            finally
+            {
+                SectionReactor.Resume();
+                WallReactor.Resume();
+            }
+        }
+
+        private static Document FindOpenDoc(string absPath)
+        {
+            foreach (Document d in Application.DocumentManager)
+            {
+                try
+                {
+                    if (string.Equals(Path.GetFullPath(d.Database.Filename), absPath,
+                                      StringComparison.OrdinalIgnoreCase))
+                        return d;
+                }
+                catch { }
+            }
+            return null;
+        }
+    }
+}

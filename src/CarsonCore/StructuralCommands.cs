@@ -129,11 +129,19 @@ namespace CarsonCore
             var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
             var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
 
-            // Two edge lines (visual width) ...
-            AddPoly(tr, ms, WallBuilder.VertexOffsets(path, w / 2).ToList(), layer, false, null);
-            AddPoly(tr, ms, WallBuilder.VertexOffsets(path, -w / 2).ToList(), layer, false, null);
+            // A beam is ABOVE the plan's cut plane — drawn dashed + light so it reads as overhead.
+            bool overhead = marker == WallXData.BeamMarker;
+            string lt = overhead ? EnsureLinetype(tr, db, "DASHED") : null;
+            var id = Guid.NewGuid();
+
+            // Two edge lines (visual width), tagged as the master's edges so the project push
+            // migrates them WITH the beam instead of stranding them in the host ...
+            AddPoly(tr, ms, WallBuilder.VertexOffsets(path, w / 2).ToList(), layer, false,
+                    WallXData.IdXData(WallXData.StructEdgeMarker, id), lt, overhead);
+            AddPoly(tr, ms, WallBuilder.VertexOffsets(path, -w / 2).ToList(), layer, false,
+                    WallXData.IdXData(WallXData.StructEdgeMarker, id), lt, overhead);
             // ... plus the centerline master carrying the XData.
-            AddPoly(tr, ms, path, layer, false, WallXData.StructXData(marker, Guid.NewGuid(), level, w, d));
+            AddPoly(tr, ms, path, layer, false, WallXData.StructXData(marker, id, level, w, d), lt, overhead);
         }
 
         private static void DrawBoundary(Transaction tr, Database db, List<Point3d> bnd, double thk,
@@ -147,15 +155,33 @@ namespace CarsonCore
         }
 
         private static void AddPoly(Transaction tr, BlockTableRecord ms, IList<Point3d> pts, string layer,
-                                    bool closed, ResultBuffer xdata)
+                                    bool closed, ResultBuffer xdata, string linetype = null, bool faded = false)
         {
             var pl = new Polyline { Layer = layer, Closed = closed };
             for (int i = 0; i < pts.Count; i++)
                 pl.AddVertexAt(i, new Point2d(pts[i].X, pts[i].Y), 0, 0, 0);
             ms.AppendEntity(pl);
             tr.AddNewlyCreatedDBObject(pl, true);
+            if (linetype != null)
+            {
+                pl.Linetype = linetype;
+                pl.LinetypeScale = Config.AnnotationScale;   // dash pattern readable at building scale
+            }
+            if (faded)
+                pl.Transparency = new Autodesk.AutoCAD.Colors.Transparency(127);   // ~50%
             if (xdata != null)
                 pl.XData = xdata;
+        }
+
+        /// <summary>The named linetype, loaded from acad.lin/acadiso.lin if the drawing lacks it;
+        /// null (= keep ByLayer) when it can't be loaded.</summary>
+        private static string EnsureLinetype(Transaction tr, Database db, string name)
+        {
+            var ltt = (LinetypeTable)tr.GetObject(db.LinetypeTableId, OpenMode.ForRead);
+            if (ltt.Has(name)) return name;
+            try { db.LoadLineTypeFile(name, "acad.lin"); }
+            catch { try { db.LoadLineTypeFile(name, "acadiso.lin"); } catch { } }
+            return ltt.Has(name) ? name : null;
         }
 
         // ---- prompts ----

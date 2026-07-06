@@ -135,6 +135,27 @@ namespace CarsonCore
                     return;
                 }
 
+                // Stage 13: points picked over a floor XREF draw the wall INTO that floor's file
+                // (translated to the file's coordinates, healed there, saved); the ProjectWatcher
+                // then reloads the xref so the wall appears right here in the host.
+                ProjectEdit.FloorHit hit = null;
+                Txn.Run((tr, db) => hit = ProjectEdit.HitTest(tr, db, pts[0]));
+                if (hit != null)
+                {
+                    var filePts = new List<Point3d>(pts.Count);
+                    foreach (Point3d p in pts) filePts.Add(p - hit.Offset);
+                    Guid fid = Guid.Empty;
+                    bool ok = ProjectEdit.EditFloor(hit.AbsPath, (t, d) =>
+                    {
+                        fid = WallBuilder.CreateAxis(t, d, filePts, width, role, fill);
+                        WallHealer.HealAll(t, d);
+                    });
+                    if (ok)
+                        ed.WriteMessage($"\nWall {fid:N} drawn into {hit.File} ({role}, w {width:0.#}) — " +
+                                        "the xref reloads automatically (CCWATCH).");
+                    return;
+                }
+
                 Guid id = Guid.Empty;
                 WallReactor.Suspend();
                 try { Txn.Run((tr, db) => id = WallBuilder.CreateAxis(tr, db, pts, width, role, fill)); }

@@ -137,6 +137,7 @@ namespace CarsonCore
             string path = ManifestPath(db);
             if (path != null)
                 File.WriteAllText(path, json);
+            ProjectWatcher.NotifyManifestChanged();   // membership follows the manifest
         }
 
         /// <summary>The NOD mirror alone — cheap (no file IO), used by the content hash on idle.</summary>
@@ -181,6 +182,7 @@ namespace CarsonCore
         /// <summary>An xref definition in a database + where it is inserted in that model space.</summary>
         public sealed class XrefInfo
         {
+            public ObjectId BtrId;                             // the xref's BlockTableRecord (for reloads)
             public string BlockName = "";
             public string FullPath = "";                       // resolved absolute path
             public List<Point3d> Inserts = new List<Point3d>();
@@ -212,7 +214,7 @@ namespace CarsonCore
                 if (!Path.IsPathRooted(p) && baseDir.Length > 0) p = Path.Combine(baseDir, p);
                 string full;
                 try { full = Path.GetFullPath(p); } catch { full = p; }
-                var info = new XrefInfo { BlockName = btr.Name, FullPath = full };
+                var info = new XrefInfo { BtrId = bid, BlockName = btr.Name, FullPath = full };
                 foreach (ObjectId rid in btr.GetBlockReferenceIds(true, false))
                     if (tr.GetObject(rid, OpenMode.ForRead) is BlockReference br && br.OwnerId == msId)
                         info.Inserts.Add(br.Position);

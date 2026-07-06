@@ -118,9 +118,33 @@ namespace CarsonCore
         // ---- undo/redo gate (same self-correcting pattern as WallReactor) ----
 
         private static void OnCommandWillStart(object sender, CommandEventArgs e)
-            => inUndoRedo = IsUndoRedo(e?.GlobalCommandName);
+        {
+            inUndoRedo = IsUndoRedo(e?.GlobalCommandName);
+            // Flush a queued rebuild before a SAVE writes the file (same reasoning as WallReactor:
+            // the saved DWG should contain the regenerated views, and nothing should modify the
+            // drawing a moment after the save). WallReactor subscribes first, so walls heal first.
+            if (IsSave(e?.GlobalCommandName))
+                FlushPending();
+        }
 
         private static void OnCommandEnded(object sender, CommandEventArgs e) => inUndoRedo = false;
+
+        private static bool IsSave(string name)
+        {
+            if (string.IsNullOrEmpty(name))
+                return false;
+            string n = name.TrimStart('_', '.', '-', '*').ToUpperInvariant();
+            return n == "QSAVE" || n == "SAVE" || n == "SAVEAS" || n == "SAVEALL";
+        }
+
+        /// <summary>Rebuild stale views immediately (instead of waiting for the next idle).</summary>
+        public static void FlushPending()
+        {
+            if (!dirty)
+                return;
+            dirty = false;
+            try { Regenerate(force: false); } catch { }
+        }
 
         private static bool IsUndoRedo(string name)
         {

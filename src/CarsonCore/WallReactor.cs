@@ -149,6 +149,25 @@ namespace CarsonCore
         private static void OnCommandWillStart(object sender, CommandEventArgs e)
         {
             inUndoRedo = IsUndoRedo(e?.GlobalCommandName);
+            // A SAVE is about to write the file: flush any queued heal NOW, so the saved DWG contains
+            // the healed state and nothing modifies the drawing right after the save (the coalesced
+            // idle heal landing just behind QSAVE is what kept re-flagging the tab as modified).
+            if (IsSave(e?.GlobalCommandName))
+                FlushPending();
+        }
+
+        private static bool IsSave(string name)
+        {
+            if (string.IsNullOrEmpty(name))
+                return false;
+            string n = name.TrimStart('_', '.', '-', '*').ToUpperInvariant();
+            return n == "QSAVE" || n == "SAVE" || n == "SAVEAS" || n == "SAVEALL";
+        }
+
+        /// <summary>Run any queued deletes/heal immediately (instead of waiting for the next idle).</summary>
+        public static void FlushPending()
+        {
+            try { Process(); } catch { }
         }
 
         private static void OnCommandEnded(object sender, CommandEventArgs e)
@@ -263,7 +282,11 @@ namespace CarsonCore
             // reactor could lose its ability to re-arm.
             try { Application.Idle -= OnIdle; } catch { }
             idleHooked = false;
+            Process();
+        }
 
+        private static void Process()
+        {
             bool hasDeletes = pendingDeletes.Count > 0 || pendingStairDeletes.Count > 0
                               || pendingComponentDeletes.Count > 0 || pendingRoomDeletes.Count > 0;
             if (!dirty && !hasDeletes)

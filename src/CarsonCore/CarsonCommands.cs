@@ -15,11 +15,64 @@ namespace CarsonCore
     /// </summary>
     public class CarsonApp : IExtensionApplication
     {
+        /// <summary>Which build is actually in memory: version + DLL path + write time — the
+        /// answer to every "I NETLOADed but the new command isn't there" mystery.</summary>
+        internal static string BuildStamp()
+        {
+            try
+            {
+                var asm = System.Reflection.Assembly.GetExecutingAssembly();
+                string path = asm.Location;
+                string when = System.IO.File.GetLastWriteTime(path).ToString("yyyy-MM-dd HH:mm:ss");
+                return $"v{asm.GetName().Version} — {path} (file time {when})";
+            }
+            catch (System.Exception ex) { return $"(stamp unavailable: {ex.Message})"; }
+        }
+
+        /// <summary>Load-time self-check: can every type in this assembly actually be loaded, and
+        /// how many [CommandMethod] commands does it carry? A type that fails to load silently
+        /// kills registration of the remaining command classes — this makes that visible.</summary>
+        private static void SelfCheck(Editor ed)
+        {
+            if (ed == null)
+                return;
+            try
+            {
+                var asm = System.Reflection.Assembly.GetExecutingAssembly();
+                var names = new System.Collections.Generic.HashSet<string>();
+                var dupes = new System.Collections.Generic.List<string>();
+                foreach (System.Type t in asm.GetTypes())
+                    foreach (var mi in t.GetMethods())
+                        foreach (CommandMethodAttribute a in
+                                 mi.GetCustomAttributes(typeof(CommandMethodAttribute), false))
+                            if (!names.Add(a.GlobalName))
+                                dupes.Add(a.GlobalName);
+                if (dupes.Count > 0)
+                    // A duplicate name makes AutoCAD abort registration (eDuplicateKey) — every
+                    // command class after the collision silently loses ALL its commands.
+                    ed.WriteMessage("\n  PROBLEM — duplicate command name(s): " + string.Join(", ", dupes) +
+                                    " — commands registered after the collision are MISSING.");
+                else
+                    ed.WriteMessage($"\n  {names.Count} commands registered (CCROOM, CCSECTION, CCXEDIT included).");
+            }
+            catch (System.Reflection.ReflectionTypeLoadException rex)
+            {
+                ed.WriteMessage("\n  PROBLEM — some types failed to load; commands after them are missing:");
+                foreach (System.Exception le in rex.LoaderExceptions)
+                    ed.WriteMessage($"\n    {le.Message}");
+            }
+            catch (System.Exception ex)
+            {
+                ed.WriteMessage($"\n  self-check failed: {ex.Message}");
+            }
+        }
+
         public void Initialize()
         {
             // There may be no active document at load time; the null-check keeps load quiet.
             Document doc = Application.DocumentManager.MdiActiveDocument;
-            doc?.Editor.WriteMessage("\nCarson Core loaded");
+            doc?.Editor.WriteMessage($"\nCarson Core loaded {BuildStamp()}");
+            SelfCheck(doc?.Editor);
 
             // Register the procedural door/window/stair types into the catalog.
             try { CarsonTypes.RegisterAll(); }
@@ -33,6 +86,14 @@ namespace CarsonCore
             try { SectionReactor.Start(); }
             catch { /* never let a reactor hiccup block load */ }
 
+            // Start the project watcher (auto-save floor tabs, auto-reload changed xrefs, Stage 13).
+            try { ProjectWatcher.Start(); }
+            catch { /* never let a reactor hiccup block load */ }
+
+            // Double-click a floor xref = seamless in-place edit; ESC saves back into its file.
+            try { RefEditFlow.Start(); }
+            catch { }
+
             // Right-click + double-click "Edit (type & size)" panel on Carson openings.
             try { SwapUi.Register(); }
             catch { }
@@ -40,6 +101,10 @@ namespace CarsonCore
 
         public void Terminate()
         {
+            try { RefEditFlow.Stop(); }
+            catch { /* ignore */ }
+            try { ProjectWatcher.Stop(); }
+            catch { /* ignore */ }
             try { SectionReactor.Stop(); }
             catch { /* ignore */ }
             try { WallReactor.Stop(); }
@@ -54,12 +119,12 @@ namespace CarsonCore
     /// </summary>
     public class CarsonCommands
     {
-        /// <summary>Trivial liveness check: CCPING -> "Carson Core alive".</summary>
+        /// <summary>Liveness check + build identity: CCPING says WHICH DLL is in memory.</summary>
         [CommandMethod("CCPING")]
         public void CcPing()
         {
             Document doc = Application.DocumentManager.MdiActiveDocument;
-            doc?.Editor.WriteMessage("\nCarson Core alive");
+            doc?.Editor.WriteMessage($"\nCarson Core alive — {CarsonApp.BuildStamp()}");
         }
 
         /// <summary>

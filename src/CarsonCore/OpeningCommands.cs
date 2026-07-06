@@ -49,6 +49,23 @@ namespace CarsonCore
                     out Guid h, out double pd, out double _, out string _);
                 if (found) { host = h; posDist = pd; }
             });
+
+            // Stage 13: no native wall here — the pick may be over a floor XREF. Route the placement
+            // into the floor FILE (same prompts; record + heal written there, saved to disk); the
+            // ProjectWatcher then reloads the xref, so the opening appears right here in the host.
+            ProjectEdit.FloorHit hit = null;
+            Point3d filePick = Point3d.Origin;
+            if (!found)
+            {
+                Txn.Run((tr, db) => hit = ProjectEdit.HitTest(tr, db, ppr.Value));
+                if (hit != null)
+                {
+                    filePick = ppr.Value - hit.Offset;
+                    ProjectEdit.ReadFloor(hit.AbsPath, (t, d) =>
+                        found = OpeningStore.FindHostWall(t, d, filePick, out _, out _, out _, out _));
+                    if (!found) hit = null;
+                }
+            }
             if (!found)
             {
                 ed.WriteMessage("\nNo wall found near that point.");
@@ -59,6 +76,31 @@ namespace CarsonCore
                 return;
 
             string typeKey = PromptType(ed, family, TypeCatalog.Default(family)?.Key);
+
+            if (hit != null)
+            {
+                bool ok = ProjectEdit.EditFloor(hit.AbsPath, (t, d) =>
+                {
+                    WallHealer.EnsureUniqueIdentities(t, d);
+                    if (!OpeningStore.FindHostWall(t, d, filePick, out Guid h2, out double pd2, out _, out _))
+                        throw new InvalidOperationException("the wall was not found in the floor file");
+                    OpeningStore.Save(t, d, new OpeningRecord
+                    {
+                        Id = Guid.NewGuid(),
+                        Family = family,
+                        TypeKey = typeKey,
+                        HostId = h2,
+                        PosDist = pd2,
+                        Width = width,
+                        Hand = 0,
+                    });
+                    WallHealer.HealAll(t, d);
+                });
+                if (ok)
+                    ed.WriteMessage($"\n{family} placed in {hit.File}: {typeKey}, width {width:0.#} — " +
+                                    "the xref reloads automatically (CCWATCH).");
+                return;
+            }
 
             var rec = new OpeningRecord
             {

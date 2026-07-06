@@ -38,6 +38,25 @@ namespace CarsonCore
             RoomRecord room = null;
             Txn.Run((tr, db) =>
                 room = RoomStore.LoadAll(tr, db).FirstOrDefault(r => RoomGeometry.Contains(r.Boundary, pp.Value)));
+
+            // Stage 13: no room here — the pick may be over a floor XREF whose room (and walls,
+            // openings, fixtures) live in the floor FILE. Solve there, in FILE coordinates; only the
+            // ghost preview is shifted to where the host displays the plan.
+            ProjectEdit.FloorHit hit = null;
+            if (room == null)
+            {
+                Txn.Run((tr, db) => hit = ProjectEdit.HitTest(tr, db, pp.Value));
+                if (hit != null)
+                {
+                    Point3d filePick = pp.Value - hit.Offset;
+                    ProjectEdit.ReadFloor(hit.AbsPath, (t, d) =>
+                    {
+                        try { PresetStore.ReloadInto(t, d); } catch { }
+                        room = RoomStore.LoadAll(t, d).FirstOrDefault(r => RoomGeometry.Contains(r.Boundary, filePick));
+                    });
+                    if (room == null) hit = null;
+                }
+            }
             if (room == null)
             {
                 ed.WriteMessage("\nNo room there. Run CCROOM on the space first.");
@@ -55,26 +74,33 @@ namespace CarsonCore
                     return;
                 }
                 room.Type = type;
-                Txn.Run((tr, db) => { RoomStore.Save(tr, db, room); RoomBuilder.Draw(tr, db, room); });
+                if (hit != null)
+                    ProjectEdit.EditFloor(hit.AbsPath, (t, d) => { RoomStore.Save(t, d, room); RoomBuilder.Draw(t, d, room); });
+                else
+                    Txn.Run((tr, db) => { RoomStore.Save(tr, db, room); RoomBuilder.Draw(tr, db, room); });
             }
             FurnishingTemplate tmpl = FurnishingTemplates.For(type);
             ed.WriteMessage($"\nFurnishing as {RoomTaxonomy.Display(type)} ({tmpl.Strategy}).");
 
-            // 3) build the solve request (obstacles + resolved items) once
+            // 3) build the solve request (obstacles + resolved items) once — from the room's own db
             SolveRequest req = null;
             var unresolved = new List<string>();
-            Txn.Run((tr, db) => req = BuildRequest(tr, db, room, tmpl, unresolved));
+            if (hit != null)
+                ProjectEdit.ReadFloor(hit.AbsPath, (t, d) => req = BuildRequest(t, d, room, tmpl, unresolved));
+            else
+                Txn.Run((tr, db) => req = BuildRequest(tr, db, room, tmpl, unresolved));
             if (req == null || req.Items.Count == 0)
             {
                 ed.WriteMessage("\nTemplate has no resolvable components.");
                 return;
             }
 
-            // 4) ghost-preview loop
+            // 4) ghost-preview loop (routed rooms: solved in file coords, GHOSTED at the xref spot)
+            Vector3d ghostShift = hit?.Offset ?? new Vector3d(0, 0, 0);
             int variant = 0;
             SolveResult res = FurnishingSolver.Solve(req, variant);
             var ghost = new TransientGhost();
-            ShowGhost(ghost, res);
+            ShowGhost(ghost, Shifted(res, ghostShift));
 
             var pko = new PromptKeywordOptions("\nPreview — [Next arrangement/Accept/Cancel] <Accept>: ")
             { AllowNone = true };
@@ -94,7 +120,7 @@ namespace CarsonCore
                     variant = (variant + 1) % FurnishingSolver.VariantCount;
                     res = FurnishingSolver.Solve(req, variant);
                     ghost.Clear();
-                    ShowGhost(ghost, res);
+                    ShowGhost(ghost, Shifted(res, ghostShift));
                     continue;
                 }
                 ghost.Clear();
@@ -106,12 +132,23 @@ namespace CarsonCore
                 break;
             }
 
-            // 5) commit
-            Txn.Run((tr, db) => Commit(tr, db, room, tmpl, res));
+            // 5) commit — into the floor FILE for a routed room (records + tile live with the walls)
+            if (hit != null)
+            {
+                bool ok = ProjectEdit.EditFloor(hit.AbsPath, (t, d) => Commit(t, d, room, tmpl, res));
+                if (!ok)
+                {
+                    ed.WriteMessage($"\nFurnishing commit into {hit.File} failed — nothing drawn.");
+                    return;
+                }
+            }
+            else
+                Txn.Run((tr, db) => Commit(tr, db, room, tmpl, res));
             var skipped = new List<string>(res.Skipped);
             skipped.AddRange(unresolved.Select(u => u + " (no catalog entry)"));
             ed.WriteMessage($"\nFurnished {RoomTaxonomy.Display(type)}: placed {res.Placed.Count} item(s)" +
-                            (tmpl.FloorTileHatch ? " + floor tile" : "") + ".");
+                            (tmpl.FloorTileHatch ? " + floor tile" : "") +
+                            (hit != null ? $" — written into {hit.File}; the xref reloads automatically." : "."));
             if (skipped.Count > 0)
                 ed.WriteMessage("\n  Skipped (didn't fit): " + string.Join(", ", skipped));
         }
@@ -205,6 +242,23 @@ namespace CarsonCore
 
         // ---- ghost ----
 
+        /// <summary>A display copy of the result with every placement shifted — a routed room is
+        /// solved in its FILE's coordinates, but the ghost must appear where the host shows the xref.</summary>
+        private static SolveResult Shifted(SolveResult res, Vector3d off)
+        {
+            if (off.Length < 1e-9)
+                return res;
+            var sh = new Vec2(off.X, off.Y);
+            var s = new SolveResult();
+            foreach (PlacedItem pi in res.Placed)
+                s.Placed.Add(new PlacedItem
+                {
+                    Role = pi.Role, TypeKey = pi.TypeKey, Layer = pi.Layer, IsPreset = pi.IsPreset,
+                    Center = pi.Center + sh, Rotation = pi.Rotation, W = pi.W, D = pi.D,
+                });
+            return s;
+        }
+
         private static void ShowGhost(TransientGhost ghost, SolveResult res)
         {
             var ents = new List<Entity>();
@@ -263,7 +317,7 @@ namespace CarsonCore
             EraseTagged(tr, db, WallXData.FurnishMarker, room.Id);
 
             if (tmpl.FloorTileHatch)
-                HatchBoundary(tr, db, room, "NET", Math.Max(Config.AnnotationScale * 2.0, 300.0));
+                HatchBoundary(tr, db, room, "NET", 100.0, res.Placed);
 
             foreach (PlacedItem pi in res.Placed)
             {
@@ -282,7 +336,10 @@ namespace CarsonCore
             }
         }
 
-        private static void HatchBoundary(Transaction tr, Database db, RoomRecord room, string pattern, double scale)
+        /// <summary>The wet-room floor tile: light (transparent) so it reads as a finish, and ISLANDED
+        /// around every placed fixture so the grid never draws over a WC/basin/shower symbol.</summary>
+        private static void HatchBoundary(Transaction tr, Database db, RoomRecord room, string pattern,
+                                          double scale, IReadOnlyList<PlacedItem> placed = null)
         {
             if (room.Boundary.Count < 3)
                 return;
@@ -299,12 +356,30 @@ namespace CarsonCore
 
                 hatch.SetHatchPattern(HatchPatternType.PreDefined, pattern);
                 hatch.PatternScale = scale <= 0 ? 1.0 : scale;
-                hatch.SetHatchPattern(HatchPatternType.PreDefined, pattern);
+                hatch.HatchStyle = HatchStyle.Normal;                                // islands punch holes
+                hatch.Transparency = new Autodesk.AutoCAD.Colors.Transparency(76);   // ~70% transparent
 
                 var verts = new Point2dCollection();
                 var bulges = new DoubleCollection();
                 foreach (Point3d p in room.Boundary) { verts.Add(new Point2d(p.X, p.Y)); bulges.Add(0.0); }
                 hatch.AppendLoop(HatchLoopTypes.Polyline, verts, bulges);
+
+                // One island per placed fixture footprint — the tile stops at the WC/basin/shower.
+                if (placed != null)
+                    foreach (PlacedItem pi in placed)
+                    {
+                        Vec2[] rect = Geo2.Rect(pi.Center, pi.W / 2.0, pi.D / 2.0, pi.Rotation);
+                        var iv = new Point2dCollection();
+                        var ib = new DoubleCollection();
+                        foreach (Vec2 q in rect) { iv.Add(new Point2d(q.X, q.Y)); ib.Add(0.0); }
+                        try { hatch.AppendLoop(HatchLoopTypes.Polyline, iv, ib); }
+                        catch { /* a footprint straddling the boundary can fail — tile just runs under it */ }
+                    }
+
+                // Re-apply the pattern AFTER the loops: SetHatchPattern bakes the pattern's line
+                // geometry with the CURRENT PatternScale — applied only before the loops, the hatch
+                // evaluates dense (scale-1 lines) while its scale property reads 100.
+                hatch.SetHatchPattern(HatchPatternType.PreDefined, pattern);
                 hatch.EvaluateHatch(true);
                 hatch.XData = WallXData.IdXData(WallXData.FurnishMarker, room.Id);
 
