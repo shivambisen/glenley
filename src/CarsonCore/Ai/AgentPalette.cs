@@ -6,6 +6,8 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using Autodesk.AutoCAD.ApplicationServices;
+using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.Windows;
 using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
 using Microsoft.Web.WebView2.Core;
@@ -36,9 +38,15 @@ they would run (CCWALL, CCDOOR, CCROOM, CCFURNISH, CCSECTION, CCFLOOR, …) and 
 do.
 
 Every message includes a live read-only summary of the active drawing (project floors, levels,
-object counts by Carson marker / entity type / layer). Answer questions about the drawing from that
-summary — factually, without inventing objects that are not listed. Be concise; plain text only (no
-markdown headings); this is a narrow side panel.";
+object counts by Carson marker / entity type / layer), and — when the message targets a floor — the
+REAL contents of that floor's DWG read through the xref. Answer questions about the drawing from
+those summaries — factually, without inventing objects that are not listed.
+
+When a TARGET FINDER DRY-RUN block is present it was produced by Carson's deterministic resolver
+and its targets are already highlighted in the drawing: present its counts, locations and proposed
+(NOT executed) path to the user, ask its clarifying question verbatim when it has one, and never
+invent different numbers. Be concise; plain text only (no markdown headings); this is a narrow
+side panel.";
 
         private static PaletteSet? paletteSet;
         private static WebView2? webView;
@@ -165,6 +173,11 @@ markdown headings); this is a narrow side panel.";
             try { summary += FloorReader.AugmentContext(text); }
             catch { }
 
+            // 16B: action-like requests resolve to a deterministic DRY-RUN ResolvedIntent —
+            // counts, points, proposed path — highlighted transiently; the model presents it.
+            try { summary += ResolveDryRun(text); }
+            catch { }
+
             history.Add(new JsonObject { ["role"] = "user", ["content"] = text });
 
             _ = Task.Run(async () =>
@@ -187,6 +200,37 @@ markdown headings); this is a narrow side panel.";
                 {
                     busy = false;
                 }
+            });
+        }
+
+        /// <summary>Run the 16B target finder on the message (UI thread, read-only). Returns a
+        /// context block with the dry-run report + intent JSON, and highlights the targets
+        /// transiently — or "" when the message doesn't parse to a resolvable request.</summary>
+        private static string ResolveDryRun(string text)
+        {
+            return MainThread.Invoke(() =>
+            {
+                Document? doc = AcadApp.DocumentManager.MdiActiveDocument;
+                if (doc == null)
+                    return "";
+                try
+                {
+                    ResolvedIntent intent;
+                    using (doc.LockDocument())
+                    using (var tr = doc.Database.TransactionManager.StartTransaction())
+                    {
+                        intent = TargetFinder.Resolve(tr, doc.Database, text);
+                        tr.Commit();
+                    }
+                    if (intent.Confidence <= 0.1)
+                        return "";   // nothing structured recognized — plain chat
+                    if (intent.TargetPoints.Count > 0)
+                        DryRunHighlight.Show(intent.TargetPoints);
+                    return "\nTARGET FINDER DRY-RUN (deterministic resolver — NO changes were made"
+                         + (intent.TargetPoints.Count > 0 ? "; targets are highlighted in the drawing" : "")
+                         + "):\n" + intent.Report + "\nResolvedIntent: " + intent.ToJson() + "\n";
+                }
+                catch { return ""; }
             });
         }
 

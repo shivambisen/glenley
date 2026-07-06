@@ -65,6 +65,7 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCINDEX` | Build/refresh the **Building Index** over **all project files** (host + side-loaded floors/components): every CC object → `{handle, file, level, type, layer, room, bbox, params, provenance}` + a short description embedded **locally** for NL retrieval. `Update` (default) rescans only **stale** files (tracker-touched or changed on disk), `Rebuild` scans all, `Status` reports staleness. Persists to `<host>.ccindex.json`. |
 | `CCINDEXQ` | Query the index from the command line (the target finder's API): `level=1 type=stair`, `type=door room=kitchen`, `file=L2`, `top=10`, plus free words as a **semantic text query** over the descriptions. |
 | `CCFLOORREAD` | **Read a floor through the xref** (Stage 16A): resolve a floor ("ground", `L2`, a level index/name; Enter = the active floor file) → its source DWG is side-loaded and the REAL contents print — walls with centerlines/widths, rooms with areas, doors/windows resolved onto their walls, stairs, columns, structure, fixtures — without opening the file. The chat palette does the same automatically when a message mentions a floor, so the AI sees inside the xref instead of "one block reference". |
+| `CCFIND` / `CCFINDCLEAR` | **Target finder dry-run** (Stage 16B): a natural-language request → a `ResolvedIntent` with REAL counts + locations, **no changes made**. "add a column at every junction and corner of the ground floor" → loads `2bhk-L0.dwg`, runs the **wall-graph analysis** (corners / T-junctions / X-crossings / endpoints from the same centerline masters the healer unions) and reports "6 corners + 4 T-junctions = 10 candidate points", each carried in `targetPoints`, highlighted with **transient** markers (never in the DWG — `CCFINDCLEAR` erases). Rooms ("the kitchen on L1") and named objects resolve too; a singular "the staircase" matching several **asks which** (ranked active-floor first); a nonexistent target reports not-found. Prints the intent JSON (files, handles, points, proposed tool-call/lisp path, confidence) — the exact contract the executor stage consumes. The chat palette runs the same resolver on action-like messages and presents the dry-run. |
 
 ## Doors & windows (procedural types + swap)
 
@@ -393,7 +394,10 @@ carson_2/
       ├─ AgentCommands.cs      # CCAGENT
       ├─ BuildingIndex.cs      # Stage 15 — cross-file object index + local embeddings + query API
       ├─ IndexTracker.cs       # Stage 15 — dirty-marking reactor (add/move/edit/delete)
-      └─ IndexCommands.cs      # Stage 15 — CCINDEX / CCINDEXQ
+      ├─ IndexCommands.cs      # Stage 15 — CCINDEX / CCINDEXQ
+      ├─ FloorReader.cs        # Stage 16A — side-load a floor's DWG -> in-memory FloorModel + summary
+      ├─ TargetFinder.cs       # Stage 16B — intent parse + wall-graph corners/junctions -> ResolvedIntent
+      └─ FinderCommands.cs     # Stage 16 — CCFLOORREAD / CCFIND / CCFINDCLEAR + transient dry-run markers
 ```
 
 ## Build
