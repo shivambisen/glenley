@@ -59,17 +59,34 @@ namespace CarsonCore
             PromptPointResult p = ed.GetPoint("\nSection placement point (clear area): ");
             if (p.Status != PromptStatus.OK) return;
 
+            CreateSection(a.Value, b.Value, vdir, p.Value, out string msg);
+            ed.WriteMessage("\n" + msg);
+        }
+
+        /// <summary>Deterministic core of CCSECTION — build + store a LIVE section view from a cut
+        /// line, viewing direction and placement point. Shared by the command and the Stage-17
+        /// executor tool. false = nothing drawn (see message).</summary>
+        internal static bool CreateSection(Point3d a, Point3d b, ViewDir vdir, Point3d placement, out string message)
+        {
+            List<Level> levels = null;
+            Txn.Run((tr, db) => levels = ProjectModel.EffectiveLevels(tr, db, BuildingModel.Load(tr, db)));
+            if (levels.Count == 0)
+            {
+                message = "No building levels — define them with CCLEVEL first.";
+                return false;
+            }
+
             // Reference level = the plan the cut was drawn in (nearest plan origin to the cut midpoint).
-            var mid = new Point3d((a.Value.X + b.Value.X) / 2, (a.Value.Y + b.Value.Y) / 2, 0);
+            var mid = new Point3d((a.X + b.X) / 2, (a.Y + b.Y) / 2, 0);
             int refLevel = levels.OrderBy(l => l.PlanOrigin.DistanceTo(mid)).First().Index;
 
             var view = new SectionView
             {
                 Id = Guid.NewGuid(),
-                CutA = a.Value,
-                CutB = b.Value,
+                CutA = a,
+                CutB = b,
                 RefLevel = refLevel,
-                Placement = p.Value,
+                Placement = placement,
                 Scale = 1.0,
                 Dir = vdir,
             };
@@ -81,7 +98,8 @@ namespace CarsonCore
                 SectionStore.Save(tr, db, view);
             });
             SectionReactor.Start();   // the view is LIVE from now on (12E)
-            ed.WriteMessage($"\nSection generated across {levels.Count} level(s), reference level {refLevel}.");
+            message = $"Section generated across {levels.Count} level(s), reference level {refLevel}.";
+            return true;
         }
 
         /// <summary>Force-rebuild every stored section/elevation NOW (12E's manual override — the auto
@@ -134,12 +152,29 @@ namespace CarsonCore
             PromptPointResult p = ed.GetPoint("\nElevation placement point (clear area): ");
             if (p.Status != PromptStatus.OK) return;
 
+            CreateElevation(face, bp.Value, p.Value, out string msg);
+            ed.WriteMessage("\n" + msg);
+        }
+
+        /// <summary>Deterministic core of CCELEVATION — face + a point inside the building + a
+        /// placement point → auto-computed view line + stored live elevation view. Shared by the
+        /// command and the Stage-17 executor tool. false = nothing drawn (see message).</summary>
+        internal static bool CreateElevation(string face, Point3d inside, Point3d placement, out string message)
+        {
+            List<Level> levels = null;
+            Txn.Run((tr, db) => levels = ProjectModel.EffectiveLevels(tr, db, BuildingModel.Load(tr, db)));
+            if (levels.Count == 0)
+            {
+                message = "No building levels — define them with CCLEVEL first.";
+                return false;
+            }
+
             // Reference plan = the one whose registered origin is nearest the picked point.
             Level refLvl = levels[0];
             double bestD = double.MaxValue;
             foreach (Level l in levels)
             {
-                double d = l.PlanOrigin.DistanceTo(bp.Value);
+                double d = l.PlanOrigin.DistanceTo(inside);
                 if (d < bestD) { bestD = d; refLvl = l; }
             }
             var origins = new List<Point3d>();
@@ -171,8 +206,8 @@ namespace CarsonCore
             }
             if (minX > maxX)
             {
-                ed.WriteMessage("\nNo walls found to elevate.");
-                return;
+                message = "No walls found to elevate.";
+                return false;
             }
 
             // View line just OUTSIDE the chosen face, running so the face reads the right way round
@@ -193,7 +228,7 @@ namespace CarsonCore
                 CutA = a,
                 CutB = b,
                 RefLevel = refLvl.Index,
-                Placement = p.Value,
+                Placement = placement,
                 Scale = 1.0,
                 Dir = dir,
                 Elevation = true,
@@ -205,7 +240,8 @@ namespace CarsonCore
                 SectionStore.Save(tr, db, view);
             });
             SectionReactor.Start();   // the view is LIVE from now on (12E)
-            ed.WriteMessage($"\n{face} elevation generated across {levels.Count} level(s).");
+            message = $"{face} elevation generated across {levels.Count} level(s).";
+            return true;
         }
     }
 }

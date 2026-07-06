@@ -68,26 +68,11 @@ namespace CarsonCore
                 return;
             bool poche = pr.StringResult == "Yes";
 
-            Guid id = Guid.NewGuid();
+            Guid id = Guid.Empty;
             WallReactor.Suspend();
             try
             {
-                Txn.Run((tr, db) =>
-                {
-                    WallXData.EnsureRegApp(tr, db);
-                    LayerStandards.EnsureLayer(tr, db, ColsLayer);
-
-                    Entity geom = round
-                        ? (Entity)new Circle(centre, Vector3d.ZAxis, a / 2.0)
-                        : RectPolyline(centre, a, b);
-                    geom.SetDatabaseDefaults();
-                    geom.Layer = ColsLayer;
-                    ObjectId colId = Txn.AppendToModelSpace(tr, db, geom);
-                    geom.XData = WallXData.ColXData(id, round ? "Round" : "Rectangular", a, b, poche);
-
-                    if (poche)
-                        AddPoche(tr, db, colId);
-                });
+                Txn.Run((tr, db) => id = PlaceColumn(tr, db, centre, a, b, round, poche));
             }
             finally
             {
@@ -101,6 +86,29 @@ namespace CarsonCore
             ed.WriteMessage(
                 $"\nColumn {id:N} placed ({(round ? $"round Ø{a:0.#}" : $"rect {a:0.#}×{b:0.#}")}" +
                 $"{(poche ? ", poché" : string.Empty)}) on {ColsLayer}.");
+        }
+
+        /// <summary>Deterministic core: create one column (geometry + XData + optional poché) in
+        /// model space. Shared by CCCOL and the Stage-17 executor tools. The caller re-heals the
+        /// walls afterwards (and suspends the reactor around the write).</summary>
+        internal static Guid PlaceColumn(Transaction tr, Database db, Point3d centre, double a, double b,
+            bool round, bool poche)
+        {
+            var id = Guid.NewGuid();
+            WallXData.EnsureRegApp(tr, db);
+            LayerStandards.EnsureLayer(tr, db, ColsLayer);
+
+            Entity geom = round
+                ? (Entity)new Circle(centre, Vector3d.ZAxis, a / 2.0)
+                : RectPolyline(centre, a, b);
+            geom.SetDatabaseDefaults();
+            geom.Layer = ColsLayer;
+            ObjectId colId = Txn.AppendToModelSpace(tr, db, geom);
+            geom.XData = WallXData.ColXData(id, round ? "Round" : "Rectangular", a, b, poche);
+
+            if (poche)
+                AddPoche(tr, db, colId);
+            return id;
         }
 
         private static Polyline RectPolyline(Point3d c, double width, double depth)

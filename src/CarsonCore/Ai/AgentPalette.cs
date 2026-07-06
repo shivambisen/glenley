@@ -16,37 +16,43 @@ using Microsoft.Web.WebView2.WinForms;
 namespace CarsonCore
 {
     /// <summary>
-    /// Stage 14: the CCAGENT chat palette — a WebView2 page (embedded chat.html, monochrome)
-    /// docked as an AutoCAD PaletteSet, talking straight to <see cref="LlmClient"/>. The bridge
-    /// is WebView2's own message channel (no localhost server like old Carson needed):
+    /// Stage 14/17: the CCAGENT chat palette — a WebView2 page (embedded chat.html, monochrome)
+    /// docked as an AutoCAD PaletteSet. The bridge is WebView2's own message channel:
     ///   JS -> C#: window.chrome.webview.postMessage({type: chat|provider|reset|ready, …})
-    ///   C# -> JS: window.onBridge({type: text|token_usage|status|done|error|reset_done, …})
-    /// Chat only — no tools, no drawing edits (that's Stage 15). Each turn carries a live
-    /// drawing summary so the model can answer "what's in this drawing".
+    ///   C# -> JS: window.onBridge({type: text|tool|token_usage|status|done|error|reset_done, …})
+    /// Since Stage 17 a turn runs through <see cref="Executor"/>: the model can CALL the
+    /// registered CC command tools (multi-round agentic loop with self-verification); each turn
+    /// still carries the live drawing summary + floor reads + the 16B dry-run resolution.
     /// </summary>
     internal static class AgentPalette
     {
         private const string SystemPrompt =
-@"You are Carson, an architectural drafting assistant living inside AutoCAD 2024 as the Carson Core
+@"You are Carson, an architectural drafting agent living inside AutoCAD 2024 as the Carson Core
 plugin (walls, openings, rooms, stairs, structure, sections, schedules, furnishing — all driven by
-deterministic CC commands, with a building organised as one host DWG plus xref'd floor/component
-files).
+deterministic CC command engines, with a building organised as one host DWG plus xref'd floor
+files). Coordinates are millimetres in host display coordinates.
 
-In this version of the palette you can TALK but not ACT: you have no tools yet, and you must never
-pretend to have executed a command. When the user asks for an action, explain the CC command(s)
-they would run (CCWALL, CCDOOR, CCROOM, CCFURNISH, CCSECTION, CCFLOOR, …) and what the command will
-do.
+You can ACT through your tools, and tools are the ONLY way you change the drawing. Every tool runs
+a deterministic Carson engine — never claim an action you did not perform with a tool, never invent
+geometry or coordinates, and never report success a tool result does not support.
 
-Every message includes a live read-only summary of the active drawing (project floors, levels,
-object counts by Carson marker / entity type / layer), and — when the message targets a floor — the
-REAL contents of that floor's DWG read through the xref. Answer questions about the drawing from
-those summaries — factually, without inventing objects that are not listed.
+Working rules:
+- When a TARGET FINDER DRY-RUN block is present it is the deterministic resolver's plan: present
+  its real counts and locations. If it carries a clarifyingQuestion, ask it VERBATIM and stop —
+  mutating tools are blocked while the target is ambiguous.
+- Otherwise, for a drawing-changing request: briefly state what you will do, then do it. If the
+  user's message is a plain confirmation of the previous dry-run ('yes', 'go ahead'), execute that
+  plan now using the resolver's exact targetPoints — do not re-derive them by eye. Use
+  resolve_target yourself whenever you need real points ('every corner', 'the staircase').
+- Multi-step requests: run the steps in order, reading each tool result before the next; a result
+  starting with 'error:' is a problem to diagnose (read_drawing, resolve_target), not to ignore.
+- The 'Drawing state after this step' / SELF-TEST lines are your verification — report from them.
+- If a dry-run block says proposedPath is lisp-editorial, that path is Stage 18 and not built:
+  say so; do not approximate it with tools.
 
-When a TARGET FINDER DRY-RUN block is present it was produced by Carson's deterministic resolver
-and its targets are already highlighted in the drawing: present its counts, locations and proposed
-(NOT executed) path to the user, ask its clarifying question verbatim when it has one, and never
-invent different numbers. Be concise; plain text only (no markdown headings); this is a narrow
-side panel.";
+Every message includes a live summary of the active drawing, and — when the message targets a
+floor — the REAL contents of that floor's DWG read through the xref. Answer questions factually
+from those summaries. Be concise; plain text only (no markdown); this is a narrow side panel.";
 
         private static PaletteSet? paletteSet;
         private static WebView2? webView;
@@ -174,26 +180,29 @@ side panel.";
             catch { }
 
             // 16B: action-like requests resolve to a deterministic DRY-RUN ResolvedIntent —
-            // counts, points, proposed path — highlighted transiently; the model presents it.
-            try { summary += ResolveDryRun(text); }
+            // counts, points, proposed path — highlighted transiently. Stage 17 also hands the
+            // intent itself to the executor for its guardrails (clarify gate, lisp handoff).
+            ResolvedIntent? intent = null;
+            try { summary += ResolveDryRun(text, out intent); }
             catch { }
 
             history.Add(new JsonObject { ["role"] = "user", ["content"] = text });
+            int userIdx = history.Count - 1;
 
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    (JsonArray content, string stop) = await LlmClient.ChatTurnAsync(
-                        history, SystemPrompt, summary, evt => Push(evt));
-                    history.Add(new JsonObject { ["role"] = "assistant", ["content"] = content });
+                    string stop = await Executor.RunTurnAsync(history, SystemPrompt, summary, intent, evt => Push(evt));
                     Push(new JsonObject { ["type"] = "done", ["stop_reason"] = stop });
                 }
                 catch (Exception ex)
                 {
-                    // Drop the failed user message so a retry doesn't send it twice.
-                    if (history.Count > 0)
-                        history.RemoveAt(history.Count - 1);
+                    // Nothing got a chance to happen → drop the user message so a retry doesn't
+                    // send it twice. If tool rounds already ran, keep the (still API-consistent)
+                    // partial history — the drawing may genuinely have changed.
+                    if (history.Count == userIdx + 1)
+                        history.RemoveAt(userIdx);
                     Push(new JsonObject { ["type"] = "error", ["error"] = ex.Message });
                 }
                 finally
@@ -204,11 +213,13 @@ side panel.";
         }
 
         /// <summary>Run the 16B target finder on the message (UI thread, read-only). Returns a
-        /// context block with the dry-run report + intent JSON, and highlights the targets
-        /// transiently — or "" when the message doesn't parse to a resolvable request.</summary>
-        private static string ResolveDryRun(string text)
+        /// context block with the dry-run report + intent JSON (and the intent itself for the
+        /// executor's guardrails), highlighting the targets transiently — or "" when the message
+        /// doesn't parse to a resolvable request.</summary>
+        private static string ResolveDryRun(string text, out ResolvedIntent? intentOut)
         {
-            return MainThread.Invoke(() =>
+            ResolvedIntent? resolved = null;
+            string block = MainThread.Invoke(() =>
             {
                 Document? doc = AcadApp.DocumentManager.MdiActiveDocument;
                 if (doc == null)
@@ -224,6 +235,7 @@ side panel.";
                     }
                     if (intent.Confidence <= 0.1)
                         return "";   // nothing structured recognized — plain chat
+                    resolved = intent;
                     if (intent.TargetPoints.Count > 0)
                         DryRunHighlight.Show(intent.TargetPoints);
                     return "\nTARGET FINDER DRY-RUN (deterministic resolver — NO changes were made"
@@ -232,6 +244,8 @@ side panel.";
                 }
                 catch { return ""; }
             });
+            intentOut = resolved;
+            return block;
         }
 
         // ---- C# -> JS ----

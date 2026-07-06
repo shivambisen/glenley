@@ -121,7 +121,7 @@ namespace CarsonCore
 
         // ---- drawing ----
 
-        private static void DrawPath(Transaction tr, Database db, List<Point3d> path, double w, double d,
+        internal static void DrawPath(Transaction tr, Database db, List<Point3d> path, double w, double d,
                                      int level, string marker, string layer)
         {
             LayerStandards.EnsureLayer(tr, db, layer);
@@ -144,7 +144,7 @@ namespace CarsonCore
             AddPoly(tr, ms, path, layer, false, WallXData.StructXData(marker, id, level, w, d), lt, overhead);
         }
 
-        private static void DrawBoundary(Transaction tr, Database db, List<Point3d> bnd, double thk,
+        internal static void DrawBoundary(Transaction tr, Database db, List<Point3d> bnd, double thk,
                                          int level, string marker, string layer)
         {
             LayerStandards.EnsureLayer(tr, db, layer);
@@ -201,7 +201,7 @@ namespace CarsonCore
             return TryGetInt(ed, "Level index", def, out level);
         }
 
-        private static double SlabDefault(int level)
+        internal static double SlabDefault(int level)
         {
             double def = 150.0;
             Txn.Run((tr, db) => { Level l = BuildingModel.Get(tr, db, level); if (l != null) def = l.SlabThickness; });

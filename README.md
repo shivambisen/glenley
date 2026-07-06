@@ -61,7 +61,7 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCFURNISH` | **Auto-furnish a room.** Pick inside a room → (confirm/assign type) → the solver places the template's furniture so everything fits **inside** and nothing overlaps walls / columns / stairs / door-swings / other furniture; counters run along walls and kitchen/bath get a **floor tile hatch** (scale 100, ~70% transparent, islanded around every fixture so the grid never draws over the WC/basin/shower); TV/mirror are **wall-mounted**. Shows a faded **ghost preview** — `Next` cycles alternate arrangements, `Accept` commits, `Cancel`/Esc draws nothing — and reports anything that didn't fit. |
 | *(rooms auto-update)* | When a bounding wall moves, each room **re-traces its boundary** and the area/tag update (via the heal cycle). |
 | *(CCSWAP / double-click a component)* | Property editor with a **live plan preview** of the selected variant — switch between catalog variants (**learned preset ↔ procedural**) and edit **rotation** + **size %**; regenerated in place. |
-| `CCAGENT` | Open the **Carson AI chat palette** (WebView2, monochrome): streamed Claude chat with per-message **token/cache badges**, a **provider toggle** (Claude subscription ↔ billed API key) and a live **drawing summary** as context — it can answer "what's in this drawing". Chat only for now (Stage 14); tool execution comes with the executor stage. |
+| `CCAGENT` | Open the **Carson AI chat palette** (WebView2, monochrome): streamed Claude chat with per-message **token/cache badges**, a **provider toggle** (Claude subscription ↔ billed API key) and a live **drawing summary** as context. Since **Stage 17 it ACTS**: the model calls the registered CC command tools (walls, columns, sections, elevations, doors/windows, rooms, furnish, stairs, beams/slabs, hatch, dims/tags) in a multi-round **agentic loop** — dry-run first, confirm, execute, **self-verify** — with every tool call shown as a ✓/✗ chip in the transcript. |
 | `CCINDEX` | Build/refresh the **Building Index** over **all project files** (host + side-loaded floors/components): every CC object → `{handle, file, level, type, layer, room, bbox, params, provenance}` + a short description embedded **locally** for NL retrieval. `Update` (default) rescans only **stale** files (tracker-touched or changed on disk), `Rebuild` scans all, `Status` reports staleness. Persists to `<host>.ccindex.json`. |
 | `CCINDEXQ` | Query the index from the command line (the target finder's API): `level=1 type=stair`, `type=door room=kitchen`, `file=L2`, `top=10`, plus free words as a **semantic text query** over the descriptions. |
 | `CCFLOORREAD` | **Read a floor through the xref** (Stage 16A): resolve a floor ("ground", `L2`, a level index/name; Enter = the active floor file) → its source DWG is side-loaded and the REAL contents print — walls with centerlines/widths, rooms with areas, doors/windows resolved onto their walls, stairs, columns, structure, fixtures — without opening the file. The chat palette does the same automatically when a message mentions a floor, so the AI sees inside the xref instead of "one block reference". |
@@ -262,8 +262,8 @@ coalesced idle heal landed just behind the save).
 ## AI shell — chat palette (Stage 14)
 
 The first slice of the AI controller (`ai-controller.md` §1/§9): **`CCAGENT`** opens a WebView2
-chat palette (monochrome, docked right) wired to Claude — **plain chat, no tools/actions yet**
-(the executor is Stage 15).
+chat palette (monochrome, docked right) wired to Claude. (Stage 14 was chat-only; the Stage-17
+executor below gave it tools.)
 
 - **Provider toggle** (`SUB`/`API` button, or env `CARSON_LLM_PROVIDER`, or
   `HKCU\Software\CarsonCore\LlmProvider`): *subscription* (default) authenticates with the Claude
@@ -320,6 +320,43 @@ Test: open the project host → `CCINDEX` Rebuild → per-type counts print. `CC
 `CCINDEX Status` shows the file stale with N object(s) touched → `CCINDEX` Update rescans just
 that file. Close + reopen AutoCAD → `CCINDEXQ` still answers (persisted index), `CCINDEX Status`
 reports any files edited while closed.
+
+## Executor brain — tool-call path (Stage 17)
+
+The **action layer** (`ai-controller.md` §5 TOOL-CALL, §7): a confirmed ResolvedIntent — or a
+direct, unambiguous command — is now **executed** through CC command tools, then verified.
+
+- **Tool Registry** (`Ai/ToolRegistry.cs`): the CC commands exposed as typed LLM tools —
+  `draw_wall`, `create_column_layout`, `draw_grid`, `draw_section`, `draw_elevation`, `add_door`/
+  `add_window`/`swap_opening`/`delete_opening`, `create_room`, `tag_room_areas`, `furnish_room`,
+  `draw_stair`, `draw_beam`/`draw_slab`, `hatch_area`, `place_component`, `add_dimension`/`add_tag`,
+  `update_views`, plus read-only `read_drawing` and `resolve_target`. Every tool **wraps the same
+  deterministic engine its interactive command runs** (no new geometry logic), takes host-mm
+  coordinates, and **routes edits into floor files** through the xref hit-test exactly like the
+  commands do (Stage 13).
+- **Agentic loop** (`Ai/Executor.cs`): a palette turn streams the reply; `tool_use` blocks execute
+  on the AutoCAD main thread, results return as `tool_result` blocks, and the model continues —
+  multi-step — until it stops calling tools (bounded rounds; the last round is tool-less so the
+  turn always ends in text).
+- **Crash containment** (old repo's `SafeExecuteTool`): a throwing tool becomes an `error: …`
+  result the loop recovers from — one buggy call never kills the chat turn.
+- **Self-verify gate** (old repo's self-test): after a mutating round the drawing is re-counted
+  (host entities + per-floor CC objects + stored views); *"nothing changed"* is handed back as a
+  problem to diagnose (bounded retries), and the real post-state grounds the model's report.
+- **Guardrails:** only registered tools exist (no free-draw, no raw entities); while the 16B
+  resolver's intent carries a **clarifying question**, mutating tools are **blocked** (ask first,
+  execute next turn); an intent whose path is **lisp-editorial** runs the turn with tools disabled
+  and is handed off to Stage 18 — never force-drawn.
+- **Tools are prompt-cached** (a breakpoint on the last definition), so the per-round overhead of
+  the registry is a cache read.
+
+Test: `CCAGENT` → *"add a column at every junction and corner of the ground floor"* → dry-run
+counts + highlights, the model asks to confirm → *"yes"* → `create_column_layout` runs with the
+resolver's exact points (✓ chip), columns appear, walls heal around them, and the reply reports
+the verified post-state. *"draw a section through the staircase"* → cut line proposed → confirm →
+`draw_section` builds the live view. *"label the rooms"* → `tag_room_areas` tags every room.
+A deliberately wrong point ("no wall found") comes back as an ✗ error chip the model recovers
+from; nothing outside the registered vocabulary can be drawn.
 
 ## Reactive walls
 
@@ -397,7 +434,9 @@ carson_2/
       ├─ IndexCommands.cs      # Stage 15 — CCINDEX / CCINDEXQ
       ├─ FloorReader.cs        # Stage 16A — side-load a floor's DWG -> in-memory FloorModel + summary
       ├─ TargetFinder.cs       # Stage 16B — intent parse + wall-graph corners/junctions -> ResolvedIntent
-      └─ FinderCommands.cs     # Stage 16 — CCFLOORREAD / CCFIND / CCFINDCLEAR + transient dry-run markers
+      ├─ FinderCommands.cs     # Stage 16 — CCFLOORREAD / CCFIND / CCFINDCLEAR + transient dry-run markers
+      ├─ ToolRegistry.cs       # Stage 17 — CC commands as typed LLM tools (wrap engines, no free-draw)
+      └─ Executor.cs           # Stage 17 — agentic loop: execute tool_use, SafeExecute, self-test gate
 ```
 
 ## Build

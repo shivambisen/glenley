@@ -155,7 +155,7 @@ namespace CarsonCore
 
         // ---- request building ----
 
-        private static SolveRequest BuildRequest(Transaction tr, Database db, RoomRecord room,
+        internal static SolveRequest BuildRequest(Transaction tr, Database db, RoomRecord room,
             FurnishingTemplate tmpl, List<string> unresolved)
         {
             var req = new SolveRequest
@@ -306,7 +306,7 @@ namespace CarsonCore
 
         // ---- commit ----
 
-        private static void Commit(Transaction tr, Database db, RoomRecord room, FurnishingTemplate tmpl, SolveResult res)
+        internal static void Commit(Transaction tr, Database db, RoomRecord room, FurnishingTemplate tmpl, SolveResult res)
         {
             // Clear this room's previous furnishing (components + floor tile).
             foreach (ComponentRecord c in ComponentStore.LoadAll(tr, db).Where(c => c.RoomId == room.Id).ToList())

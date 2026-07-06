@@ -113,6 +113,52 @@ namespace CarsonCore
                 ed.WriteMessage($"\nOnly {placed}/{treads} treads fit — re-run and add more flights for the rest.");
         }
 
+        /// <summary>Deterministic core of CCSTAIR given a known corner path (no jig) — solve
+        /// riser/tread from H, build the record + developed profile, draw the plan block, refresh
+        /// schedules. Shared with the Stage-17 executor tool. Returns a result message
+        /// ("error: …" when nothing was drawn).</summary>
+        internal static string CreateStair(List<Point3d> corners, double h, double w, int side)
+        {
+            CarsonTypes.RegisterAll();
+            if (corners == null || corners.Count < 2)
+                return "error: need at least two corner points (the footprint edge, start to end)";
+            if (h <= 0) h = Config.FloorToFloorHeight;
+            if (w <= 0) w = 1000.0;
+            side = side >= 0 ? 1 : -1;
+
+            StairSolution sol = StairSolver.Solve(h, 0, w, "straight");
+            if (!sol.Ok)
+                return "error: stair does not solve for H " + h.ToString("0") + ": " + sol.Message;
+
+            RailMode rail = ResolveRail(RailMode.Auto, 0, side);
+            List<Point3d> centerline = StairPath.Centerline(corners, w, side);
+
+            var rec = StairRecord.From(sol);
+            rec.Width = w;
+            rec.Side = side;
+            rec.Rail = (int)RailMode.Auto;
+            rec.Path = new List<Point3d>(corners);
+            rec.Profile = StairPath.Runs(centerline, rec.Risers, sol.Going, w);
+            rec.ComputeElevations();
+
+            int placed = 0;
+            Txn.Run((tr, db) =>
+            {
+                WallXData.EnsureRegApp(tr, db);
+                StairStore.Save(tr, db, rec);
+                List<StairSeg> segs = StairPath.Plan(centerline, sol.Going, w, sol.Treads, rail, out placed);
+                ObjectId btrId = BuildBlock(tr, db, segs, UpText(centerline, sol.Going, w));
+                InsertStairPlan(tr, db, btrId, rec, Layer);
+                Schedules.Refresh(tr, db);
+            });
+
+            string msg = $"stair created: {sol.Risers} risers R={sol.Riser:0.#} T={sol.Going:0.#}, " +
+                         $"{placed}/{sol.Treads} treads placed, {corners.Count - 1} flight(s), width {w:0}";
+            if (placed < sol.Treads)
+                msg += $" — WARNING only {placed}/{sol.Treads} treads fit; extend the corner path so all steps land";
+            return msg;
+        }
+
         [CommandMethod("CCSTAIRSEC")]
         public void CcStairSec()
         {

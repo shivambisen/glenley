@@ -46,6 +46,13 @@
   .badges { margin-top: 4px; font: 10px "Consolas", monospace; color: #666; }
   .badges span { border: 1px solid #333; padding: 0 5px; margin-right: 4px; }
   .badges span.hit { border-color: #666; color: #aaa; }
+  .msg.tool { margin-bottom: 6px; }
+  .toolchip {
+    display: inline-block; font: 10px "Consolas", monospace; color: #8a8a8a;
+    border: 1px solid #333; border-left: 2px solid #4a6; padding: 2px 8px;
+    max-width: 96%; white-space: pre-wrap; word-wrap: break-word;
+  }
+  .toolchip.bad { border-left-color: #a55; color: #b98; }
   .cursor::after { content: "▌"; animation: blink 1s step-start infinite; color: #888; }
   @keyframes blink { 50% { opacity: 0; } }
   footer { border-top: 1px solid #333; padding: 8px 10px; }
@@ -185,6 +192,19 @@
         if (!current) beginAssistant();
         current.text += evt.content;
         current.bubble.textContent = current.text;
+        scroll();
+        break;
+      case 'tool':
+        // A tool ran (Stage 17 executor). Close the streaming bubble (the next text delta
+        // opens a fresh one under the chip) and show what happened as a compact chip.
+        if (current) {
+          current.bubble.classList.remove('cursor');
+          if (!current.text) current.root.remove();
+          current = null;
+        }
+        var tm = el('div', 'msg tool', log);
+        var tc = el('div', 'toolchip' + (evt.ok ? '' : ' bad'), tm);
+        tc.textContent = (evt.ok ? '✓ ' : '✗ ') + evt.name + (evt.summary ? ' — ' + evt.summary : '');
         scroll();
         break;
       case 'token_usage':

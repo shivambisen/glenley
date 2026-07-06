@@ -65,20 +65,7 @@ namespace CarsonCore
             PromptResult txt = ed.GetString("\nTag text: ");
             if (txt.Status != PromptStatus.OK) return;
 
-            double h = TextH();
-            Txn.Run((tr, db) =>
-            {
-                LayerStandards.EnsureLayer(tr, db, "A-ANNO");
-                var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
-                var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
-
-                AddLine(tr, ms, arrow.Value, land.Value, "A-ANNO");
-                Vector3d dir = land.Value - arrow.Value;
-                AddArrow(tr, ms, arrow.Value, dir, h, "A-ANNO");
-                double dx = dir.X >= 0 ? h * 0.4 : -h * 0.4;
-                AddText(tr, ms, new Point3d(land.Value.X + dx, land.Value.Y + h * 0.3, 0), h, txt.StringResult, "A-ANNO",
-                    dir.X >= 0 ? TextHorizontalMode.TextLeft : TextHorizontalMode.TextRight);
-            });
+            Txn.Run((tr, db) => AddTag(tr, db, arrow.Value, land.Value, txt.StringResult));
             ed.WriteMessage("\nTag added.");
         }
 
@@ -146,7 +133,26 @@ namespace CarsonCore
             db.Dimdec = 0;                        // whole-mm
         }
 
-        private static void AddAligned(Transaction tr, Database db, Point3d a, Point3d b, Point3d loc)
+        /// <summary>Deterministic core of CCTAG — leader line + arrowhead + text on A-ANNO.
+        /// Shared by the command and the Stage-17 executor tool.</summary>
+        internal static void AddTag(Transaction tr, Database db, Point3d arrow, Point3d landing, string text)
+        {
+            double h = TextH();
+            LayerStandards.EnsureLayer(tr, db, "A-ANNO");
+            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+            var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+
+            AddLine(tr, ms, arrow, landing, "A-ANNO");
+            Vector3d dir = landing - arrow;
+            AddArrow(tr, ms, arrow, dir, h, "A-ANNO");
+            double dx = dir.X >= 0 ? h * 0.4 : -h * 0.4;
+            AddText(tr, ms, new Point3d(landing.X + dx, landing.Y + h * 0.3, 0), h, text, "A-ANNO",
+                dir.X >= 0 ? TextHorizontalMode.TextLeft : TextHorizontalMode.TextRight);
+        }
+
+        /// <summary>One aligned dimension on A-DIMS (whole-mm, Config scale) — the CCDIM core,
+        /// shared with the Stage-17 executor tool.</summary>
+        internal static void AddAligned(Transaction tr, Database db, Point3d a, Point3d b, Point3d loc)
         {
             var dim = new AlignedDimension(a, b, loc, string.Empty, db.Dimstyle);
             dim.SetDatabaseDefaults();

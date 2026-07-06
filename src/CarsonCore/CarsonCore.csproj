@@ -19,7 +19,7 @@
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
     <Company>Carson</Company>
     <Product>Carson Core</Product>
-    <Version>0.13.1</Version>
+    <Version>0.17.0</Version>
 
     <!-- Installed AutoCAD whose managed API we compile against. -->
     <AcadDir>C:\Program Files\Autodesk\AutoCAD 2024\</AcadDir>

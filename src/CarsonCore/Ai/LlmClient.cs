@@ -68,11 +68,15 @@ namespace CarsonCore
         /// event is pushed to <paramref name="onEvent"/>: {type:"text", content} deltas,
         /// {type:"token_usage", …} accounting (with the cache breakdown for the badges). Returns
         /// the completed assistant content blocks (append them to the history as the assistant
-        /// message) and the stop reason. Throws on transport/HTTP errors — the caller reports.</summary>
+        /// message) and the stop reason. Pass <paramref name="tools"/> (Anthropic tool schemas) to
+        /// let the model call them — stop reason "tool_use" then carries tool_use blocks in the
+        /// content (the Stage-17 executor loop). Throws on transport/HTTP errors — the caller
+        /// reports.</summary>
         internal static async Task<(JsonArray Content, string StopReason)> ChatTurnAsync(
-            JsonArray messages, string systemPrompt, string? contextBlock, Action<JsonObject> onEvent)
+            JsonArray messages, string systemPrompt, string? contextBlock, Action<JsonObject> onEvent,
+            JsonArray? tools = null)
         {
-            string payload = BuildBody(messages, systemPrompt, contextBlock).ToJsonString();
+            string payload = BuildBody(messages, systemPrompt, contextBlock, tools).ToJsonString();
 
             // Proactively exchange the refresh token if the subscription access token is (nearly)
             // expired, so we don't even send a request that's destined to 401.
@@ -139,7 +143,8 @@ namespace CarsonCore
             return await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
         }
 
-        private static JsonObject BuildBody(JsonArray messages, string systemPrompt, string? contextBlock)
+        private static JsonObject BuildBody(JsonArray messages, string systemPrompt, string? contextBlock,
+            JsonArray? tools = null)
         {
             JsonArray msgs = messages.DeepClone() as JsonArray ?? new JsonArray();
             MarkMessagesForCaching(msgs);
@@ -166,6 +171,18 @@ namespace CarsonCore
                 ["system"] = system,
                 ["messages"] = msgs
             };
+
+            // Tool definitions are static per build — a breakpoint on the LAST tool caches the
+            // whole tools block (it precedes system in Anthropic's prompt order, so the system
+            // breakpoint alone would not cover it).
+            if (tools is { Count: > 0 })
+            {
+                JsonArray t = tools.DeepClone() as JsonArray ?? new JsonArray();
+                if (t[t.Count - 1] is JsonObject lastTool)
+                    lastTool["cache_control"] = new JsonObject { ["type"] = "ephemeral" };
+                body["tools"] = t;
+            }
+
             LlmAuth.FinalizeBody(body);
             return body;
         }
@@ -383,7 +400,7 @@ namespace CarsonCore
 
                 if (Type == "tool_use")
                 {
-                    // Stage 15 executes these; Stage 14 just keeps the history well-formed.
+                    // The Stage-17 executor runs these against the ToolRegistry.
                     JsonObject input;
                     try { input = JsonNode.Parse(InputJson.Length == 0 ? "{}" : InputJson.ToString()) as JsonObject ?? new JsonObject(); }
                     catch (JsonException) { input = new JsonObject(); }
