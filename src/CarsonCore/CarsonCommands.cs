@@ -69,6 +69,10 @@ namespace CarsonCore
 
         public void Initialize()
         {
+            // NETLOAD runs on AutoCAD's main thread — record it so background work (the AI
+            // palette's streaming loop) can marshal drawing reads back onto it.
+            MainThread.Capture();
+
             // There may be no active document at load time; the null-check keeps load quiet.
             Document doc = Application.DocumentManager.MdiActiveDocument;
             doc?.Editor.WriteMessage($"\nCarson Core loaded {BuildStamp()}");

@@ -61,6 +61,7 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCFURNISH` | **Auto-furnish a room.** Pick inside a room → (confirm/assign type) → the solver places the template's furniture so everything fits **inside** and nothing overlaps walls / columns / stairs / door-swings / other furniture; counters run along walls and kitchen/bath get a **floor tile hatch** (scale 100, ~70% transparent, islanded around every fixture so the grid never draws over the WC/basin/shower); TV/mirror are **wall-mounted**. Shows a faded **ghost preview** — `Next` cycles alternate arrangements, `Accept` commits, `Cancel`/Esc draws nothing — and reports anything that didn't fit. |
 | *(rooms auto-update)* | When a bounding wall moves, each room **re-traces its boundary** and the area/tag update (via the heal cycle). |
 | *(CCSWAP / double-click a component)* | Property editor with a **live plan preview** of the selected variant — switch between catalog variants (**learned preset ↔ procedural**) and edit **rotation** + **size %**; regenerated in place. |
+| `CCAGENT` | Open the **Carson AI chat palette** (WebView2, monochrome): streamed Claude chat with per-message **token/cache badges**, a **provider toggle** (Claude subscription ↔ billed API key) and a live **drawing summary** as context — it can answer "what's in this drawing". Chat only for now (Stage 14); tool execution lands in Stage 15. |
 
 ## Doors & windows (procedural types + swap)
 
@@ -254,6 +255,37 @@ coalesced idle heal landed just behind the save).
    erase its component xref, save) → `CCSYNC` reports `[MISSING]`/`[EXTRA]`; `Adopt` records
    reality into the manifest, `Restore` re-attaches what the manifest expects.
 
+## AI shell — chat palette (Stage 14)
+
+The first slice of the AI controller (`ai-controller.md` §1/§9): **`CCAGENT`** opens a WebView2
+chat palette (monochrome, docked right) wired to Claude — **plain chat, no tools/actions yet**
+(the executor is Stage 15).
+
+- **Provider toggle** (`SUB`/`API` button, or env `CARSON_LLM_PROVIDER`, or
+  `HKCU\Software\CarsonCore\LlmProvider`): *subscription* (default) authenticates with the Claude
+  Code login (`%USERPROFILE%\.claude\.credentials.json`, Bearer + OAuth beta, auto-refreshes the
+  expired access token via the stored refresh token); *api* uses the billed `ANTHROPIC_API_KEY`
+  (env or `HKCU\Software\CarsonCore\ApiKey`).
+- **Model:** latest Sonnet by default; override via `CARSON_LLM_MODEL` env or the `LlmModel`
+  registry value.
+- **Prompt caching:** the static system prompt and the conversation tail carry ephemeral
+  breakpoints, so each turn re-reads the whole prior context at ~10% price; the per-turn **drawing
+  summary** rides *after* the system breakpoint so drawing changes never bust the cache. Each
+  reply shows badges: `cache hit/write/miss`, input (with cached count), output, ₹cost; the footer
+  tracks session cost + context %.
+- **Drawing context:** every message includes a live read-only summary of the active drawing —
+  project floors/components (manifest), levels, Carson object counts by marker, entity counts by
+  type/layer — so "what's in this drawing?" answers factually.
+
+Test: `NETLOAD` → `CCAGENT` → palette opens (command line prints provider + model) → ask
+*"what's in this drawing?"* → streamed reply describing floors/levels/counts; second message shows
+`cache hit` on its badge; the `SUB`/`API` button flips the provider (status line updates).
+
+Files: `src/CarsonCore/Ai/` — `LlmAuth.cs` (provider/auth/refresh), `LlmClient.cs` (streamed
+`/v1/messages` + caching + usage), `AgentPalette.cs` (PaletteSet + WebView2 bridge), `chat.html`
+(embedded UI), `DrawingSummary.cs`, `MainThread.cs` (background→UI-thread marshal),
+`AgentCommands.cs` (CCAGENT).
+
 ## Reactive walls
 
 The **centerline polyline is the editable master** (on the `CENTERLINE` layer, carrying
@@ -316,7 +348,15 @@ carson_2/
    ├─ SectionCommands.cs       # CCSECTION / CCELEVATION / CCSECTIONUPDATE (12C/12E/12F)
    ├─ ProjectModel.cs          # manifest (JSON + NOD mirror) + xref/side-load seams + file-aware levels (13)
    ├─ ProjectCommands.cs       # CCPROJECT / CCFLOOR / CCXCOMP / CCSYNC / CCWATCH (13)
-   └─ ProjectWatcher.cs        # auto-save floor tabs + auto-reload changed xrefs + auto-regen (13)
+   ├─ ProjectWatcher.cs        # auto-save floor tabs + auto-reload changed xrefs + auto-regen (13)
+   └─ Ai/                      # Stage 14 — the AI shell (ai-controller.md §1/§9)
+      ├─ LlmAuth.cs            # provider toggle (subscription/API), OAuth token refresh
+      ├─ LlmClient.cs          # streamed /v1/messages + prompt caching + token accounting
+      ├─ AgentPalette.cs       # PaletteSet + WebView2 + JS<->C# bridge
+      ├─ chat.html             # embedded monochrome chat UI
+      ├─ DrawingSummary.cs     # live "what's in this drawing" context block
+      ├─ MainThread.cs         # background->AutoCAD-main-thread marshal
+      └─ AgentCommands.cs      # CCAGENT
 ```
 
 ## Build

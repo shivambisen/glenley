@@ -9,8 +9,13 @@
     <LangVersion>latest</LangVersion>
     <Deterministic>true</Deterministic>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
-    <!-- AutoCAD's own runtime supplies these assemblies; never copy them. -->
-    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+    <!-- NuGet dependencies (WebView2, System.Text.Json chain) must sit next to CarsonCore.dll
+         for NETLOAD to resolve them; the AutoCAD API refs stay excluded via Private=false. -->
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+    <!-- Offline dev box: the NuGet vulnerability audit can't reach api.nuget.org (NU1900).
+         Packages restore from the local cache. -->
+    <NuGetAudit>false</NuGetAudit>
+    <NoWarn>$(NoWarn);NU1900</NoWarn>
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
     <Company>Carson</Company>
     <Product>Carson Core</Product>
@@ -33,6 +38,20 @@
     <Reference Include="System.Windows.Forms" />
     <Reference Include="System.Drawing" />
     <Reference Include="WindowsBase" />
+    <Reference Include="System.Net.Http" />
+  </ItemGroup>
+
+  <!-- Stage 14 AI shell: WebView2 hosts the chat palette; System.Text.Json is the LLM wire
+       format. Same pinned versions as old Carson — proven to load inside AutoCAD 2024 on this
+       machine, and present in the local NuGet cache (offline box). -->
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3967.48" />
+    <PackageReference Include="System.Text.Json" Version="10.0.7" />
+  </ItemGroup>
+
+  <!-- The chat page ships inside the DLL (NavigateToString) — no loose files to deploy. -->
+  <ItemGroup>
+    <EmbeddedResource Include="Ai\chat.html" />
   </ItemGroup>
 
   <!-- AutoCAD managed API. Copy Local = false: these live in the AutoCAD process already. -->
@@ -58,17 +77,24 @@
        Retries="0" avoids a 10s retry storm. -->
   <Target Name="CopyToLoadFolder" AfterTargets="Build">
     <MakeDir Directories="$(LoadDir)" />
-    <Copy SourceFiles="$(TargetPath)"
-          DestinationFiles="$(LoadDir)CarsonCore.dll"
+    <!-- The whole output tree, not just CarsonCore.dll: NETLOAD resolves the NuGet dependency
+         DLLs (WebView2, System.Text.Json chain) from the SAME folder, and WebView2 needs its
+         native loader at runtimes\win-x64\native\WebView2Loader.dll (mirrored subfolder). -->
+    <ItemGroup>
+      <_LoadFiles Include="$(TargetDir)**\*.dll" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_LoadFiles)"
+          DestinationFiles="@(_LoadFiles->'$(LoadDir)%(RecursiveDir)%(Filename)%(Extension)')"
           OverwriteReadOnlyFiles="true"
           Retries="0"
+          SkipUnchangedFiles="true"
           ContinueOnError="true">
       <Output TaskParameter="CopiedFiles" ItemName="_CarsonLoaded" />
     </Copy>
     <Message Importance="high" Condition="'@(_CarsonLoaded)' != ''"
-             Text="Carson: updated $(LoadDir)CarsonCore.dll — NETLOAD it in AutoCAD." />
+             Text="Carson: updated $(LoadDir) (CarsonCore.dll + dependencies) — NETLOAD CarsonCore.dll in AutoCAD." />
     <Message Importance="high" Condition="'@(_CarsonLoaded)' == ''"
-             Text="Carson: load\CarsonCore.dll is locked by a running AutoCAD and was NOT updated. Restart AutoCAD to load this build (fresh DLL: $(TargetPath))." />
+             Text="Carson: load\ is up to date or locked by a running AutoCAD. If locked, restart AutoCAD to load this build (fresh DLL: $(TargetPath))." />
   </Target>
 
 </Project>

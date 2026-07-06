@@ -1,0 +1,130 @@
+#nullable enable
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using Autodesk.AutoCAD.ApplicationServices;
+using Autodesk.AutoCAD.DatabaseServices;
+
+namespace CarsonCore
+{
+    /// <summary>
+    /// Stage 14: the short, always-current "what's in this drawing" context block sent with each
+    /// chat turn — levels, project floors, Carson object counts (by XData marker) and raw entity
+    /// counts by type/layer. Read-only, one model-space pass, gathered under a document lock on
+    /// the AutoCAD main thread (marshal through <see cref="MainThread"/> when off it). It rides
+    /// AFTER the cached system prompt, so a changed drawing never busts the prompt cache.
+    /// </summary>
+    internal static class DrawingSummary
+    {
+        private const int TopN = 12;
+
+        public static string Build()
+        {
+            return MainThread.Invoke(() =>
+            {
+                Document? doc = Application.DocumentManager.MdiActiveDocument;
+                if (doc == null)
+                    return "No drawing is open.";
+
+                var sb = new StringBuilder();
+                sb.AppendLine("CURRENT DRAWING (live summary, read-only):");
+                sb.AppendLine("file: " + SafeName(doc));
+
+                using (doc.LockDocument())
+                using (Transaction tr = doc.Database.TransactionManager.StartTransaction())
+                {
+                    AppendProject(sb, tr, doc.Database);
+                    AppendLevels(sb, tr, doc.Database);
+                    AppendCounts(sb, tr, doc.Database);
+                    tr.Commit();
+                }
+
+                return sb.ToString();
+            });
+        }
+
+        private static void AppendProject(StringBuilder sb, Transaction tr, Database db)
+        {
+            try
+            {
+                ProjectManifest? m = ProjectModel.Load(tr, db);
+                if (m == null)
+                    return;
+                sb.AppendLine($"project: '{m.Project}' — this file is the HOST; floors live in xref'd DWGs:");
+                foreach (FloorEntry f in m.Floors)
+                    sb.AppendLine($"  floor [{f.Level}] {f.Name} -> {f.File} (FFL {f.FFL:0}, h {f.Height:0})");
+                foreach (ComponentEntry c in m.Components)
+                    sb.AppendLine($"  component '{c.Name}' -> {c.File} (used by levels {string.Join(",", c.UsedBy)})");
+            }
+            catch { }
+        }
+
+        private static void AppendLevels(StringBuilder sb, Transaction tr, Database db)
+        {
+            try
+            {
+                List<Level> levels = BuildingModel.Load(tr, db);
+                if (levels.Count == 0)
+                    return;
+                sb.AppendLine("levels: " + string.Join("; ",
+                    levels.Select(l => $"[{l.Index}] {l.Name} FFL {l.FFL:0} h {l.Height:0}"
+                                       + (string.IsNullOrEmpty(l.SourceFile) ? "" : $" ({l.SourceFile})"))));
+            }
+            catch { }
+        }
+
+        private static void AppendCounts(StringBuilder sb, Transaction tr, Database db)
+        {
+            var byType = new Dictionary<string, int>();
+            var byLayer = new Dictionary<string, int>();
+            var byMarker = new Dictionary<string, int>();
+            int total = 0;
+
+            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+            var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+            foreach (ObjectId oid in ms)
+            {
+                if (!(tr.GetObject(oid, OpenMode.ForRead) is Entity ent))
+                    continue;
+                total++;
+                Bump(byType, ent.GetType().Name);
+                Bump(byLayer, ent.Layer ?? "0");
+                string? marker = null;
+                try { marker = WallXData.Marker(ent); } catch { }
+                if (marker != null)
+                    Bump(byMarker, marker);
+                // Xrefs are the floors — name them so the model knows the plans it "sees" live
+                // in other files.
+                if (ent is BlockReference br
+                    && tr.GetObject(br.BlockTableRecord, OpenMode.ForRead) is BlockTableRecord btr
+                    && btr.IsFromExternalReference)
+                    Bump(byType, $"Xref:{Path.GetFileNameWithoutExtension(btr.PathName ?? btr.Name)}");
+            }
+
+            sb.AppendLine($"model space: {total} entities");
+            if (byMarker.Count > 0)
+                sb.AppendLine("carson objects (by marker): " + Fmt(byMarker, byMarker.Count));
+            sb.AppendLine("by entity type: " + Fmt(byType, TopN));
+            sb.AppendLine("by layer: " + Fmt(byLayer, TopN));
+        }
+
+        private static void Bump(Dictionary<string, int> map, string key)
+            => map[key] = map.TryGetValue(key, out int n) ? n + 1 : 1;
+
+        private static string Fmt(Dictionary<string, int> map, int top)
+        {
+            var parts = map.OrderByDescending(kv => kv.Value).Take(top)
+                           .Select(kv => $"{kv.Key}={kv.Value}");
+            string s = string.Join(", ", parts);
+            return map.Count > top ? s + $", … (+{map.Count - top} more)" : s;
+        }
+
+        private static string SafeName(Document doc)
+        {
+            try { return Path.GetFileName(doc.Database.Filename); }
+            catch { return doc.Name; }
+        }
+    }
+}
