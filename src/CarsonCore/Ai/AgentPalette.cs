@@ -159,6 +159,12 @@ markdown headings); this is a narrow side panel.";
             try { summary = DrawingSummary.Build(); }
             catch (Exception ex) { summary = "Drawing summary unavailable: " + ex.Message; }
 
+            // 16A: when the message targets a floor ("the ground floor", "L2"…), read that
+            // floor's REAL geometry through the xref and give the model its true contents —
+            // the host summary alone only sees the floor as one block reference.
+            try { summary += FloorReader.AugmentContext(text); }
+            catch { }
+
             history.Add(new JsonObject { ["role"] = "user", ["content"] = text });
 
             _ = Task.Run(async () =>

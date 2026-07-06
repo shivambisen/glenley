@@ -1,0 +1,390 @@
+#nullable enable
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using Autodesk.AutoCAD.ApplicationServices;
+using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.Geometry;
+
+namespace CarsonCore
+{
+    // ---- the in-memory working model of one floor (file coordinates) ----
+
+    public sealed class WallInfo
+    {
+        public Guid Id; public string Role = ""; public double Width;
+        public List<Point3d> Centerline = new List<Point3d>();
+        public string Handle = "";
+        public double Length
+        {
+            get
+            {
+                double l = 0;
+                for (int i = 0; i + 1 < Centerline.Count; i++) l += Centerline[i].DistanceTo(Centerline[i + 1]);
+                return l;
+            }
+        }
+    }
+
+    public sealed class ColumnInfo { public Guid Id; public string Shape = ""; public double A, B; public Point3d Center; public string Handle = ""; }
+    public sealed class OpeningInfo { public Guid Id; public string Family = ""; public string TypeKey = ""; public double Width; public Guid WallId; public Point3d Center; }
+    public sealed class RoomInfo
+    {
+        public Guid Id; public string Name = ""; public string Type = ""; public double AreaM2;
+        public List<Point3d> Boundary = new List<Point3d>(); public Point3d Centroid; public int Doors;
+    }
+    public sealed class StairInfo { public Guid Id; public string TypeKey = ""; public double Width, Height; public int Risers; public List<Point3d> Path = new List<Point3d>(); public Point3d Centroid; }
+    public sealed class ComponentInfo { public Guid Id; public string Family = ""; public string TypeKey = ""; public Point3d Position; }
+    public sealed class StructInfo { public string Kind = ""; public Guid Id; public int Level; public double W, D; public Point3d Center; public string Handle = ""; }
+
+    /// <summary>A floor that can be read: which file, which level, where its xref sits in the host.</summary>
+    public sealed class FloorTarget
+    {
+        public string File = "";       // project-relative ("" = the plan lives in the host drawing)
+        public string AbsPath = "";
+        public int Level = -1;
+        public string LevelName = "";
+        public Vector3d Shift;         // file coords + Shift = host display coords
+    }
+
+    /// <summary>
+    /// Stage 16A — the cross-xref drawing reader (ai-controller.md §4 step 2→3). The HOST only
+    /// shows a floor as one xref BlockReference, so "what's inside the ground floor" is
+    /// unanswerable from the host summary. This reads the targeted floor's SOURCE DWG (open tab's
+    /// live db when it exists, else side-loaded read-only — the user never has to open the file)
+    /// and builds an in-memory <see cref="FloorModel"/> of its REAL CC entities: walls with
+    /// centerlines/widths, rooms with boundaries, openings resolved onto their walls, stairs,
+    /// columns, structure, fixtures. The 16B analyser queries this model; the chat palette
+    /// injects its summary whenever a message targets a floor.
+    /// </summary>
+    public sealed class FloorModel
+    {
+        public FloorTarget Target = new FloorTarget();
+        public List<WallInfo> Walls = new List<WallInfo>();
+        public List<ColumnInfo> Columns = new List<ColumnInfo>();
+        public List<OpeningInfo> Openings = new List<OpeningInfo>();
+        public List<RoomInfo> Rooms = new List<RoomInfo>();
+        public List<StairInfo> Stairs = new List<StairInfo>();
+        public List<ComponentInfo> Components = new List<ComponentInfo>();
+        public List<StructInfo> Structs = new List<StructInfo>();
+
+        public string FileName => Target.File.Length == 0 ? "(host drawing)" : Target.File;
+
+        /// <summary>The floor summary for the LLM context / command line — REAL contents, not the
+        /// host's "one block reference".</summary>
+        public string Summary(int maxLines = 60)
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine($"FLOOR {Target.LevelName} (level {Target.Level}) — file {FileName}, read directly from the source DWG:");
+
+            var byRole = Walls.GroupBy(w => $"{w.Role} {w.Width:0}mm").OrderByDescending(g => g.Count()).ToList();
+            sb.AppendLine($"walls: {Walls.Count} ({string.Join(", ", byRole.Select(g => $"{g.Count()}x {g.Key}"))}), " +
+                          $"total {Walls.Sum(w => w.Length) / 1000.0:0.0}m");
+            int shown = 0;
+            foreach (WallInfo w in Walls)
+            {
+                if (++shown > 16) { sb.AppendLine($"  … +{Walls.Count - 16} more walls"); break; }
+                Point3d a = w.Centerline.First(), b = w.Centerline.Last();
+                sb.AppendLine($"  wall {w.Role} {w.Width:0} ({a.X:0},{a.Y:0})->({b.X:0},{b.Y:0}) len {w.Length:0}");
+            }
+
+            if (Rooms.Count > 0)
+                sb.AppendLine("rooms: " + string.Join("; ", Rooms.Select(r =>
+                    $"'{r.Name}' ({r.Type}) {r.AreaM2:0.0} m2, {r.Doors} door(s), centre ({r.Centroid.X:0},{r.Centroid.Y:0})")));
+            var doors = Openings.Where(o => o.Family == "door").ToList();
+            var windows = Openings.Where(o => o.Family == "window").ToList();
+            if (doors.Count + windows.Count > 0)
+                sb.AppendLine($"openings: {doors.Count} door(s) [{string.Join(", ", doors.Select(d => $"{d.TypeKey} {d.Width:0} @({d.Center.X:0},{d.Center.Y:0})"))}], " +
+                              $"{windows.Count} window(s) [{string.Join(", ", windows.Select(w => $"{w.TypeKey} {w.Width:0}"))}]");
+            if (Columns.Count > 0)
+                sb.AppendLine($"columns: {Columns.Count} [{string.Join(", ", Columns.Take(12).Select(c => $"{c.Shape} {c.A:0}x{c.B:0} @({c.Center.X:0},{c.Center.Y:0})"))}]");
+            if (Stairs.Count > 0)
+                sb.AppendLine("stairs: " + string.Join("; ", Stairs.Select(s =>
+                    $"{s.TypeKey}, w {s.Width:0}, rising {s.Height:0} ({s.Risers} risers), centre ({s.Centroid.X:0},{s.Centroid.Y:0})")));
+            if (Structs.Count > 0)
+                sb.AppendLine("structure: " + string.Join(", ", Structs.GroupBy(s => s.Kind).Select(g => $"{g.Count()}x {g.Key}")));
+            if (Components.Count > 0)
+                sb.AppendLine("fixtures/furniture: " + string.Join(", ", Components.GroupBy(c => c.Family).Select(g => $"{g.Count()}x {g.Key}")));
+
+            var lines = sb.ToString().Split('\n');
+            return lines.Length <= maxLines ? sb.ToString() : string.Join("\n", lines.Take(maxLines)) + "\n  …";
+        }
+    }
+
+    public static class FloorReader
+    {
+        // ---- resolving "which floor" ----
+
+        /// <summary>Every file-bound floor of the project (manifest + levels), with its host shift.</summary>
+        public static List<FloorTarget> All(Transaction tr, Database hostDb)
+        {
+            var list = new List<FloorTarget>();
+            List<Level> levels = BuildingModel.Load(tr, hostDb);
+            List<ProjectModel.XrefInfo> xrefs = ProjectModel.ListXrefs(tr, hostDb);
+            foreach (Level l in levels)
+            {
+                var t = new FloorTarget { Level = l.Index, LevelName = l.Name, File = l.SourceFile ?? "" };
+                if (t.File.Length > 0)
+                {
+                    string? abs = ProjectModel.Resolve(hostDb, t.File);
+                    if (abs == null || !File.Exists(abs))
+                        continue;
+                    t.AbsPath = abs;
+                    ProjectModel.XrefInfo? x = xrefs.FirstOrDefault(v =>
+                        string.Equals(v.FullPath, abs, StringComparison.OrdinalIgnoreCase) && v.Inserts.Count > 0);
+                    if (x != null)
+                        t.Shift = x.Inserts[0].GetAsVector();
+                }
+                list.Add(t);
+            }
+            return list;
+        }
+
+        /// <summary>Resolve a floor spec — a level index ("0"), "ground"/"first"/"2nd floor",
+        /// "L2", a level name, or a file name fragment. Null with an explanation when nothing
+        /// (or the spec is ambiguous).</summary>
+        public static FloorTarget? Resolve(Transaction tr, Database hostDb, string spec, out string error)
+        {
+            error = "";
+            List<FloorTarget> all = All(tr, hostDb);
+            if (all.Count == 0) { error = "no levels/floors defined — CCLEVEL/CCFLOOR first"; return null; }
+            spec = (spec ?? "").Trim();
+            if (spec.Length == 0) { error = "empty floor reference"; return null; }
+
+            List<int> lvls = LevelRefs(spec, all);
+            var hits = all.Where(t => lvls.Contains(t.Level)).ToList();
+            if (hits.Count == 0)
+                hits = all.Where(t => t.File.IndexOf(spec, StringComparison.OrdinalIgnoreCase) >= 0
+                                   || t.LevelName.IndexOf(spec, StringComparison.OrdinalIgnoreCase) >= 0).ToList();
+            if (hits.Count == 1)
+                return hits[0];
+            error = hits.Count == 0
+                ? $"no floor matches '{spec}' — floors: {string.Join(", ", all.Select(t => $"[{t.Level}] {t.LevelName}"))}"
+                : $"'{spec}' matches several floors: {string.Join(", ", hits.Select(t => $"[{t.Level}] {t.LevelName}"))}";
+            return null;
+        }
+
+        /// <summary>The floor(s) a chat request refers to — level words ("ground floor", "2nd
+        /// floor", "level 1", "L0"), level names, or floor file names found in the text.</summary>
+        public static List<FloorTarget> FromText(Transaction tr, Database hostDb, string text)
+        {
+            List<FloorTarget> all = All(tr, hostDb);
+            var lvls = new HashSet<int>(LevelRefs(text, all));
+            var hits = all.Where(t => lvls.Contains(t.Level)).ToList();
+            foreach (FloorTarget t in all)
+                if (t.File.Length > 0
+                    && text.IndexOf(Path.GetFileNameWithoutExtension(t.File), StringComparison.OrdinalIgnoreCase) >= 0
+                    && !hits.Contains(t))
+                    hits.Add(t);
+            return hits;
+        }
+
+        /// <summary>Level indices referenced in free text.</summary>
+        private static List<int> LevelRefs(string text, List<FloorTarget> all)
+        {
+            string s = " " + (text ?? "").ToLowerInvariant() + " ";
+            var found = new HashSet<int>();
+
+            var words = new (string Word, int Level)[]
+            {
+                ("ground", 0), ("gf ", 0), ("first", 1), ("1st", 1), ("second", 2), ("2nd", 2),
+                ("third", 3), ("3rd", 3), ("fourth", 4), ("4th", 4), ("fifth", 5), ("5th", 5),
+                ("sixth", 6), ("6th", 6), ("seventh", 7), ("7th", 7), ("terrace", int.MaxValue),
+            };
+            foreach ((string w, int lvl) in words)
+                if (s.Contains(w) && lvl != int.MaxValue)
+                    found.Add(lvl);
+
+            // "level 2", "floor 2", "l2"
+            foreach (System.Text.RegularExpressions.Match m in
+                     System.Text.RegularExpressions.Regex.Matches(s, @"\b(?:level|floor|l)\s*(\d+)\b"))
+                if (int.TryParse(m.Groups[1].Value, out int n))
+                    found.Add(n);
+
+            // exact level-name mention ("Level 1" already caught; custom names like "Mezzanine")
+            foreach (FloorTarget t in all)
+                if (t.LevelName.Length > 2 && s.Contains(t.LevelName.ToLowerInvariant()))
+                    found.Add(t.Level);
+
+            return found.ToList();
+        }
+
+        /// <summary>The floor whose FILE is the active document, when it is one (CCFLOOR-style
+        /// active-floor context). Null when the active doc is the host / not a project floor.</summary>
+        public static FloorTarget? ActiveFloor(Transaction tr, Database hostDb)
+        {
+            Document? active = Application.DocumentManager.MdiActiveDocument;
+            string? path = null;
+            try { path = active == null ? null : Path.GetFullPath(active.Database.Filename); } catch { }
+            if (path == null)
+                return null;
+            return All(tr, hostDb).FirstOrDefault(t =>
+                string.Equals(t.AbsPath, path, StringComparison.OrdinalIgnoreCase));
+        }
+
+        // ---- reading the floor's REAL geometry ----
+
+        /// <summary>Read the floor into a working model. File-bound floors are read from their
+        /// SOURCE DWG (open tab live, else side-loaded) — never from the host's block summary.
+        /// Host-resident floors ("" file, single-DWG projects) read from the host db.</summary>
+        public static FloorModel Read(Transaction hostTr, Database hostDb, FloorTarget target)
+        {
+            var model = new FloorModel { Target = target };
+            if (target.File.Length == 0)
+                Collect(hostTr, hostDb, model);
+            else
+                ProjectEdit.ReadFloor(target.AbsPath, (t, d) => Collect(t, d, model));
+            return model;
+        }
+
+        private static void Collect(Transaction t, Database d, FloorModel m)
+        {
+            var handleByGuid = new Dictionary<Guid, string>();
+
+            var bt = (BlockTable)t.GetObject(d.BlockTableId, OpenMode.ForRead);
+            var ms = (BlockTableRecord)t.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+            foreach (ObjectId oid in ms)
+            {
+                if (!(t.GetObject(oid, OpenMode.ForRead) is Entity ent))
+                    continue;
+                string? marker = null;
+                try { marker = WallXData.Marker(ent); } catch { }
+                if (marker == null)
+                    continue;
+
+                if (marker == WallXData.AxisMarker
+                    && ent is Polyline pl
+                    && WallXData.ReadAxis(ent, out Guid wid, out string role, out double ww, out _))
+                {
+                    var w = new WallInfo { Id = wid, Role = role, Width = ww, Handle = ent.Handle.ToString() };
+                    for (int i = 0; i < pl.NumberOfVertices; i++)
+                        w.Centerline.Add(pl.GetPoint3dAt(i));
+                    m.Walls.Add(w);
+                    handleByGuid[wid] = w.Handle;
+                }
+                else if (marker == WallXData.ColMarker
+                         && WallXData.ReadCol(ent, out Guid cid, out string shape, out double a, out double b, out _))
+                {
+                    Point3d c;
+                    try
+                    {
+                        Extents3d ex = ent.GeometricExtents;
+                        c = new Point3d((ex.MinPoint.X + ex.MaxPoint.X) / 2, (ex.MinPoint.Y + ex.MaxPoint.Y) / 2, 0);
+                    }
+                    catch { continue; }
+                    m.Columns.Add(new ColumnInfo { Id = cid, Shape = shape, A = a, B = b, Center = c, Handle = ent.Handle.ToString() });
+                }
+                else if ((marker == WallXData.BeamMarker || marker == WallXData.SlabMarker
+                          || marker == WallXData.PlinthMarker || marker == WallXData.ParapetMarker)
+                         && WallXData.ReadStruct(ent, out string sm, out Guid sid, out int slvl, out double sw, out double sd))
+                {
+                    Point3d c = Point3d.Origin;
+                    try
+                    {
+                        Extents3d ex = ent.GeometricExtents;
+                        c = new Point3d((ex.MinPoint.X + ex.MaxPoint.X) / 2, (ex.MinPoint.Y + ex.MaxPoint.Y) / 2, 0);
+                    }
+                    catch { }
+                    m.Structs.Add(new StructInfo { Kind = sm.ToLowerInvariant(), Id = sid, Level = slvl, W = sw, D = sd, Center = c, Handle = ent.Handle.ToString() });
+                }
+            }
+
+            List<WallMaster> masters = WallBuilder.EnumerateMasters(t, d);
+            foreach (OpeningRecord o in OpeningStore.LoadAll(t, d))
+            {
+                WallMaster? host = masters.FirstOrDefault(x => x.Id == o.HostId);
+                if (host == null || !WallBuilder.PointAtDist(host.Centerline, o.PosDist, out Point3d c, out _))
+                    continue;
+                m.Openings.Add(new OpeningInfo
+                {
+                    Id = o.Id,
+                    Family = o.Family.ToLowerInvariant(),
+                    TypeKey = o.TypeKey,
+                    Width = o.Width,
+                    WallId = o.HostId,
+                    Center = c,
+                });
+            }
+
+            foreach (RoomRecord r in RoomStore.LoadAll(t, d))
+            {
+                if (r.Boundary.Count < 3)
+                    continue;
+                string disp = !string.IsNullOrWhiteSpace(r.Name) ? r.Name : RoomTypes.Display(r.Type);
+                if (string.IsNullOrWhiteSpace(disp)) disp = "room";
+                m.Rooms.Add(new RoomInfo
+                {
+                    Id = r.Id,
+                    Name = disp,
+                    Type = r.Type,
+                    AreaM2 = r.Area / 1e6,
+                    Boundary = new List<Point3d>(r.Boundary),
+                    Centroid = Centroid(r.Boundary),
+                    Doors = r.Doors.Count,
+                });
+            }
+
+            foreach (StairRecord s in StairStore.LoadAll(t, d))
+            {
+                if (s.Path.Count == 0)
+                    continue;
+                m.Stairs.Add(new StairInfo
+                {
+                    Id = s.Id,
+                    TypeKey = s.TypeKey,
+                    Width = s.Width,
+                    Height = s.Height,
+                    Risers = s.Risers,
+                    Path = new List<Point3d>(s.Path),
+                    Centroid = Centroid(s.Path),
+                });
+            }
+
+            foreach (ComponentRecord c in ComponentStore.LoadAll(t, d))
+                m.Components.Add(new ComponentInfo { Id = c.Id, Family = c.Family, TypeKey = c.TypeKey, Position = c.Position });
+        }
+
+        private static Point3d Centroid(IList<Point3d> pts)
+        {
+            double x = 0, y = 0;
+            foreach (Point3d p in pts) { x += p.X; y += p.Y; }
+            int n = Math.Max(1, pts.Count);
+            return new Point3d(x / n, y / n, 0);
+        }
+
+        // ---- the chat-context hook (16A: replace the host-only summary on demand) ----
+
+        /// <summary>When the user's message targets floor(s), read them and return their real
+        /// summaries for the LLM context (appended after the host drawing summary). Empty string
+        /// when no floor is referenced. Call on the UI thread (does DB work).</summary>
+        public static string AugmentContext(string userText)
+        {
+            return MainThread.Invoke(() =>
+            {
+                Document? doc = Application.DocumentManager.MdiActiveDocument;
+                if (doc == null)
+                    return "";
+                var sb = new StringBuilder();
+                try
+                {
+                    using (doc.LockDocument())
+                    using (Transaction tr = doc.Database.TransactionManager.StartTransaction())
+                    {
+                        List<FloorTarget> targets = FromText(tr, doc.Database, userText);
+                        foreach (FloorTarget t in targets.Take(2))   // cap the context size
+                        {
+                            FloorModel m = Read(tr, doc.Database, t);
+                            sb.AppendLine();
+                            sb.AppendLine(m.Summary());
+                        }
+                        tr.Commit();
+                    }
+                }
+                catch { /* context enrichment is best-effort */ }
+                return sb.ToString();
+            });
+        }
+    }
+}
