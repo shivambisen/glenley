@@ -76,6 +76,8 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCINGESTBUILD` | **Materialize the accepted candidates as CC objects** (checkpoint first): walls via the CC wall model, openings hosted on the nearest wall, rooms through Stage-9, columns, furniture from the Type Catalog — then Stage-3 heal + a **verify pass** that re-reads everything it claims to have built. Source geometry is never deleted. |
 | `CCINGESTCANCEL` | Discard the ingest session — nothing was built, the source is untouched. |
 | `CCINGESTTEST` | Draw a small **plain sample plan** (double-line walls, column square, door swing, room label, sofa block, stray squiggle — zero Carson objects) and classify it into a session: the Stage-21 acceptance loop before the real readers (Stages 22–24) exist. |
+| `CCTRACE` / `CCFROMSINGLELINE` | **Single-line plan → CC** (Stage 22): select the centerline entities (or pick a layer — dims/labels/symbols around the plan are swept in automatically), choose default exterior/interior thicknesses → the network is graphed (split at junctions, door **gaps bridged into one continuous wall**), enclosed loops become rooms **named from the labels inside them**, gaps become door/window candidates (a matching swing arc or window block confirms the type), and every linear dimension is **verified against the drawn segments** — all shown in the dry-run listing/ghosts BEFORE anything is built. Then `CCINGESTREVIEW` → `CCINGESTBUILD` as usual. Thickness-range dimensions (50–600 mm) near a wall set that wall's width. |
+| `CCTRACETEST` | Draw the built-in **single-line 2BHK sample** (13 centerlines with 3 arced + 1 bare door gap, 4 true dimensions, 5 room labels) and trace it — the Stage-22 acceptance loop. |
 | `CCFIND` / `CCFINDCLEAR` | **Target finder dry-run** (Stage 16B): a natural-language request → a `ResolvedIntent` with REAL counts + locations, **no changes made**. "add a column at every junction and corner of the ground floor" → loads `2bhk-L0.dwg`, runs the **wall-graph analysis** (corners / T-junctions / X-crossings / endpoints from the same centerline masters the healer unions) and reports "6 corners + 4 T-junctions = 10 candidate points", each carried in `targetPoints`, highlighted with **transient** markers (never in the DWG — `CCFINDCLEAR` erases). Rooms ("the kitchen on L1") and named objects resolve too; a singular "the staircase" matching several **asks which** (ranked active-floor first); a nonexistent target reports not-found. Prints the intent JSON (files, handles, points, proposed tool-call/lisp path, confidence) — the exact contract the executor stage consumes. The chat palette runs the same resolver on action-like messages and presents the dry-run. |
 
 ## Doors & windows (procedural types + swap)
@@ -509,7 +511,47 @@ Test: `CCINGESTTEST` → listing shows W/C/O/R/F candidates + 1 unclassified squ
 `CCINGESTREVIEW` (accept, or fix a width) → `CCINGESTBUILD` → CC walls heal, the door cuts in,
 the KITCHEN room records + tags, the sofa places; the squiggle stays flagged. Headless: the eval
 suite feeds a hand-built candidate model through accept → build → verify and proves a rejected
-candidate leaves nothing behind (`.\eval\run-eval.ps1` → `PASS 30/30`).
+candidate leaves nothing behind (`.\eval\run-eval.ps1` → `HEADLESS EVAL: GREEN`).
+
+## Single-line plan → CC (Stage 22)
+
+The first real ingestion modality on the Stage-21 pipeline: a plan drawn as wall **centerlines +
+dimensions + text labels** becomes CC double-line walls, rooms and openings — faithful
+reconstruction, dry-run first. One pure-geometry modality rule (`Ingest/SingleLine.cs`,
+`SingleLineNetworkRule`) does the whole network analysis over `SourceShape`s, so it is
+eval-testable headlessly:
+
+- **Network**: every fed line/polyline is a centerline (the user selected them as the plan).
+  Segments are split at crossings and T-touches, endpoints snapped into nodes, and **facing gaps
+  between collinear free ends bridged** — a gap in a centerline is a door/window the drafter left,
+  not two separate walls, so the wall runs continuous and the loop still closes.
+- **Walls**: planar faces are enumerated (interior loops vs. the outer face); an edge bordering
+  the outside becomes `EXT-WALLS`, edges between rooms `INT-WALLS`; collinear same-role runs merge
+  into ONE wall chain straight through T-junctions (the Stage-3 healer resolves the junctions).
+  Thickness: the chosen defaults (prompted, e.g. 230/115), overridable per wall in the review —
+  and a **thickness-range dimension (50–600 mm) near a wall sets that wall's width** directly.
+- **Dimensions**: every other linear dimension is matched to the two wall nodes it spans and
+  **verified against the drawn geometry**; the dry-run listing reports
+  `dimensions: n/n linear dimension(s) match the drawn segments (max deviation …)` — and calls
+  out every mismatch — BEFORE anything is built.
+- **Rooms**: each enclosed loop becomes a room candidate whose boundary is the centerline loop
+  **inset by half of each bordering wall's width** (it matches the double-line faces the build
+  draws), **named from the text label inside it** (type from the same keyword map the core
+  classifier uses); unlabeled loops are flagged. Built through the Stage-9 machinery.
+- **Openings**: each bridged gap becomes a door/window candidate — a **matching swing arc**
+  (radius ≈ gap) or a window block nearby confirms the family at high confidence; a bare gap
+  defaults by width at low confidence, flagged to confirm in review. Walls with no gap or symbol
+  stay solid (add openings later with `CCDOOR`/`add_door`).
+
+`CCTRACE` (alias `CCFROMSINGLELINE`) drives it: Selection or Layer mode (dims/labels/arcs/blocks
+around the plan's extents are swept in automatically), thickness prompts, then the standard
+review → build → verify. Rejecting everything still leaves the source untouched.
+
+Test: `CCTRACETEST` → 9 wall chains (4 EXT + 5 INT), 4 door candidates (2 arc-confirmed, 2 bare
+gaps), 5 rooms named LIVING / KITCHEN / BED ROOM / MASTER BED / TOILET, `dimensions: 4/4 …
+match` → `CCINGESTREVIEW` → `CCINGESTBUILD` → double-line walls with clean junctions, doors cut
+in, named+tagged rooms. Headless: the eval traces + builds the same 2BHK
+(`.\eval\run-eval.ps1` → `HEADLESS EVAL: GREEN`).
 
 ## Reactive walls
 
@@ -580,7 +622,9 @@ carson_2/
    │  ├─ IngestClassifier.cs   # pluggable layer⊕shape⊕text heuristics + AI-assist hook
    │  ├─ IngestOverlay.cs      # transient ghost overlay (confidence labels, review colors)
    │  ├─ IngestBuilder.cs      # accepted candidates -> CC objects + heal + Stage-9 + verify
-   │  └─ IngestCommands.cs     # CCCALIBRATE / CCINGEST* commands + the sample feed
+   │  ├─ IngestCommands.cs     # CCCALIBRATE / CCINGEST* commands + the sample feed
+   │  ├─ SingleLine.cs         # Stage 22 — centerline network -> walls/rooms/openings + dim verify
+   │  └─ SingleLineCommands.cs # Stage 22 — CCTRACE / CCFROMSINGLELINE / CCTRACETEST
    └─ Ai/                      # Stage 14 — the AI shell (ai-controller.md §1/§9)
       ├─ LlmAuth.cs            # provider toggle (subscription/API), OAuth token refresh
       ├─ LlmClient.cs          # streamed /v1/messages + prompt caching + token accounting

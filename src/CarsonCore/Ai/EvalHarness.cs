@@ -47,13 +47,17 @@ namespace CarsonCore
             var r = new Result();
             PureCases(r);
             IngestPureCases(r);
+            TracePureCases(r);
             bool synthetic = ModelCases(r);
             if (synthetic)
-                IngestBuildCases(r);   // builds at a far offset in the same throwaway drawing
+            {
+                IngestBuildCases(r);     // both build at far offsets in the same throwaway drawing
+                TraceBuildCase(r);
+            }
             else
             {
                 r.Skip++;
-                r.Lines.Add("SKIP  ingest build case — needs the synthetic (blank-drawing) model");
+                r.Lines.Add("SKIP  ingest/trace build cases — need the synthetic (blank-drawing) model");
             }
             return r;
         }
@@ -289,7 +293,107 @@ namespace CarsonCore
                 Anchor = new Point3d((x1 + x2) / 2, (y1 + y2) / 2, 0),
             };
 
-        // ---- group 3: resolver evals against a synthetic model (blank drawing only) ----
+        // ---- group 3: the Stage-22 single-line reader, pure part ----
+
+        /// <summary>An 8×6 m single-line shell + internal wall (all on one layer, no name hints),
+        /// optionally with a door gap in the internal wall or extra label/dimension shapes.</summary>
+        private static List<SourceShape> TraceRect(bool gap)
+        {
+            var s = new List<SourceShape>
+            {
+                IngLine("t1", 0, 0, 8000, 0, "P-SL"),
+                IngLine("t2", 8000, 0, 8000, 6000, "P-SL"),
+                IngLine("t3", 8000, 6000, 0, 6000, "P-SL"),
+                IngLine("t4", 0, 6000, 0, 0, "P-SL"),
+            };
+            if (gap)
+            {
+                s.Add(IngLine("t5", 4000, 0, 4000, 2550, "P-SL"));
+                s.Add(IngLine("t6", 4000, 3450, 4000, 6000, "P-SL"));
+            }
+            else
+            {
+                s.Add(IngLine("t5", 4000, 0, 4000, 6000, "P-SL"));
+            }
+            return s;
+        }
+
+        private static CandidateModel Trace(List<SourceShape> shapes, double extMm = 200,
+                                            double intMm = 150)
+            => IngestClassifier.Classify(shapes, new Calibration(),
+                new IIngestRule[] { new SingleLineNetworkRule(extMm, intMm) });
+
+        private static void TracePureCases(Result r)
+        {
+            Case(r, "trace: centerline rect + internal -> EXT/INT walls, two inset rooms", () =>
+            {
+                CandidateModel m = Trace(TraceRect(gap: false));
+                List<Candidate> walls = m.Items.Where(c => c.Kind == CandidateKind.Wall).ToList();
+                List<Candidate> rooms = m.Items.Where(c => c.Kind == CandidateKind.Room).ToList();
+                int ext = walls.Count(w => w.Role == "EXT-WALLS" && Math.Abs(w.Width - 200) < 1);
+                int inn = walls.Count(w => w.Role == "INT-WALLS" && Math.Abs(w.Width - 150) < 1);
+                if (walls.Count != 5 || ext != 4 || inn != 1)
+                    return $"expected 4 EXT + 1 INT walls, got {walls.Count} ({ext} ext, {inn} int)";
+                // each room's inner boundary: (4000-100-75) x (6000-2x100) = 3825 x 5800 mm
+                const double want = 3825.0 * 5800.0;
+                if (rooms.Count != 2 || rooms.Any(c => Math.Abs(RoomGeometry.Area(c.Path) - want) > 0.4e6))
+                    return $"expected 2 rooms of {want / 1e6:0.0} m2, got " +
+                           string.Join(", ", rooms.Select(c => (RoomGeometry.Area(c.Path) / 1e6).ToString("0.0")));
+                return null;
+            });
+
+            Case(r, "trace: gap in a centerline -> ONE continuous wall + a door there", () =>
+            {
+                CandidateModel m = Trace(TraceRect(gap: true));
+                Candidate wall = m.Items.FirstOrDefault(c => c.Kind == CandidateKind.Wall
+                    && c.Role == "INT-WALLS" && Math.Abs(WallBuilder.TotalLength(c.Path) - 6000) < 5);
+                Candidate door = m.Items.FirstOrDefault(c => c.Kind == CandidateKind.Opening);
+                return Expect(wall != null && door != null && door.Family == "door"
+                              && Math.Abs(door.Width - 900) < 5
+                              && Math.Abs(door.Center.X - 4000) < 5 && Math.Abs(door.Center.Y - 3000) < 5,
+                    $"wall6000={wall != null} door={door != null} " +
+                    $"w={(door == null ? 0 : door.Width):0} at " +
+                    $"({(door == null ? 0 : door.Center.X):0},{(door == null ? 0 : door.Center.Y):0})");
+            });
+
+            Case(r, "trace: labels inside the loops name the rooms", () =>
+            {
+                List<SourceShape> shapes = TraceRect(gap: false);
+                shapes.Add(new SourceShape { Id = "tx1", Kind = "text", Text = "KITCHEN",
+                    Pts = { new Point3d(2000, 3000, 0) }, Anchor = new Point3d(2000, 3000, 0) });
+                shapes.Add(new SourceShape { Id = "tx2", Kind = "text", Text = "BED ROOM",
+                    Pts = { new Point3d(6000, 3000, 0) }, Anchor = new Point3d(6000, 3000, 0) });
+                CandidateModel m = Trace(shapes);
+                List<Candidate> rooms = m.Items.Where(c => c.Kind == CandidateKind.Room).ToList();
+                return Expect(rooms.Count == 2
+                              && rooms.Any(c => c.Name == "KITCHEN" && c.RoomType == "kitchen")
+                              && rooms.Any(c => c.Name == "BED ROOM" && c.RoomType == "bedroom"),
+                    string.Join(" | ", rooms.Select(c => $"{c.Name}:{c.RoomType}")));
+            });
+
+            Case(r, "trace: dimensions verify segments; a thickness dim sets the wall width", () =>
+            {
+                List<SourceShape> shapes = TraceRect(gap: false);
+                shapes.Add(new SourceShape { Id = "d1", Kind = "dimension", Measurement = 8000,
+                    Pts = { new Point3d(0, 0, 0), new Point3d(8000, 0, 0) },
+                    Anchor = new Point3d(4000, -800, 0) });
+                shapes.Add(new SourceShape { Id = "d2", Kind = "dimension", Measurement = 6000,
+                    Pts = { new Point3d(0, 0, 0), new Point3d(0, 6000, 0) },
+                    Anchor = new Point3d(-800, 3000, 0) });
+                shapes.Add(new SourceShape { Id = "d3", Kind = "dimension", Measurement = 230,
+                    Pts = { new Point3d(3885, 3000, 0), new Point3d(4115, 3000, 0) },
+                    Anchor = new Point3d(4000, 3000, 0) });
+                CandidateModel m = Trace(shapes);
+                Candidate inner = m.Items.FirstOrDefault(c => c.Kind == CandidateKind.Wall
+                                                              && c.Role == "INT-WALLS");
+                string notes = string.Join(" ", m.Notes);
+                return Expect(inner != null && Math.Abs(inner.Width - 230) < 1
+                              && notes.Contains("2/2") && notes.Contains("match"),
+                    $"innerWidth={(inner == null ? 0 : inner.Width):0} notes='{Trunc(notes)}'");
+            });
+        }
+
+        // ---- group 4: resolver evals against a synthetic model (blank drawing only) ----
 
         private static bool ModelCases(Result r)
         {
@@ -378,7 +482,7 @@ namespace CarsonCore
             return true;
         }
 
-        // ---- group 4: the Stage-21 acceptance loop, headless — feed a hand-built candidate
+        // ---- group 5: the Stage-21 acceptance loop, headless — feed a hand-built candidate
         // model through accept -> build -> verify, at a far offset from the synthetic model ----
 
         private static void IngestBuildCases(Result r)
@@ -451,6 +555,58 @@ namespace CarsonCore
                 int compAfter = Txn.Run((tr, db) => ComponentStore.LoadAll(tr, db).Count);
                 return Expect(sofa.BuiltId == Guid.Empty && compAfter == compBefore,
                     $"components before={compBefore} after={compAfter}");
+            });
+        }
+
+        // ---- group 6: the Stage-22 acceptance — the single-line 2BHK, traced + built ----
+
+        private static void TraceBuildCase(Result r)
+        {
+            var basePt = new Point3d(40000, 0, 0);
+            CandidateModel m = IngestClassifier.Classify(SingleLineSample.Shapes(basePt),
+                new Calibration(), new IIngestRule[] { new SingleLineNetworkRule(230, 115) });
+
+            Case(r, "trace 2BHK: 9 walls, 4 door gaps, 5 labeled rooms, all dims verify", () =>
+            {
+                int walls = m.Items.Count(c => c.Kind == CandidateKind.Wall);
+                int doors = m.Items.Count(c => c.Kind == CandidateKind.Opening
+                                               && c.Family == "door");
+                List<Candidate> rooms = m.Items.Where(c => c.Kind == CandidateKind.Room).ToList();
+                string notes = string.Join(" ", m.Notes);
+                var wantNames = new[] { "LIVING", "KITCHEN", "BED ROOM", "MASTER BED", "TOILET" };
+                bool named = wantNames.All(nm => rooms.Any(c => c.Name == nm));
+                return Expect(walls == 9 && doors == 4 && rooms.Count == 5 && named
+                              && m.Unclassified.Count == 0
+                              && notes.Contains("4/4") && notes.Contains("match"),
+                    $"walls={walls} doors={doors} rooms={rooms.Count} " +
+                    $"[{string.Join(",", rooms.Select(c => c.Name))}] " +
+                    $"unclassified={m.Unclassified.Count} notes='{Trunc(notes)}'");
+            });
+
+            Case(r, "trace 2BHK: accept -> build -> walls healed, rooms named, doors hosted", () =>
+            {
+                foreach (Candidate c in m.Items)
+                    c.Status = CandidateStatus.Accepted;
+                string report = IngestBuilder.Build(m, takeCheckpoint: false);
+
+                bool wallsOk = Txn.Run((tr, db) =>
+                    m.Items.Where(c => c.Kind == CandidateKind.Wall)
+                           .All(c => c.BuiltId != Guid.Empty
+                                     && WallBuilder.GetMaster(tr, db, c.BuiltId) != null));
+                bool doorsOk = Txn.Run((tr, db) =>
+                {
+                    List<OpeningRecord> all = OpeningStore.LoadAll(tr, db);
+                    return m.Items.Where(c => c.Kind == CandidateKind.Opening)
+                                  .All(c => all.Any(o => o.Id == c.BuiltId));
+                });
+                bool roomsOk = Txn.Run((tr, db) =>
+                {
+                    List<RoomRecord> all = RoomStore.LoadAll(tr, db);
+                    return m.Items.Where(c => c.Kind == CandidateKind.Room)
+                                  .All(c => all.Any(x => x.Id == c.BuiltId && x.Name == c.Name));
+                });
+                return Expect(wallsOk && doorsOk && roomsOk && report.Contains("built and verified"),
+                    $"walls={wallsOk} doors={doorsOk} rooms={roomsOk} report: {Trunc(report)}");
             });
         }
 

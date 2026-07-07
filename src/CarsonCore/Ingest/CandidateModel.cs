@@ -102,6 +102,12 @@ namespace CarsonCore
                         s.Kind = "dimension";
                         s.Text = dim.DimensionText ?? "";
                         try { s.Measurement = dim.Measurement; } catch { }
+                        // What exactly is dimensioned — lets the single-line reader (Stage 22)
+                        // match a dimension to the wall nodes it spans.
+                        if (dim is RotatedDimension rd)
+                        { s.Pts.Add(rd.XLine1Point); s.Pts.Add(rd.XLine2Point); }
+                        else if (dim is AlignedDimension ad)
+                        { s.Pts.Add(ad.XLine1Point); s.Pts.Add(ad.XLine2Point); }
                         break;
                     case Hatch h:
                         s.Kind = "hatch";
@@ -219,6 +225,7 @@ namespace CarsonCore
         public List<Candidate> Items = new List<Candidate>();
         public List<SourceShape> Unclassified = new List<SourceShape>();
         public int DimsRead;                              // dimensions consumed as calibration hints
+        public List<string> Notes = new List<string>();  // analysis reports (dimension checks, …)
         private int nextSeq;
 
         public Candidate Add(CandidateKind kind)
@@ -247,6 +254,8 @@ namespace CarsonCore
             var sb = new StringBuilder();
             sb.Append($"INGEST CANDIDATES — {SourceDesc}");
             sb.Append($"\n  calibration: {Cal.Describe()}");
+            foreach (string n in Notes)
+                sb.Append("\n  " + n);
             foreach (Candidate c in Items)
                 sb.Append($"\n  [{c.Status,-8}] {c.Describe(Cal.Factor)}");
             if (DimsRead > 0)

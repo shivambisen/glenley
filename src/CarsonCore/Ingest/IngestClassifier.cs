@@ -483,21 +483,28 @@ namespace CarsonCore
             ("CORRIDOR", "corridor"), ("PASSAGE", "corridor"), ("LOBBY", "corridor"), ("HALL", "corridor"),
         };
 
+        /// <summary>Room-type key for a label text, or null when nothing matches. Shared with the
+        /// single-line reader (Stage 22), which names loop-rooms from the same keyword map.</summary>
+        internal static string Match(string text)
+        {
+            string t = (text ?? "").ToUpperInvariant();
+            return TypeWords.FirstOrDefault(tw => t.Contains(tw.Word)).Type;
+        }
+
         public void Run(ClassifyContext ctx)
         {
             foreach (SourceShape s in ctx.Free.Where(s => s.Kind == "text").ToList())
             {
-                string t = (s.Text ?? "").ToUpperInvariant();
-                (string Word, string Type) hit = TypeWords.FirstOrDefault(tw => t.Contains(tw.Word));
-                if (hit.Type == null)
+                string type = Match(s.Text);
+                if (type == null)
                     continue;   // other text (notes, titles) — review, don't guess
 
                 Candidate c = ctx.Model.Add(CandidateKind.Room);
                 c.Center = s.Anchor;          // seed
                 c.Name = (s.Text ?? "").Trim();
-                c.RoomType = hit.Type;
+                c.RoomType = type;
                 c.Confidence = 0.7;
-                c.Note = $"label '{c.Name}' reads as a {RoomTaxonomy.Display(hit.Type)} room";
+                c.Note = $"label '{c.Name}' reads as a {RoomTaxonomy.Display(type)} room";
                 c.SourceIds.Add(s.Id);
                 ctx.Consume(s);
             }
