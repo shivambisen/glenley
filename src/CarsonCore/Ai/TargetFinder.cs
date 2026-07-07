@@ -16,6 +16,7 @@ namespace CarsonCore
         public List<string> TargetFiles = new List<string>();
         public List<string> TargetHandles = new List<string>();
         public List<Point3d> TargetPoints = new List<Point3d>();
+        public List<Point3d> ProposedPolyline = new List<Point3d>();   // ghost preview path (e.g. a cut line)
         public List<string> LspRegions = new List<string>();   // provenance — empty until tracked
         public string IntendedChange = "";
         public string ProposedPath = "tool-call";       // proposed, NOT executed: tool-call | lisp-editorial
@@ -579,6 +580,8 @@ namespace CarsonCore
             intent.TargetPoints.Add(a);
             intent.TargetPoints.Add(target.Pt);
             intent.TargetPoints.Add(b);
+            intent.ProposedPolyline.Add(a);      // the ghost preview draws the proposed cut line itself
+            intent.ProposedPolyline.Add(b);
             intent.IntendedChange = $"create section: cut line through the {ty} at ({target.Pt.X:0},{target.Pt.Y:0}), {dirWord}";
             intent.ProposedPath = "tool-call";
             intent.Confidence = 0.85;

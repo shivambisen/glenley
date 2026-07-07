@@ -25,6 +25,15 @@ namespace CarsonCore
     ///  - LISP handoff: an intent whose proposedPath is lisp-editorial is Stage 18's job; the
     ///    turn runs WITHOUT tools so nothing can be force-drawn.
     /// </summary>
+    /// <summary>What a palette turn actually did — the 19d preview gate decides from this whether
+    /// the turn ENDED IN A PROPOSAL (nothing mutated + a plan/diff on the table → Apply/Reject).</summary>
+    internal sealed class TurnResult
+    {
+        public string Stop = "end_turn";
+        public bool Mutated;            // a mutating tool ran successfully this turn
+        public string FinalText = "";   // the last assistant text (diff detection)
+    }
+
     internal static class Executor
     {
         private const int MaxRounds = 8;         // model↔tools iterations per user turn
@@ -32,10 +41,12 @@ namespace CarsonCore
 
         /// <summary>Run one full palette turn (possibly many model/tool rounds). Appends every
         /// assistant + tool_result message to <paramref name="history"/> (kept API-consistent even
-        /// on failure) and returns the final stop reason.</summary>
-        internal static async Task<string> RunTurnAsync(JsonArray history, string systemPrompt,
+        /// on failure) and returns what happened (stop reason, whether the drawing changed, the
+        /// final text).</summary>
+        internal static async Task<TurnResult> RunTurnAsync(JsonArray history, string systemPrompt,
             string contextBlock, ResolvedIntent? intent, Action<JsonObject> onEvent)
         {
+            var turn = new TurnResult();
             // Self-heal first: an interrupted earlier turn (dropped stream, crash) may have left
             // tool_use blocks without their tool_result replies — the API 400s on EVERY later
             // message until they are answered. Patch synthetic error results in so the chat
@@ -61,17 +72,22 @@ namespace CarsonCore
             bool clarifyFirst = intent != null && intent.ClarifyingQuestion.Length > 0;
 
             int selfTests = 0;
-            string finalStop = "end_turn";
             for (int round = 1; round <= MaxRounds; round++)
             {
                 // Last round runs WITHOUT tools so the turn always ends in text for the user.
                 JsonArray? tools = round < MaxRounds ? ToolRegistry.Definitions() : null;
                 (JsonArray content, string stop) = await LlmClient.ChatTurnAsync(
                     history, systemPrompt, contextBlock, onEvent, tools);
-                finalStop = stop;
+                turn.Stop = stop;
 
                 if (content.Count > 0)
                     history.Add(new JsonObject { ["role"] = "assistant", ["content"] = content });
+
+                string textThisRound = string.Join("\n", content.OfType<JsonObject>()
+                    .Where(b => b["type"]?.GetValue<string>() == "text")
+                    .Select(b => b["text"]?.GetValue<string>() ?? ""));
+                if (textThisRound.Trim().Length > 0)
+                    turn.FinalText = textThisRound;
 
                 // Execute whenever tool_use blocks EXIST — not only when stop == "tool_use". A
                 // max_tokens truncation or a dropped stream can return completed tool_use blocks
@@ -110,6 +126,8 @@ namespace CarsonCore
                         clarifyFirst = false;
                     if (!isErr)
                         anySucceeded = true;
+                    if (!isErr && ToolRegistry.IsMutating(name))
+                        turn.Mutated = true;
                     onEvent(new JsonObject
                     {
                         ["type"] = "tool",
@@ -160,7 +178,7 @@ namespace CarsonCore
                 history.Add(new JsonObject { ["role"] = "user", ["content"] = results });
             }
 
-            return finalStop;
+            return turn;
         }
 
         private static string Name(JsonObject use) => use["name"]?.GetValue<string>() ?? "";

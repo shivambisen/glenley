@@ -91,6 +91,12 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
         private static readonly JsonArray history = new JsonArray();
         private static volatile bool busy;
 
+        // 19d: a turn that ENDED IN A PROPOSAL (dry-run plan / .lsp diff shown, nothing mutated)
+        // arms an Apply/Reject bar. Apply re-enters the turn as an explicit confirmation; Reject
+        // discards — highlights cleared, nothing ran, nothing to undo.
+        private static ResolvedIntent? pendingIntent;
+        private static string pendingKind = "";   // "" | "tool" | "lsp-diff"
+
         /// <summary>Open (or re-show) the palette. Runs on the AutoCAD UI thread (CCAGENT).</summary>
         public static void Show()
         {
@@ -173,6 +179,12 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
                     case "chat":
                         StartTurn(msg?["text"]?.GetValue<string>() ?? string.Empty);
                         break;
+                    case "apply":
+                        ApplyPending();
+                        break;
+                    case "reject":
+                        RejectPending();
+                        break;
                 }
             }
             catch (Exception ex)
@@ -198,6 +210,7 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
             }
 
             busy = true;
+            ClearPending();   // a new message supersedes any un-answered proposal
 
             // Drawing summary is DB work — gather it here on the UI thread (WebMessageReceived
             // runs on it), before the streaming hops to a background thread.
@@ -258,8 +271,9 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
             {
                 try
                 {
-                    string stop = await Executor.RunTurnAsync(history, systemPrompt, summary, intent, evt => Push(evt));
-                    Push(new JsonObject { ["type"] = "done", ["stop_reason"] = stop });
+                    TurnResult turn = await Executor.RunTurnAsync(history, systemPrompt, summary, intent, evt => Push(evt));
+                    Push(new JsonObject { ["type"] = "done", ["stop_reason"] = turn.Stop });
+                    OfferPending(intent, turn);
                 }
                 catch (Exception ex)
                 {
@@ -275,6 +289,86 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
                     busy = false;
                 }
             });
+        }
+
+        // ---- 19d: change preview + apply/reject ----
+
+        /// <summary>Arm the Apply/Reject bar when the turn ended in a PROPOSAL: nothing mutated,
+        /// and either the resolver produced an executable plan (preview = target stars + ghost cut
+        /// line) or the model printed a SEARCH/REPLACE .lsp diff (preview = the diff text itself).</summary>
+        private static void OfferPending(ResolvedIntent? intent, TurnResult turn)
+        {
+            if (turn.Mutated)
+                return;
+
+            bool diff = turn.FinalText.Contains("<<<<<<< SEARCH") && turn.FinalText.Contains(">>>>>>> REPLACE");
+            bool plan = intent != null && intent.Action != "query" && intent.ClarifyingQuestion.Length == 0
+                        && intent.Confidence > 0.1
+                        && (intent.TargetPoints.Count > 0 || intent.ProposedPolyline.Count > 0);
+            if (!diff && !plan)
+                return;
+
+            pendingIntent = intent;
+            pendingKind = diff ? "lsp-diff" : "tool";
+            string label = diff
+                ? "proposed .lsp edit (diff above)"
+                : (intent!.IntendedChange.Length > 0 ? intent.IntendedChange : intent.Action + " (dry-run above)");
+
+            // Keep the preview visible while the user decides (the resolve-time transients only
+            // live 5 s) — re-show with a long life; Apply/Reject/next message clears them.
+            if (pendingKind == "tool")
+            {
+                try
+                {
+                    MainThread.Invoke(() =>
+                    {
+                        if (pendingIntent!.TargetPoints.Count > 0)
+                            DryRunHighlight.Show(pendingIntent.TargetPoints, lifeMs: 120000);
+                        if (pendingIntent.ProposedPolyline.Count >= 2)
+                            DryRunHighlight.ShowPath(pendingIntent.ProposedPolyline, lifeMs: 120000);
+                        return true;
+                    });
+                }
+                catch { }
+            }
+            Push(new JsonObject { ["type"] = "plan", ["label"] = label, ["kind"] = pendingKind });
+        }
+
+        private static void ApplyPending()
+        {
+            string kind = pendingKind;
+            if (kind.Length == 0)
+                return;
+            ClearPending();
+            string confirm = kind == "lsp-diff"
+                ? "Yes — apply the previewed .lsp edit now: call apply_lsp_edit with confirm=true using " +
+                  "EXACTLY the SEARCH/REPLACE diff you showed."
+                : "Yes — apply the proposed plan exactly as previewed, using the resolver's exact target " +
+                  "points. Do not re-derive targets.";
+            StartTurn(confirm);
+        }
+
+        private static void RejectPending()
+        {
+            if (pendingKind.Length == 0)
+                return;
+            ClearPending();
+            Push(new JsonObject
+            {
+                ["type"] = "tool",
+                ["name"] = "rejected",
+                ["ok"] = true,
+                ["summary"] = "proposal discarded — nothing was drawn or changed",
+            });
+        }
+
+        private static void ClearPending()
+        {
+            pendingIntent = null;
+            pendingKind = "";
+            Push(new JsonObject { ["type"] = "plan_done" });
+            try { MainThread.Invoke(() => { DryRunHighlight.Clear(); return true; }); }
+            catch { }
         }
 
         /// <summary>Everything the palette assembles per turn (summary + floor reads + mentions +
@@ -343,6 +437,8 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
                     resolved = intent;
                     if (intent.TargetPoints.Count > 0)
                         DryRunHighlight.Show(intent.TargetPoints);
+                    if (intent.ProposedPolyline.Count >= 2)               // 19d ghost: the proposed geometry
+                        DryRunHighlight.ShowPath(intent.ProposedPolyline);
                     return "\nTARGET FINDER DRY-RUN (deterministic resolver — NO changes were made"
                          + (intent.TargetPoints.Count > 0 ? "; targets are highlighted in the drawing" : "")
                          + "):\n" + intent.Report + "\nResolvedIntent: " + intent.ToJson() + "\n";

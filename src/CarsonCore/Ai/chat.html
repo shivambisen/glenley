@@ -55,6 +55,21 @@
   .toolchip.bad { border-left-color: #a55; color: #b98; }
   .cursor::after { content: "▌"; animation: blink 1s step-start infinite; color: #888; }
   @keyframes blink { 50% { opacity: 0; } }
+  #plan {
+    display: none; align-items: center; gap: 8px;
+    padding: 8px 10px; border-top: 1px solid #333; background: #202020;
+  }
+  #plan .lbl {
+    flex: 1; color: #aaa; font-size: 11px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  #plan button {
+    background: none; font: 11px "Consolas", monospace; padding: 3px 12px; cursor: pointer;
+  }
+  #plan #applyBtn { border: 1px solid #4a6; color: #9c8; }
+  #plan #applyBtn:hover { border-color: #6c8; color: #cfa; }
+  #plan #rejectBtn { border: 1px solid #a55; color: #b98; }
+  #plan #rejectBtn:hover { border-color: #c77; color: #dba; }
   footer { border-top: 1px solid #333; padding: 8px 10px; }
   #input {
     width: 100%; background: #232323; color: #ddd;
@@ -80,6 +95,11 @@
   </header>
   <div id="warn"></div>
   <div id="log"></div>
+  <div id="plan">
+    <span class="lbl" id="planLabel"></span>
+    <button id="applyBtn" title="Run the previewed change">APPLY</button>
+    <button id="rejectBtn" title="Discard — nothing is drawn or changed">REJECT</button>
+  </div>
   <footer>
     <textarea id="input" placeholder="Ask about the drawing…  (Enter to send, Shift+Enter for a new line)"></textarea>
     <div class="hint"><span id="session"></span><span id="ctx"></span></div>
@@ -95,6 +115,11 @@
   var warnEl = document.getElementById('warn');
   var sessionEl = document.getElementById('session');
   var ctxEl = document.getElementById('ctx');
+
+  var planEl = document.getElementById('plan');
+  var planLabel = document.getElementById('planLabel');
+  var applyBtn = document.getElementById('applyBtn');
+  var rejectBtn = document.getElementById('rejectBtn');
 
   var provider = 'subscription';
   var busy = false;
@@ -163,10 +188,13 @@
     if (!b) input.focus();
   }
 
+  function hidePlan() { planEl.style.display = 'none'; planLabel.textContent = ''; }
+
   function send() {
     var text = input.value.trim();
     if (!text || busy) return;
     input.value = '';
+    hidePlan();
     addUser(text);
     beginAssistant();
     setBusy(true);
@@ -216,6 +244,15 @@
         finishAssistant();
         setBusy(false);
         break;
+      case 'plan':
+        // 19d: the turn ended in a proposal — offer Apply/Reject.
+        planLabel.textContent = evt.label || 'proposed change';
+        planEl.style.display = 'flex';
+        scroll();
+        break;
+      case 'plan_done':
+        hidePlan();
+        break;
       case 'error':
         addError(evt.error || 'error');
         break;
@@ -223,6 +260,7 @@
         log.innerHTML = '';
         sessionEl.textContent = '';
         ctxEl.textContent = '';
+        hidePlan();
         break;
     }
   };
@@ -235,6 +273,18 @@
     post({ type: 'provider', value: provider === 'api' ? 'subscription' : 'api' });
   });
   resetBtn.addEventListener('click', function () { post({ type: 'reset' }); });
+  applyBtn.addEventListener('click', function () {
+    if (busy) return;
+    hidePlan();
+    addUser('▶ apply');
+    beginAssistant();
+    setBusy(true);
+    post({ type: 'apply' });
+  });
+  rejectBtn.addEventListener('click', function () {
+    hidePlan();
+    post({ type: 'reject' });
+  });
 
   post({ type: 'ready' });
   input.focus();

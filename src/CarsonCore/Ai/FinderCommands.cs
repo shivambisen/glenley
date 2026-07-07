@@ -13,8 +13,10 @@ using Autodesk.AutoCAD.Runtime;
 namespace CarsonCore
 {
     /// <summary>Transient (never database-resident) markers for the finder's dry-run: a small red
-    /// star at every identified target point. Auto-clears after 5 seconds, on the next dry-run,
-    /// or via CCFINDCLEAR. Drawing NOTHING into the DWG is the point.</summary>
+    /// star at every identified target point, and — when the resolver proposes concrete geometry
+    /// (a section cut line) — a dashed GHOST polyline of the proposed change (Stage 19d preview).
+    /// Auto-clears after a few seconds (longer while an Apply/Reject decision is pending), on the
+    /// next dry-run, or via CCFINDCLEAR. Drawing NOTHING into the DWG is the point.</summary>
     public static class DryRunHighlight
     {
         private const double R = 90.0;      // star outer radius, mm
@@ -22,7 +24,7 @@ namespace CarsonCore
         private static readonly List<Drawable> live = new List<Drawable>();
         private static System.Windows.Forms.Timer? timer;   // ticks on the UI thread — safe for transients
 
-        public static void Show(IList<Point3d> points)
+        public static void Show(IList<Point3d> points, int lifeMs = LifeMs)
         {
             Clear();
             TransientManager tm = TransientManager.CurrentTransientManager;
@@ -41,16 +43,39 @@ namespace CarsonCore
                 tm.AddTransient(star, TransientDrawingMode.Main, 128, vp);
                 live.Add(star);
             }
-            if (live.Count > 0)
+            Arm(lifeMs);
+        }
+
+        /// <summary>Ghost the PROPOSED geometry (a cut line, a path) as a dashed transient
+        /// polyline on top of the target stars — the 19d change preview for tool edits.</summary>
+        public static void ShowPath(IList<Point3d> path, int lifeMs = LifeMs)
+        {
+            if (path == null || path.Count < 2)
+                return;
+            TransientManager tm = TransientManager.CurrentTransientManager;
+            var vp = new Autodesk.AutoCAD.Geometry.IntegerCollection();
+            var pl = new Autodesk.AutoCAD.DatabaseServices.Polyline();
+            for (int i = 0; i < path.Count; i++)
+                pl.AddVertexAt(i, new Point2d(path[i].X, path[i].Y), 0, 0, 0);
+            pl.ColorIndex = 3;   // green — proposal, distinct from the red target stars
+            try { pl.Linetype = "HIDDEN"; pl.LinetypeScale = 60; } catch { }
+            tm.AddTransient(pl, TransientDrawingMode.Main, 128, vp);
+            live.Add(pl);
+            Arm(lifeMs);
+        }
+
+        private static void Arm(int lifeMs)
+        {
+            if (live.Count == 0)
+                return;
+            if (timer == null)
             {
-                if (timer == null)
-                {
-                    timer = new System.Windows.Forms.Timer { Interval = LifeMs };
-                    timer.Tick += (s, e) => Clear();
-                }
-                timer.Stop();
-                timer.Start();
+                timer = new System.Windows.Forms.Timer();
+                timer.Tick += (s, e) => Clear();
             }
+            timer.Stop();
+            timer.Interval = Math.Max(1000, lifeMs);
+            timer.Start();
         }
 
         public static void Clear()
