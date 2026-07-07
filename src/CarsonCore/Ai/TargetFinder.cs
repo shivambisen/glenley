@@ -295,6 +295,33 @@ namespace CarsonCore
         /// targeted floor(s) through the 16A reader, identifies objects/rooms/features, and
         /// returns the dry-run ResolvedIntent (counts, points, files, proposed path, confidence,
         /// clarifying question when ambiguous). Makes no changes.</summary>
+        /// <summary>Stage 20 — split a COMPOUND request into ordered steps ("lay out columns on
+        /// floor 3, then section through the core, then label it" → 3). Separators: then /
+        /// and-then / after-that connectors, semicolons, and numbered items. A request with no
+        /// separators comes back as itself; steps are capped so a runaway list can't explode the
+        /// plan.</summary>
+        public static List<string> SplitSteps(string request)
+        {
+            string s = (request ?? "").Trim();
+            if (s.Length == 0)
+                return new List<string>();
+
+            // Numbered list ("1. …  2) …") wins when it yields at least two real items.
+            List<string> parts = System.Text.RegularExpressions.Regex
+                .Split(s, @"(?:^|\s)\d{1,2}[\.\)]\s+")
+                .Select(t => t.Trim()).Where(t => t.Length >= 4).ToList();
+
+            if (parts.Count < 2)
+                parts = System.Text.RegularExpressions.Regex
+                    .Split(s, @"\s*(?:[,;]\s*)?\b(?:and\s+)?then\b\s*|\s*;\s*|\s+after\s+that\s*,?\s*",
+                           System.Text.RegularExpressions.RegexOptions.IgnoreCase)
+                    .Select(t => t.Trim().TrimStart(',').Trim()).Where(t => t.Length >= 4).ToList();
+
+            if (parts.Count < 2)
+                return new List<string> { s };
+            return parts.Take(6).ToList();
+        }
+
         public static ResolvedIntent Resolve(Transaction tr, Database hostDb, string request)
         {
             Parsed p = Parse(request);

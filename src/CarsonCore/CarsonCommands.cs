@@ -67,6 +67,23 @@ namespace CarsonCore
             }
         }
 
+        /// <summary>True under accoreconsole (the Stage-20 headless eval). The interactive
+        /// subsystems (reactors, watcher, ref-edit, swap UI) are skipped there — they exist for a
+        /// human editing in the full editor, and one of them recursing in the stripped-down core
+        /// console dies as an uncatchable StackOverflow at NETLOAD.</summary>
+        internal static bool Headless
+        {
+            get
+            {
+                try
+                {
+                    return string.Equals(System.Diagnostics.Process.GetCurrentProcess().ProcessName,
+                        "accoreconsole", System.StringComparison.OrdinalIgnoreCase);
+                }
+                catch { return false; }
+            }
+        }
+
         public void Initialize()
         {
             // NETLOAD runs on AutoCAD's main thread — record it so background work (the AI
@@ -81,6 +98,12 @@ namespace CarsonCore
             // Register the procedural door/window/stair types into the catalog.
             try { CarsonTypes.RegisterAll(); }
             catch { }
+
+            if (Headless)
+            {
+                doc?.Editor.WriteMessage("\n  headless (accoreconsole) — interactive subsystems skipped.");
+                return;
+            }
 
             // Start the reactive-wall engine (auto-heals junctions on edit).
             try { WallReactor.Start(); }

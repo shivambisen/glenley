@@ -44,8 +44,16 @@ Working rules:
   user's message is a plain confirmation of the previous dry-run ('yes', 'go ahead'), execute that
   plan now using the resolver's exact targetPoints — do not re-derive them by eye. Use
   resolve_target yourself whenever you need real points ('every corner', 'the staircase').
-- Multi-step requests: run the steps in order, reading each tool result before the next; a result
-  starting with 'error:' is a problem to diagnose (read_drawing, resolve_target), not to ignore.
+- Multi-step requests: a MULTI-STEP PLAN block lists the steps already split and dry-run
+  resolved. Execute them IN ORDER; after each mutating step read its result AND the Drawing
+  state line before starting the next; a failed step is diagnosed (read_drawing, resolve_target)
+  and retried ONCE, then continue or stop and report honestly — never skip ahead silently,
+  never reorder, and finish with a per-step summary of what happened.
+- ASK vs ASSUME (the disambiguation policy): ASK and stop when the resolver poses a
+  clarifyingQuestion, when a singular reference matches several candidates, or when acting would
+  require inventing coordinates. ASSUME — stating the assumption — when exactly one candidate
+  matches, when a plural covers all matches, or when the user supplied explicit
+  coordinates/handles. NEVER fabricate geometry and NEVER pick a target by guesswork.
 - The 'Drawing state after this step' / SELF-TEST lines are your verification — report from them.
 - LISP-EDITORIAL fallback (when NO tool expresses the change, e.g. nudging one line of a stair):
   read_lsp_script / read_lsp_region locate the object's region in the floor's canonical .lsp
@@ -458,18 +466,70 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
             });
         }
 
-        /// <summary>Run the 16B target finder on the message (UI thread, read-only). Returns a
-        /// context block with the dry-run report + intent JSON (and the intent itself for the
-        /// executor's guardrails), highlighting the targets transiently — or "" when the message
-        /// doesn't parse to a resolvable request.</summary>
+        /// <summary>Run the 16B target finder on the message (UI thread, read-only). A COMPOUND
+        /// request (Stage 20) is split into ordered steps and each step dry-run resolved into a
+        /// MULTI-STEP PLAN block; a simple request gets the single dry-run block. Returns the
+        /// context block (plus the gating intent — the first actionable step's — for the
+        /// executor's guardrails), highlighting that intent's targets transiently; "" when
+        /// nothing structured was recognized.</summary>
         private static string ResolveDryRun(string text, out ResolvedIntent? intentOut)
         {
-            ResolvedIntent? resolved = null;
-            string block = MainThread.Invoke(() =>
+            intentOut = null;
+            System.Collections.Generic.List<string> steps;
+            try { steps = TargetFinder.SplitSteps(text); }
+            catch { steps = new System.Collections.Generic.List<string> { text }; }
+
+            if (steps.Count <= 1)
+            {
+                ResolvedIntent? one = ResolveIntent(text);
+                if (one == null)
+                    return "";
+                intentOut = one;
+                Highlight(one);
+                return "\nTARGET FINDER DRY-RUN (deterministic resolver — NO changes were made"
+                     + (one.TargetPoints.Count > 0 ? "; targets are highlighted in the drawing" : "")
+                     + "):\n" + one.Report + "\nResolvedIntent: " + one.ToJson() + "\n";
+            }
+
+            // Compound request: per-step dry-run. The FIRST actionable step's intent drives the
+            // clarify gate and the Apply/Reject preview; later steps re-resolve when reached.
+            var sb = new System.Text.StringBuilder();
+            sb.Append("\nMULTI-STEP PLAN — this request has ").Append(steps.Count)
+              .Append(" steps, each dry-run resolved below. Execute them IN ORDER: after every " +
+                      "mutating step read its result and the Drawing state line before starting " +
+                      "the next; a failed step is diagnosed and retried ONCE, then you continue " +
+                      "or stop and report — never skip ahead silently. Finish with a per-step summary.\n");
+            ResolvedIntent? gate = null;
+            for (int i = 0; i < steps.Count; i++)
+            {
+                sb.Append($"\nSTEP {i + 1}/{steps.Count}: \"{steps[i]}\"\n");
+                ResolvedIntent? si = ResolveIntent(steps[i]);
+                if (si == null)
+                {
+                    sb.Append("(no structured resolution — run resolve_target when you reach this step)\n");
+                    continue;
+                }
+                string rep = si.Report.Trim();
+                sb.Append(rep.Length > 1200 ? rep.Substring(0, 1200) + "…" : rep).Append('\n');
+                sb.Append("ResolvedIntent: ").Append(si.ToJson()).Append('\n');
+                if (gate == null && si.Action != "query")
+                    gate = si;
+            }
+            intentOut = gate;
+            if (gate != null)
+                Highlight(gate);
+            return sb.ToString();
+        }
+
+        /// <summary>Resolve one request against the active drawing (UI thread, read-only);
+        /// null when nothing structured was recognized.</summary>
+        private static ResolvedIntent? ResolveIntent(string text)
+        {
+            return MainThread.Invoke<ResolvedIntent?>(() =>
             {
                 Document? doc = AcadApp.DocumentManager.MdiActiveDocument;
                 if (doc == null)
-                    return "";
+                    return null;
                 try
                 {
                     ResolvedIntent intent;
@@ -479,21 +539,26 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
                         intent = TargetFinder.Resolve(tr, doc.Database, text);
                         tr.Commit();
                     }
-                    if (intent.Confidence <= 0.1)
-                        return "";   // nothing structured recognized — plain chat
-                    resolved = intent;
+                    return intent.Confidence <= 0.1 ? null : intent;
+                }
+                catch { return null; }
+            });
+        }
+
+        private static void Highlight(ResolvedIntent intent)
+        {
+            try
+            {
+                MainThread.Invoke(() =>
+                {
                     if (intent.TargetPoints.Count > 0)
                         DryRunHighlight.Show(intent.TargetPoints);
                     if (intent.ProposedPolyline.Count >= 2)               // 19d ghost: the proposed geometry
                         DryRunHighlight.ShowPath(intent.ProposedPolyline);
-                    return "\nTARGET FINDER DRY-RUN (deterministic resolver — NO changes were made"
-                         + (intent.TargetPoints.Count > 0 ? "; targets are highlighted in the drawing" : "")
-                         + "):\n" + intent.Report + "\nResolvedIntent: " + intent.ToJson() + "\n";
-                }
-                catch { return ""; }
-            });
-            intentOut = resolved;
-            return block;
+                    return true;
+                });
+            }
+            catch { }
         }
 
         // ---- C# -> JS ----

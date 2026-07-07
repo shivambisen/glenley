@@ -68,6 +68,8 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCLSP` | Export a floor's **canonical `.lsp` script** (Stage 18) and print its block index — every drawable object as an id-tagged, region-editable entmake block (walls/columns/structs with identity XData; stairs/components exploded to primitives; derived content read-only). The same regions the AI edits via `apply_lsp_edit`. |
 | `CCRULES` | Create/open the project's **`.carsonrules`** (Stage 19b) — plain-text conventions (layers, naming, units, default sizes) injected into the AI's system prompt every turn. |
 | `CCCHECKPOINT` / `CCRESTORE` | Take / restore an **AI checkpoint** (Stage 19e): floor/component DWGs snapshotted to `.cccheckpoints\` + host entity/view state. The executor checkpoints automatically before each turn's first mutating tool; `CCRESTORE` (or the palette's RESTORE button) reverts the last AI change. |
+| `CCPICKPT` / `CCPICKRECT` / `CCPICKSEL` | **Attach drawing coordinates to the chat** (the palette's +POINT / +RECT / +SELECTION buttons): pick a point, drag a rectangle, or grab the current selection (kind + handle + centre per entity) — the text drops into the chat input so the AI acts on exactly what you pointed at. |
+| `CCEVAL` | Run the **Stage 20 eval suite**: parser/diff/guardrail cases everywhere, plus exact resolver evals against a synthetic model when the drawing is blank (skipped on real projects). Headless: `eval\run-eval.ps1` (accoreconsole) — exit 0 = green. |
 | `CCFIND` / `CCFINDCLEAR` | **Target finder dry-run** (Stage 16B): a natural-language request → a `ResolvedIntent` with REAL counts + locations, **no changes made**. "add a column at every junction and corner of the ground floor" → loads `2bhk-L0.dwg`, runs the **wall-graph analysis** (corners / T-junctions / X-crossings / endpoints from the same centerline masters the healer unions) and reports "6 corners + 4 T-junctions = 10 candidate points", each carried in `targetPoints`, highlighted with **transient** markers (never in the DWG — `CCFINDCLEAR` erases). Rooms ("the kitchen on L1") and named objects resolve too; a singular "the staircase" matching several **asks which** (ranked active-floor first); a nonexistent target reports not-found. Prints the intent JSON (files, handles, points, proposed tool-call/lisp path, confidence) — the exact contract the executor stage consumes. The chat palette runs the same resolver on action-like messages and presents the dry-run. |
 
 ## Doors & windows (procedural types + swap)
@@ -425,6 +427,39 @@ Test: `@floor:ground what walls are there` → mention chip + the floor read sco
 ghost cut line + APPLY/REJECT → Apply cuts it; a checkpoint chip precedes the change and RESTORE
 brings the previous state back.
 
+## Hardening & eval (Stage 20)
+
+Reliability + measurement around the executor (`ai-controller.md` §7):
+
+- **Multi-step planning**: a compound request (*"lay out columns on floor 3, then section through
+  the core, then label it"*) is split into ordered steps (`TargetFinder.SplitSteps` — then/after-
+  that/semicolons/numbered lists, capped at 6) and EACH step is dry-run resolved into a
+  **MULTI-STEP PLAN** context block. The executor runs them in order, verifies each mutating step
+  against the drawing state, retries a failed step once, and ends with a per-step summary. The
+  first actionable step's intent drives the clarify gate and the Apply/Reject preview.
+- **Disambiguation policy** (codified in the system prompt, enforced by the resolver + gate):
+  ASK when the resolver poses a clarifying question, a singular matches several, or acting would
+  require inventing coordinates; ASSUME (stating it) when exactly one matches, a plural covers
+  all, or explicit coordinates/handles were given. Never fabricate, never guess.
+- **Eval harness** (`Ai/EvalHarness.cs`, `CCEVAL`): a scripted suite in two groups. *Pure* —
+  compound-split, diff parsing (malformed fails closed), edit idempotence (a diff cannot apply
+  twice), the entmake-dialect gate (arbitrary lisp refused, regions can't be emptied), registry
+  guardrails (no free-draw tools, unknown tools refused, `apply_lsp_edit` confirm-gated, mutating
+  classification). *Model* — the harness builds a **synthetic model** (level + wall rectangle +
+  internal wall + stair) in a BLANK drawing, then asserts exact resolutions: 4 corners, 2
+  junctions, a unique stair executes without asking, two stairs force a question, section-through
+  proposes a 2-point cut line, gibberish/missing rooms fail closed. On a real drawing the model
+  group is skipped (never touches project geometry).
+- **Headless runner** (`eval\run-eval.ps1`): loads the plugin into **accoreconsole**, runs
+  `CCEVAL` on a blank template copy, greps the `CCEVAL RESULT:` verdict; exit 0 = green — the
+  build→test→fix loop of the old repo's headless self-test. Under accoreconsole the plugin skips
+  its interactive subsystems (reactors/watcher/ref-edit/swap UI) — they exist for a human editor
+  and one of them dies as an uncatchable StackOverflow in the stripped-down core console.
+
+Test: `.\eval\run-eval.ps1` → per-case PASS lines + `CCEVAL RESULT: PASS n/n` →
+`HEADLESS EVAL: GREEN`. In AutoCAD: `CCEVAL` on any drawing runs the pure group (model group
+skips itself on real projects).
+
 ## Reactive walls
 
 The **centerline polyline is the editable master** (on the `CENTERLINE` layer, carrying
@@ -510,7 +545,11 @@ carson_2/
       ├─ Mentions.cs           # Stage 19a — @floor/@room/@component/@view/@handle context attach
       ├─ ProjectRules.cs       # Stage 19b — .carsonrules system-context injection + CCRULES
       ├─ Retrieval.cs          # Stage 19c — budgeted index retrieval (RAG) per turn
-      └─ Checkpoints.cs        # Stage 19e — pre-edit project snapshots + CCRESTORE/CCCHECKPOINT
+      ├─ Checkpoints.cs        # Stage 19e — pre-edit project snapshots + CCRESTORE/CCCHECKPOINT
+      ├─ PickCommands.cs       # 19 UX — CCPICKPT/CCPICKRECT/CCPICKSEL (coords → chat input)
+      └─ EvalHarness.cs        # Stage 20 — CCEVAL suite (guardrails + synthetic-model resolver evals)
+    eval/
+      └─ run-eval.ps1          # Stage 20 — headless accoreconsole runner (exit 0 = green)
 ```
 
 ## Build
