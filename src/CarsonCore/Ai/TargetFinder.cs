@@ -432,8 +432,34 @@ namespace CarsonCore
                             hits.AddRange(m.Structs.Where(s => s.Kind == ty)
                                 .Select(s => (m, $"{ty} {s.W:0}x{s.D:0} on {m.Target.LevelName}", s.Center + sh, s.Handle)));
                             break;
+
+                        case "section":
+                        case "elevation":
+                            // Stored views found in floor FILES are misplaced whole-building views
+                            // (drawn while that file was active) — surfaced so they can be removed.
+                            hits.AddRange(m.Views.Where(v => v.Elevation == (ty == "elevation"))
+                                .Select(v => (m, $"{ty} view ({v.Dir}) stored in {m.FileName}" +
+                                                 (m.Target.File.Length > 0 ? " (MISPLACED — belongs in the host)" : ""),
+                                              v.Placement + sh, "")));
+                            break;
                     }
                 }
+
+                // Views also live in the drawing the resolver runs against (the host, or the floor
+                // file itself when that is the active document) — floor models don't cover it.
+                if (ty == "section" || ty == "elevation")
+                {
+                    try
+                    {
+                        var hostModel = new FloorModel();
+                        foreach (SectionView v in SectionStore.LoadAll(tr, hostDb)
+                                     .Where(v => v.Elevation == (ty == "elevation")))
+                            if (!hits.Any(h => h.Pt.DistanceTo(v.Placement) < 1.0))
+                                hits.Add((hostModel, $"{ty} view ({v.Dir}) in this drawing", v.Placement, ""));
+                    }
+                    catch { }
+                }
+
                 Finish(intent, report, p, hits, ty);
                 return intent;
             }

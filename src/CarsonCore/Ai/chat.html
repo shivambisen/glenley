@@ -83,6 +83,13 @@
   #plan #rejectBtn { border: 1px solid #a55; color: #b98; }
   #plan #rejectBtn:hover { border-color: #c77; color: #dba; }
   footer { border-top: 1px solid #333; padding: 8px 10px; }
+  .picks { display: flex; gap: 6px; margin-bottom: 6px; }
+  .picks button {
+    background: none; border: 1px solid #444; color: #9a9a9a;
+    font: 10px "Consolas", monospace; padding: 2px 8px; cursor: pointer;
+  }
+  .picks button:hover { border-color: #888; color: #eee; }
+  .picks .tip { color: #555; font-size: 10px; align-self: center; }
   #input {
     width: 100%; background: #232323; color: #ddd;
     border: 1px solid #3c3c3c; resize: none; outline: none;
@@ -116,6 +123,12 @@
     <button id="rejectBtn" title="Discard — nothing is drawn or changed">REJECT</button>
   </div>
   <footer>
+    <div class="picks">
+      <button id="pickPt" title="Pick a point in the drawing — its coordinates are inserted here">+POINT</button>
+      <button id="pickRect" title="Drag a rectangle in the drawing — its corners are inserted here">+RECT</button>
+      <button id="pickSel" title="Attach the current selection (kind, handle, centre of each entity)">+SELECTION</button>
+      <span class="tip">attach drawing coordinates</span>
+    </div>
     <textarea id="input" placeholder="Ask about the drawing…  (Enter to send, Shift+Enter for a new line)"></textarea>
     <div class="hint"><span id="session"></span><span id="ctx"></span></div>
   </footer>
@@ -296,6 +309,11 @@
       case 'plan_done':
         hidePlan();
         break;
+      case 'pick':
+        // Picked coordinates / selection details from the drawing → into the input box.
+        input.value = (input.value ? input.value.replace(/\s+$/, '') + ' ' : '') + evt.text + ' ';
+        input.focus();
+        break;
       case 'error':
         addError(evt.error || 'error');
         logLine('bad', '✗ ' + (evt.error || 'error'));
@@ -339,6 +357,9 @@
     if (busy) return;
     post({ type: 'restore' });
   });
+  document.getElementById('pickPt').addEventListener('click', function () { post({ type: 'pickpt' }); });
+  document.getElementById('pickRect').addEventListener('click', function () { post({ type: 'pickrect' }); });
+  document.getElementById('pickSel').addEventListener('click', function () { post({ type: 'picksel' }); });
 
   post({ type: 'ready' });
   input.focus();

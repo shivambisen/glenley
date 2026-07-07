@@ -521,26 +521,31 @@ namespace CarsonCore
                 pending.Add((r, cc, true));
             }
 
-            // Section/elevation views live in the HOST only (derived drawings).
-            if (rel.Length == 0)
-                foreach (SectionView v in SectionStore.LoadAll(t, d))
+            // Section/elevation views belong in the HOST (derived whole-building drawings) — but
+            // one drawn while a floor file was active gets STORED THERE; index it wherever it is
+            // and flag the misplacement so mentions/retrieval surface it.
+            foreach (SectionView v in SectionStore.LoadAll(t, d))
+            {
+                Point3d vp = v.Placement + shift;
+                var r = new IndexRecord
                 {
-                    var r = new IndexRecord
-                    {
-                        File = rel,
-                        Guid = v.Id.ToString("N"),
-                        Type = v.Elevation ? "elevation" : "section",
-                        Sub = v.Dir.ToString().ToLowerInvariant(),
-                        Layer = "A-SECT",
-                        Bbox = new[] { v.Placement.X, v.Placement.Y, v.Placement.X, v.Placement.Y },
-                        Params = $"refLevel={v.RefLevel} dir={v.Dir}",
-                        Level = v.RefLevel,
-                        Desc = (v.Elevation ? $"elevation view facing {v.Dir}" : "section view")
-                             + $", cut in level {LevelName(levels, v.RefLevel)}'s plan, live-updating",
-                    };
-                    r.Key = $"|view:{r.Guid}|0,0";
-                    pending.Add((r, v.Placement, false));
-                }
+                    File = rel,
+                    Guid = v.Id.ToString("N"),
+                    Type = v.Elevation ? "elevation" : "section",
+                    Sub = v.Dir.ToString().ToLowerInvariant(),
+                    Layer = "A-SECT",
+                    Bbox = new[] { vp.X, vp.Y, vp.X, vp.Y },
+                    Params = $"refLevel={v.RefLevel} dir={v.Dir}",
+                    Level = v.RefLevel,
+                    Desc = (v.Elevation ? $"elevation view facing {v.Dir}" : "section view")
+                         + $", cut in level {LevelName(levels, v.RefLevel)}'s plan, live-updating"
+                         + (rel.Length > 0
+                             ? $", MISPLACED — stored in floor file {fileName} instead of the host"
+                             : ""),
+                };
+                r.Key = $"{rel}|view:{r.Guid}|{shift.X:0},{shift.Y:0}";
+                pending.Add((r, vp, false));
+            }
         }
 
         // ---- scanner helpers ----

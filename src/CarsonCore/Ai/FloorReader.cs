@@ -61,6 +61,17 @@ namespace CarsonCore
         public double Length;
     }
 
+    /// <summary>A stored section/elevation view found in the read database. Views belong in the
+    /// HOST; one stored in a floor file is misplaced (drawn while that file was active).</summary>
+    public sealed class ViewInfo
+    {
+        public Guid Id;
+        public bool Elevation;
+        public string Dir = "";
+        public Point3d Placement;   // file coords of the read database
+        public int RefLevel;
+    }
+
     /// <summary>A floor that can be read: which file, which level, where its xref sits in the host.</summary>
     public sealed class FloorTarget
     {
@@ -91,6 +102,7 @@ namespace CarsonCore
         public List<StairInfo> Stairs = new List<StairInfo>();
         public List<ComponentInfo> Components = new List<ComponentInfo>();
         public List<StructInfo> Structs = new List<StructInfo>();
+        public List<ViewInfo> Views = new List<ViewInfo>();          // stored section/elevation views
         public List<OtherInfo> Others = new List<OtherInfo>();      // tagged-but-unclassified, by marker
         public int PlainEntities;                                    // untagged raw geometry count
         public List<PlainLineInfo> PlainLines = new List<PlainLineInfo>();  // hand-drawn lines, with coords
@@ -143,6 +155,14 @@ namespace CarsonCore
                 sb.AppendLine("structure: " + string.Join(", ", Structs.GroupBy(s => s.Kind).Select(g => $"{g.Count()}x {g.Key}")));
             if (Components.Count > 0)
                 sb.AppendLine("fixtures/furniture: " + string.Join(", ", Components.GroupBy(c => c.Family).Select(g => $"{g.Count()}x {g.Key}")));
+            if (Views.Count > 0)
+                sb.AppendLine("section/elevation views stored IN THIS FILE: " + string.Join("; ",
+                    Views.Select(v => $"{(v.Elevation ? "elevation" : "section")} ({v.Dir}) placed @host " +
+                                      $"({v.Placement.X + Target.Shift.X:0},{v.Placement.Y + Target.Shift.Y:0})")) +
+                    (Target.File.Length > 0
+                        ? " — MISPLACED: a whole-building view belongs in the HOST drawing; " +
+                          "delete_objects kind=section at the placement point removes the view AND its record"
+                        : ""));
             if (Others.Count > 0)
                 sb.AppendLine("other tagged geometry: " + string.Join(", ", Others.Select(o => $"{o.Count}x {o.Marker.ToLowerInvariant()}")));
             if (PlainEntities > 0)
@@ -295,6 +315,22 @@ namespace CarsonCore
 
         private static void Collect(Transaction t, Database d, FloorModel m)
         {
+            // Stored section/elevation views in THIS database — normally only the host has these;
+            // one inside a floor file was drawn while that file was active and is misplaced.
+            try
+            {
+                foreach (SectionView v in SectionStore.LoadAll(t, d))
+                    m.Views.Add(new ViewInfo
+                    {
+                        Id = v.Id,
+                        Elevation = v.Elevation,
+                        Dir = v.Dir.ToString(),
+                        Placement = v.Placement,
+                        RefLevel = v.RefLevel,
+                    });
+            }
+            catch { }
+
             var handleByGuid = new Dictionary<Guid, string>();
             var otherCounts = new Dictionary<string, int>();
             var seenStair = new HashSet<string>();

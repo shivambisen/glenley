@@ -97,9 +97,12 @@ namespace CarsonCore
                     "that hatch / the edited geometry' — never try to empty a .lsp region instead.",
                     PropsWithPoints("points", "Points at/near the objects to delete [[x,y],…].",
                         ("kind", "string", "Restrict what may be deleted: stair, component (alias: furniture, " +
-                            "fixture), column, beam, slab, plinth, parapet, editorial, hatch (a hatch fill near the " +
-                            "point), room (the room definition + label + floor tile; walls and furniture stay), or " +
-                            "any (default — hatch and room only match when named explicitly)."),
+                            "fixture), column, beam, slab, plinth, parapet, section (alias: view, elevation — one " +
+                            "entity of a stored view takes the WHOLE view + its record; use for a view misplaced " +
+                            "into a floor file), editorial, hatch (a hatch fill near the point), room (the room " +
+                            "definition + label + floor tile; walls and furniture stay), plain (alias: sketch, " +
+                            "line — hand-drawn untagged geometry; NEVER fake-delete by collapsing .lsp regions), " +
+                            "or any (default — hatch, room and plain only match when named explicitly)."),
                         ("tolerance", "number", "Search radius in mm around each point; default 1000.")),
                     "points"),
 
@@ -579,6 +582,10 @@ namespace CarsonCore
             string kind = Str(a, "kind", "any").ToLowerInvariant();
             if (kind == "furniture" || kind == "fixture")
                 kind = "component";   // furniture/fixtures ARE components (ComponentStore records)
+            if (kind == "view" || kind == "elevation")
+                kind = "section";     // one kind for stored section/elevation views
+            if (kind == "sketch" || kind == "line" || kind == "untagged")
+                kind = "plain";       // hand-drawn geometry with no Carson identity
             double tol = Num(a, "tolerance", 1000.0);
 
             int erased = 0;
@@ -638,6 +645,7 @@ namespace CarsonCore
                 { WallXData.SlabMarker, "slab" },
                 { WallXData.PlinthMarker, "plinth" },
                 { WallXData.ParapetMarker, "parapet" },
+                { WallXData.SectionMarker, "section" },   // one entity of a view takes the WHOLE view
             };
 
             var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
@@ -651,6 +659,7 @@ namespace CarsonCore
             var colCentres = new List<Point3d>();
             var stamps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var roomIds = new HashSet<Guid>();
+            var viewIds = new HashSet<Guid>();
 
             foreach (ObjectId oid in ids)
             {
@@ -661,8 +670,9 @@ namespace CarsonCore
                 string? stamp = LspScript.ReadStamp(ent);
                 string? k = marker != null && kinds.TryGetValue(marker, out string kk) ? kk
                           : stamp != null ? "editorial" : null;
-                // "hatch" and "room" are OPT-IN kinds — they never match the "any" sweep, so a
-                // broad delete can't silently take wall poché or a room definition with it.
+                // "hatch", "room" and "plain" are OPT-IN kinds — they never match the "any" sweep,
+                // so a broad delete can't silently take wall poché, a room definition, or the
+                // user's own hand-drawn linework with it.
                 if (kind == "hatch")
                 {
                     if (!(ent is Hatch))
@@ -675,6 +685,13 @@ namespace CarsonCore
                         && marker != WallXData.FurnishMarker)
                         continue;
                     k = "room";
+                }
+                else if (kind == "plain")
+                {
+                    // Hand-drawn geometry: no Carson marker, no editorial stamp, not an xref/block.
+                    if (marker != null || stamp != null || ent is BlockReference)
+                        continue;
+                    k = "plain";
                 }
                 else if (k == null || (kind != "any" && kind != k))
                     continue;
@@ -700,12 +717,33 @@ namespace CarsonCore
                     else if (WallXData.TryReadId(ent, WallXData.RoomTagMarker, out Guid r2)) roomIds.Add(r2);
                     else if (WallXData.TryReadId(ent, WallXData.FurnishMarker, out Guid r3)) roomIds.Add(r3);
                 }
+                if (k == "section" && WallXData.TryReadId(ent, WallXData.SectionMarker, out Guid vId))
+                    viewIds.Add(vId);
 
                 ent.UpgradeOpen();
                 ent.Erase();
                 erased++;
                 if (!what.Contains(k))
                     what.Add(k);
+            }
+
+            // A section/elevation view is ONE object: touching any of its (often hundreds of)
+            // entities takes the whole view — every SectionMarker entity with that id AND the
+            // stored record, so the view can't resurrect on the next update_views.
+            if (viewIds.Count > 0)
+            {
+                foreach (ObjectId oid in ids)
+                {
+                    if (!(tr.GetObject(oid, OpenMode.ForRead) is Entity ent) || ent.IsErased)
+                        continue;
+                    if (!WallXData.TryReadId(ent, WallXData.SectionMarker, out Guid g) || !viewIds.Contains(g))
+                        continue;
+                    ent.UpgradeOpen();
+                    ent.Erase();
+                    erased++;
+                }
+                foreach (Guid vid in viewIds)
+                    try { SectionStore.Remove(tr, db, vid); } catch { }
             }
 
             // A room is one object: its record, boundary polyline, name/area tag and floor tile all
@@ -934,6 +972,9 @@ namespace CarsonCore
 
         private static string DrawSection(JsonObject a)
         {
+            string? wrongFile = ViewsBelongInHost();
+            if (wrongFile != null)
+                return wrongFile;
             var p1 = new Point3d(Num(a, "x1", 0), Num(a, "y1", 0), 0);
             var p2 = new Point3d(Num(a, "x2", 0), Num(a, "y2", 0), 0);
             if (p1.DistanceTo(p2) < 1.0)
@@ -951,6 +992,9 @@ namespace CarsonCore
 
         private static string DrawElevation(JsonObject a)
         {
+            string? wrongFile = ViewsBelongInHost();
+            if (wrongFile != null)
+                return wrongFile;
             string face = Face(Str(a, "face", "South"));
             Point3d inside;
             if (a.ContainsKey("inside_x") && a.ContainsKey("inside_y"))
@@ -965,6 +1009,42 @@ namespace CarsonCore
                 return "error: no walls found to auto-place the view beside — pass place_x/place_y";
 
             return SectionCommands.CreateElevation(face, inside, place, out string msg) ? msg : "error: " + msg;
+        }
+
+        /// <summary>A section/elevation is a WHOLE-BUILDING view and lives in the HOST drawing.
+        /// Generated while a project floor file is the active document, the view and its record
+        /// land in that floor's DWG — the misplaced-section bug. Detect it: the active file is
+        /// listed in a sibling project manifest (&lt;host&gt;.ccproj.json) as a member file.</summary>
+        private static string? ViewsBelongInHost()
+        {
+            try
+            {
+                Autodesk.AutoCAD.ApplicationServices.Document? doc = AcadApp.DocumentManager.MdiActiveDocument;
+                string? path = doc?.Database.Filename;
+                if (string.IsNullOrEmpty(path))
+                    return null;
+                string full = System.IO.Path.GetFullPath(path);
+                string? dir = System.IO.Path.GetDirectoryName(full);
+                string name = System.IO.Path.GetFileName(full);
+                if (dir == null)
+                    return null;
+                foreach (string mf in System.IO.Directory.GetFiles(dir, "*.ccproj.json"))
+                {
+                    string fn = System.IO.Path.GetFileName(mf);
+                    string hostName = fn.Substring(0, fn.Length - ".ccproj.json".Length);
+                    if (string.Equals(hostName + ".dwg", name, StringComparison.OrdinalIgnoreCase))
+                        continue;   // the active file IS the host — correct place
+                    string text;
+                    try { text = System.IO.File.ReadAllText(mf); }
+                    catch { continue; }
+                    if (text.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0)
+                        return $"error: the active drawing {name} is a FLOOR file of project '{hostName}' — " +
+                               "a section/elevation is a whole-building view and belongs in the HOST " +
+                               $"({hostName}.dwg). Ask the user to switch to the host drawing, then draw the view there.";
+                }
+            }
+            catch { }
+            return null;
         }
 
         /// <summary>Placement clear of the plans AND of every already-stored section/elevation

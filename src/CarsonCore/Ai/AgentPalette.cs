@@ -57,9 +57,17 @@ Working rules:
   CAUTION: editorially editing a stair/component region replaces its PARAMETRIC block — sections
   and readers lose the object. Prefer delete_objects + draw_stair (etc.) for structural changes;
   keep editorial edits for cosmetic tweaks, and warn the user of this trade-off before applying.
-- To REMOVE something (a stair, furniture, a hatch, a room definition, editorial geometry), use
-  delete_objects with a point on it — never try to empty a .lsp region and never leave
-  half-deleted geometry behind. kind=hatch and kind=room must be named explicitly.
+- To REMOVE something (a stair, furniture, a hatch, a room definition, a section view, editorial
+  or hand-drawn geometry), use delete_objects with a point on it — never try to empty a .lsp
+  region and NEVER fake a delete by collapsing geometry to zero length. kind=hatch, kind=room and
+  kind=plain (hand-drawn untagged lines) must be named explicitly.
+- VIEWS (sections/elevations) are HOST-drawing objects. A floor read reporting views 'stored IN
+  THIS FILE' is a MISPLACED view: delete_objects kind=section at its placement point removes the
+  whole view + record; then redraw it from the host. draw_section/draw_elevation refuse to run
+  while a floor file is the active document — ask the user to switch to the host.
+- The user can attach real coordinates with the +POINT / +RECT / +SELECTION buttons — pasted
+  text like '(3049,3185)', 'rectangle (x1,y1) to (x2,y2)' or 'selected N entity(ies): kind
+  handle H @(x,y)' is authoritative; use those exact numbers/handles instead of re-deriving.
 - HATCHING: hatch_area with a point inside a ROOM fills the room's stored boundary (any floor,
   any zoom) and takes an optional color (e.g. yellow); for a non-room region pass explicit
   corners. 'Hatch all rooms' = one hatch_area call per room centre.
@@ -194,6 +202,15 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
                         break;
                     case "restore":
                         RestoreCheckpoint();
+                        break;
+                    case "pickpt":
+                    case "pickrect":
+                    case "picksel":
+                        // Run the pick as a REAL command (GetPoint/GetSelection need a command
+                        // context); the command pushes the result back into the input box.
+                        AcadApp.DocumentManager.MdiActiveDocument?.SendStringToExecute(
+                            type == "pickpt" ? "CCPICKPT " : type == "pickrect" ? "CCPICKRECT " : "CCPICKSEL ",
+                            true, false, false);
                         break;
                 }
             }
@@ -380,6 +397,11 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
             try { MainThread.Invoke(() => { DryRunHighlight.Clear(); return true; }); }
             catch { }
         }
+
+        /// <summary>Insert picked coordinates / selection details into the chat input box
+        /// (called by the CCPICK* commands when their prompt completes).</summary>
+        internal static void PushPick(string text)
+            => Push(new JsonObject { ["type"] = "pick", ["text"] = text });
 
         // ---- 19e: one-click restore of the last AI checkpoint ----
 
