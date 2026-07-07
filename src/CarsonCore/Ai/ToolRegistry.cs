@@ -31,7 +31,7 @@ namespace CarsonCore
         /// changed-something self-test. Everything else is mutating.</summary>
         private static readonly HashSet<string> NonMutating = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "read_drawing", "resolve_target", "update_views",
+            "read_drawing", "resolve_target", "update_views", "read_lsp_script", "read_lsp_region",
         };
 
         internal static bool IsMutating(string name) => !NonMutating.Contains(name);
@@ -265,6 +265,36 @@ namespace CarsonCore
                 Def("update_views",
                     "Force-rebuild every stored live section/elevation view now (they normally regenerate on idle).",
                     Props()),
+
+                Def("read_lsp_script",
+                    "LISP-EDITORIAL fallback, step 1 (use ONLY when no CC tool expresses the change): read the " +
+                    "INDEX of a floor's canonical .lsp — every drawable object as an id-tagged region (block id, " +
+                    "line range, label). The script is a deterministic export of the model in an entmake dialect; " +
+                    "regions are edited with apply_lsp_edit.",
+                    Props(("floor", "string", "Floor spec (ground / L1 / name); omit = active floor, else the host drawing."))),
+
+                Def("read_lsp_region",
+                    "LISP-EDITORIAL step 2: read the exact SOURCE of one script region — by block_id, or the " +
+                    "editable blocks nearest [near_x,near_y] in host mm (e.g. the stair you just resolved). Emit " +
+                    "your SEARCH/REPLACE diff against THIS text, verbatim. Coordinates inside are FILE coordinates " +
+                    "(host = file + the xref shift printed in the result).",
+                    Props(("floor", "string", "Floor spec; omit = active floor / host."),
+                          ("block_id", "string", "Exact block id from read_lsp_script (optional)."),
+                          ("near_x", "number", "Host X to find the nearest editable blocks (optional)."),
+                          ("near_y", "number", "Host Y."))),
+
+                Def("apply_lsp_edit",
+                    "LISP-EDITORIAL step 3 — MUTATING, gated: apply SEARCH/REPLACE diff block(s) to ONE region of " +
+                    "a floor's canonical .lsp and reload it idempotently (every entity of that region is erased " +
+                    "and recreated from the edited text; walls re-heal; a .ccbak checkpoint of the DWG is taken " +
+                    "first). Region-scoped only — the SEARCH text must match the region's CURRENT source exactly. " +
+                    "Diff format:\n<<<<<<< SEARCH\n(exact current lines)\n=======\n(new lines)\n>>>>>>> REPLACE\n" +
+                    "Call ONLY after showing the user the diff and getting their explicit approval (confirm=true).",
+                    Props(("floor", "string", "Floor spec; omit = active floor / host."),
+                          ("block_id", "string", "The region to edit (from read_lsp_script/read_lsp_region)."),
+                          ("diff", "string", "One or more SEARCH/REPLACE blocks against the region's current source."),
+                          ("confirm", "boolean", "Must be true, and only after the user approved the shown diff.")),
+                    "block_id", "diff", "confirm"),
             };
         }
 
@@ -298,6 +328,9 @@ namespace CarsonCore
                 case "add_dimension": return AddDimension(a);
                 case "add_tag": return AddTag(a);
                 case "update_views": return UpdateViews();
+                case "read_lsp_script": return ReadLspScript(a);
+                case "read_lsp_region": return ReadLspRegion(a);
+                case "apply_lsp_edit": return ApplyLspEdit(a);
                 default:
                     return $"error: '{name}' is not a registered Carson tool — only the deterministic CC command " +
                            "tools may be called (no free drawing, no raw entities).";
@@ -1279,6 +1312,80 @@ namespace CarsonCore
             return n > 0
                 ? $"{n} section/elevation view(s) rebuilt"
                 : "no section/elevation views stored yet — draw one with draw_section or draw_elevation";
+        }
+
+        // ---- LISP-editorial fallback (Stage 18) ----
+
+        private static string ReadLspScript(JsonObject a)
+        {
+            try
+            {
+                (FloorTarget t, string abs) = LspEditor.ResolveFloor(Str(a, "floor"));
+                LspDoc doc = LspEditor.ExportFor(t, abs);
+                return doc.Index() +
+                       $"(canonical script written to {doc.LspPath}; coordinates inside are FILE coords" +
+                       (t.Shift.Length > 1 ? $" — host = file + ({t.Shift.X:0},{t.Shift.Y:0})" : "") + ")";
+            }
+            catch (InvalidOperationException ex) { return "error: " + ex.Message; }
+        }
+
+        private static string ReadLspRegion(JsonObject a)
+        {
+            try
+            {
+                (FloorTarget t, string abs) = LspEditor.ResolveFloor(Str(a, "floor"));
+                LspDoc doc = LspEditor.ExportFor(t, abs);
+
+                var picked = new List<LspBlock>();
+                string id = Str(a, "block_id");
+                if (id.Length > 0)
+                {
+                    LspBlock? b = doc.Find(id);
+                    if (b == null)
+                        return $"error: no block '{id}' in this floor's script.\n" + doc.Index();
+                    picked.Add(b);
+                }
+                else if (a.ContainsKey("near_x") && a.ContainsKey("near_y"))
+                {
+                    var filePt = new Point3d(Num(a, "near_x", 0), Num(a, "near_y", 0), 0) - t.Shift;
+                    picked = doc.Blocks.Where(b => !b.ReadOnly && b.HasAnchor)
+                        .OrderBy(b => b.Anchor.DistanceTo(filePt)).Take(3).ToList();
+                    if (picked.Count == 0)
+                        return "error: this floor's script has no editable blocks";
+                }
+                else
+                {
+                    return "error: pass block_id, or near_x/near_y to find the blocks around a point";
+                }
+
+                var sb = new System.Text.StringBuilder();
+                foreach (LspBlock b in picked)
+                {
+                    sb.AppendLine($";;#begin {b.Id} — {b.Label} (lines {b.StartLine}-{b.EndLine}" +
+                                  (b.HasAnchor ? $", anchor host ({b.Anchor.X + t.Shift.X:0},{b.Anchor.Y + t.Shift.Y:0})" : "") + ")");
+                    sb.AppendLine(b.BodyText);
+                    sb.AppendLine($";;#end {b.Id}");
+                }
+                sb.AppendLine("Coordinates are FILE coords" +
+                              (t.Shift.Length > 1 ? $" (host = file + ({t.Shift.X:0},{t.Shift.Y:0}))" : "") +
+                              ". Emit SEARCH/REPLACE against this exact text; show the user the diff, then " +
+                              "apply_lsp_edit with confirm=true.");
+                return sb.ToString();
+            }
+            catch (InvalidOperationException ex) { return "error: " + ex.Message; }
+        }
+
+        private static string ApplyLspEdit(JsonObject a)
+        {
+            if (!Bool(a, "confirm", false))
+                return "error: apply_lsp_edit is gated — show the user the exact SEARCH/REPLACE diff and what " +
+                       "it changes, and pass confirm=true only after they explicitly approve.";
+            string blockId = Str(a, "block_id");
+            string diff = Str(a, "diff");
+            if (blockId.Length == 0 || diff.Length == 0)
+                return "error: block_id and diff are required";
+            try { return LspEditor.Apply(Str(a, "floor"), blockId, diff); }
+            catch (InvalidOperationException ex) { return "error: " + ex.Message; }
         }
 
         // ---- schema + argument helpers ----

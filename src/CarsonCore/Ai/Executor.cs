@@ -42,21 +42,18 @@ namespace CarsonCore
             // recovers instead of staying bricked.
             RepairDanglingToolUses(history);
 
-            // GUARDRAIL — lisp-editorial handoff: never force-draw what the resolver says is an
-            // editorial edit. No tools this turn; the model explains instead.
-            bool lispHandoff = intent != null
-                               && intent.ProposedPath == "lisp-editorial"
-                               && intent.Action != "query"
-                               && intent.Confidence > 0.1;
-            if (lispHandoff)
+            // ROUTER (§5): tool-call first; a request the resolver routed OUTSIDE the tool
+            // vocabulary goes down the Stage-18 LISP-EDITORIAL path — locate the region, show the
+            // diff, confirm, apply. Tools stay enabled (the editorial path IS tools); the context
+            // note steers the model onto the right flow instead of letting it force-draw.
+            if (intent != null && intent.ProposedPath == "lisp-editorial"
+                && intent.Action != "query" && intent.Confidence > 0.1)
             {
-                contextBlock += "\nEXECUTOR: this request resolves to the LISP-editorial path, which is " +
-                                "not built yet (Stage 18). Tools are disabled for this turn — tell the user " +
-                                "plainly that this change type is not executable yet and what the dry-run found.";
-                (JsonArray c, string stop) = await LlmClient.ChatTurnAsync(history, systemPrompt, contextBlock, onEvent);
-                if (c.Count > 0)
-                    history.Add(new JsonObject { ["role"] = "assistant", ["content"] = c });
-                return stop;
+                contextBlock += "\nEXECUTOR ROUTER: no CC command expresses this change — use the LISP-" +
+                                "EDITORIAL path: (1) read_lsp_script / read_lsp_region to locate the target's " +
+                                "region in the canonical .lsp; (2) show the user the exact SEARCH/REPLACE diff " +
+                                "and ask approval; (3) only then apply_lsp_edit with confirm=true. Region-scoped " +
+                                "edits only — never approximate the change with unrelated drawing tools.";
             }
 
             // GUARDRAIL — ambiguity: while the intent still has a clarifying question, mutating

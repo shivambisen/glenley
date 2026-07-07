@@ -65,6 +65,7 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCINDEX` | Build/refresh the **Building Index** over **all project files** (host + side-loaded floors/components): every CC object → `{handle, file, level, type, layer, room, bbox, params, provenance}` + a short description embedded **locally** for NL retrieval. `Update` (default) rescans only **stale** files (tracker-touched or changed on disk), `Rebuild` scans all, `Status` reports staleness. Persists to `<host>.ccindex.json`. |
 | `CCINDEXQ` | Query the index from the command line (the target finder's API): `level=1 type=stair`, `type=door room=kitchen`, `file=L2`, `top=10`, plus free words as a **semantic text query** over the descriptions. |
 | `CCFLOORREAD` | **Read a floor through the xref** (Stage 16A): resolve a floor ("ground", `L2`, a level index/name; Enter = the active floor file) → its source DWG is side-loaded and the REAL contents print — walls with centerlines/widths, rooms with areas, doors/windows resolved onto their walls, stairs, columns, structure, fixtures — without opening the file. The chat palette does the same automatically when a message mentions a floor, so the AI sees inside the xref instead of "one block reference". |
+| `CCLSP` | Export a floor's **canonical `.lsp` script** (Stage 18) and print its block index — every drawable object as an id-tagged, region-editable entmake block (walls/columns/structs with identity XData; stairs/components exploded to primitives; derived content read-only). The same regions the AI edits via `apply_lsp_edit`. |
 | `CCFIND` / `CCFINDCLEAR` | **Target finder dry-run** (Stage 16B): a natural-language request → a `ResolvedIntent` with REAL counts + locations, **no changes made**. "add a column at every junction and corner of the ground floor" → loads `2bhk-L0.dwg`, runs the **wall-graph analysis** (corners / T-junctions / X-crossings / endpoints from the same centerline masters the healer unions) and reports "6 corners + 4 T-junctions = 10 candidate points", each carried in `targetPoints`, highlighted with **transient** markers (never in the DWG — `CCFINDCLEAR` erases). Rooms ("the kitchen on L1") and named objects resolve too; a singular "the staircase" matching several **asks which** (ranked active-floor first); a nonexistent target reports not-found. Prints the intent JSON (files, handles, points, proposed tool-call/lisp path, confidence) — the exact contract the executor stage consumes. The chat palette runs the same resolver on action-like messages and presents the dry-run. |
 
 ## Doors & windows (procedural types + swap)
@@ -358,6 +359,40 @@ the verified post-state. *"draw a section through the staircase"* → cut line p
 A deliberately wrong point ("no wall found") comes back as an ✗ error chip the model recovers
 from; nothing outside the registered vocabulary can be drawn.
 
+## LISP-editorial fallback (Stage 18)
+
+The path that makes Carson able to do *anything* (`ai-controller.md` §5 LISP-EDITORIAL): when a
+request is **outside the tool vocabulary**, the AI edits the located `.lsp` region via
+SEARCH/REPLACE diffs instead of refusing (or force-drawing).
+
+- **Canonical script + provenance** (`Ai/LspScript.cs`): each floor/component file exports a
+  deterministic `<dwg>.lsp` — every editable object is one fenced, id-tagged block
+  (`;;#begin col-1a2b3c4d … ;;#end`) in a strict **entmake dialect** (LINE / LWPOLYLINE / CIRCLE /
+  ARC / TEXT, DXF dotted-pair groups, `-3` XData). Carson identity XData rides along, so a
+  recreated wall axis/column keeps its GUID and the healer/sections/readers still recognise it.
+  Stairs/components (block references) export **exploded to primitives** so their geometry is
+  textually editable; derived content (faces, opening symbols, rooms, hatches, views) is a
+  read-only summary because it regenerates from records. Provenance maps: blockId → line range,
+  entity handle → blockId; edited entities are stamped with `CARSON_LSP` XData (the reload set).
+- **Atomic editor** (`Ai/LspEditor.cs`): model-emitted `<<<<<<< SEARCH / ======= / >>>>>>> REPLACE`
+  blocks apply to ONE region only (content-matched inside the block; a miss returns the current
+  source to re-sync). The edited region must **parse in the dialect before anything is touched**;
+  then: DWG checkpoint (`.ccbak`) → erase everything stamped with the block id (plus the original
+  source entities, e.g. the stair's block reference on first edit) → recreate from the text →
+  re-stamp → re-heal → save → re-export. **Idempotent by construction** — reapplying replaces,
+  never duplicates. The reload parses the dialect in .NET (no async command-line `(load)`), so it
+  works on side-loaded floor files and reports synchronously.
+- **Router**: the executor tries the tool-call path first; an intent the resolver marks
+  `lisp-editorial` steers the turn onto `read_lsp_script` → `read_lsp_region` →
+  (user sees the diff, approves) → `apply_lsp_edit(confirm=true)` — the confirm gate is enforced
+  in the tool, and mutating tools stay blocked while a clarifying question is open.
+
+Test: `CCLSP` → ground → the block index prints (`wall-…`, `col-…`, `stair-…` with line ranges) and
+`2bhk-L0.lsp` appears next to the DWG. In `CCAGENT`: *"make the ground-floor stair's bottom step
+line 20mm longer"* (no tool does that) → the AI reads the stair's region, shows the exact diff,
+you approve → the stair geometry updates in place; asking it to apply the same diff again is a
+clean no-op ("SEARCH not found — already applied"); the `.ccbak` (or host UNDO) restores.
+
 ## Reactive walls
 
 The **centerline polyline is the editable master** (on the `CENTERLINE` layer, carrying
@@ -436,7 +471,10 @@ carson_2/
       ├─ TargetFinder.cs       # Stage 16B — intent parse + wall-graph corners/junctions -> ResolvedIntent
       ├─ FinderCommands.cs     # Stage 16 — CCFLOORREAD / CCFIND / CCFINDCLEAR + transient dry-run markers
       ├─ ToolRegistry.cs       # Stage 17 — CC commands as typed LLM tools (wrap engines, no free-draw)
-      └─ Executor.cs           # Stage 17 — agentic loop: execute tool_use, SafeExecute, self-test gate
+      ├─ Executor.cs           # Stage 17 — agentic loop: execute tool_use, SafeExecute, self-test gate
+      ├─ LspScript.cs          # Stage 18 — canonical .lsp export (id-tagged entmake blocks + provenance)
+      ├─ LspEditor.cs          # Stage 18 — SEARCH/REPLACE atomic editor + dialect parser + idempotent reload
+      └─ LspCommands.cs        # Stage 18 — CCLSP
 ```
 
 ## Build
