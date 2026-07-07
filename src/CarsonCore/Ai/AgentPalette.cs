@@ -224,6 +224,20 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
             catch { }
             summary += mentions.Context;
 
+            // 19c: retrieval — auto-attach the index entries most relevant to the request, sized
+            // to whatever the context budget has left after the summary/floor reads/mentions.
+            int remaining = ContextBudgetChars - summary.Length;
+            if (remaining > 600)
+            {
+                try { summary += CollectRetrieval(text, mentions.Keys, Math.Min(4000, remaining)); }
+                catch { }
+            }
+            // The budget is a guarantee, not a hint — everything past it is dropped visibly.
+            if (summary.Length > ContextBudgetChars)
+                summary = summary.Substring(0, ContextBudgetChars) +
+                          "\n… (context trimmed to the token budget — ask for a specific floor/object " +
+                          "or use read_drawing for the rest)";
+
             // 16B: action-like requests resolve to a deterministic DRY-RUN ResolvedIntent —
             // counts, points, proposed path — highlighted transiently. Stage 17 also hands the
             // intent itself to the executor for its guardrails (clarify gate, lisp handoff).
@@ -259,6 +273,28 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
                 finally
                 {
                     busy = false;
+                }
+            });
+        }
+
+        /// <summary>Everything the palette assembles per turn (summary + floor reads + mentions +
+        /// retrieval) fits in this many characters (~6k tokens) — Cursor-style context budgeting.</summary>
+        private const int ContextBudgetChars = 24000;
+
+        /// <summary>Run the 19c retrieval under a host transaction (UI thread).</summary>
+        private static string CollectRetrieval(string text, System.Collections.Generic.ISet<string> excludeKeys, int budget)
+        {
+            return MainThread.Invoke(() =>
+            {
+                Document? doc = AcadApp.DocumentManager.MdiActiveDocument;
+                if (doc == null)
+                    return "";
+                using (doc.LockDocument())
+                using (Transaction tr = doc.Database.TransactionManager.StartTransaction())
+                {
+                    string block = Retrieval.Attach(tr, doc.Database, text, excludeKeys, budget);
+                    tr.Commit();
+                    return block;
                 }
             });
         }

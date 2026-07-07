@@ -188,6 +188,22 @@ namespace CarsonCore
 
         // ---- query API (what the Stage-16 target finder calls) ----
 
+        /// <summary>Self-serve freshness for chat-time consumers (@-mentions, retrieval): load the
+        /// persisted snapshot, full-build when empty, incrementally refresh stale files. Best-effort
+        /// — a stale index still answers, a missing one just yields no matches.</summary>
+        public static void EnsureFresh(Transaction tr, Database hostDb)
+        {
+            try
+            {
+                EnsureLoaded(hostDb);
+                if (Count == 0)
+                    Build(tr, hostDb, full: true);
+                else if (StaleFiles(tr, hostDb).Count > 0)
+                    Build(tr, hostDb, full: false);
+            }
+            catch { }
+        }
+
         public static List<IndexRecord> Query(Database hostDb, IndexFilter f)
         {
             EnsureLoaded(hostDb);

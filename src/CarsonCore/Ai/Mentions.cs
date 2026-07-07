@@ -24,6 +24,8 @@ namespace CarsonCore
             public string Context = "";                              // block appended to the prompt context
             public List<(string Name, bool Ok, string Note)> Chips = new List<(string, bool, string)>();
             public HashSet<int> FloorLevels = new HashSet<int>();    // floors attached (callers skip re-reading)
+            public HashSet<string> Keys =                            // index keys attached (retrieval dedups)
+                new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         }
 
         // @kind, @kind4, @kind:value — value runs to whitespace/comma (file names, "section-AA", hex handles).
@@ -140,7 +142,10 @@ namespace CarsonCore
             }
             sb.AppendLine($"{token} -> {hits.Count} match(es):");
             foreach (IndexRecord r in hits)
+            {
                 sb.AppendLine(Entry(r));
+                res.Keys.Add(r.Key);
+            }
             res.Chips.Add((token, true, $"{hits.Count} index entr{(hits.Count == 1 ? "y" : "ies")} attached"));
         }
 
@@ -161,7 +166,10 @@ namespace CarsonCore
             }
             sb.AppendLine($"{token} -> {hits.Count} view(s):");
             foreach (IndexRecord r in hits)
+            {
                 sb.AppendLine(Entry(r));
+                res.Keys.Add(r.Key);
+            }
             res.Chips.Add((token, true, $"{hits.Count} view(s) attached"));
         }
 
@@ -186,6 +194,7 @@ namespace CarsonCore
             }
             sb.AppendLine($"{token} ->");
             sb.AppendLine(Entry(rec));
+            res.Keys.Add(rec.Key);
 
             string note = "index entry attached";
             try
@@ -217,7 +226,7 @@ namespace CarsonCore
 
         // ---- helpers ----
 
-        private static string Entry(IndexRecord r)
+        internal static string Entry(IndexRecord r)
         {
             double cx = (r.Bbox[0] + r.Bbox[2]) / 2, cy = (r.Bbox[1] + r.Bbox[3]) / 2;
             var s = new StringBuilder("  - ").Append(r.Desc);
@@ -227,20 +236,6 @@ namespace CarsonCore
             return s.Append(']').ToString();
         }
 
-        /// <summary>The index self-serves here: load the persisted snapshot, full-build when empty,
-        /// incrementally refresh stale files — mention resolution must not depend on the user
-        /// remembering CCINDEX.</summary>
-        private static void EnsureIndex(Transaction tr, Database db)
-        {
-            try
-            {
-                BuildingIndex.EnsureLoaded(db);
-                if (BuildingIndex.Count == 0)
-                    BuildingIndex.Build(tr, db, full: true);
-                else if (BuildingIndex.StaleFiles(tr, db).Count > 0)
-                    BuildingIndex.Build(tr, db, full: false);
-            }
-            catch { /* a stale index still answers; a missing one just yields no matches */ }
-        }
+        private static void EnsureIndex(Transaction tr, Database db) => BuildingIndex.EnsureFresh(tr, db);
     }
 }
