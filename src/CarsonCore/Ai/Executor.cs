@@ -72,6 +72,7 @@ namespace CarsonCore
             bool clarifyFirst = intent != null && intent.ClarifyingQuestion.Length > 0;
 
             int selfTests = 0;
+            bool checkpointed = false;   // one restore point per turn, before its first mutation
             for (int round = 1; round <= MaxRounds; round++)
             {
                 // Last round runs WITHOUT tools so the turn always ends in text for the user.
@@ -99,6 +100,19 @@ namespace CarsonCore
                     break;
 
                 bool anyMutating = uses.Any(u => ToolRegistry.IsMutating(Name(u)));
+
+                // 19e: checkpoint BEFORE the turn's first mutation — floor-file snapshots + host
+                // state, so the palette's RESTORE (or CCRESTORE) undoes this AI change as a unit.
+                if (anyMutating && !clarifyFirst && !checkpointed)
+                {
+                    checkpointed = true;
+                    string firstTool = uses.Select(Name).First(ToolRegistry.IsMutating);
+                    string cpMsg;
+                    try { cpMsg = MainThread.Invoke(() => Checkpoints.Take(firstTool)); }
+                    catch (Exception ex) { cpMsg = "checkpoint failed: " + ex.Message; }
+                    onEvent(new JsonObject { ["type"] = "note", ["text"] = cpMsg });
+                }
+
                 string before = anyMutating ? Metrics() : "";
 
                 var results = new JsonArray();
@@ -155,6 +169,11 @@ namespace CarsonCore
                     if (after == before && selfTests < MaxSelfTestRounds)
                     {
                         selfTests++;
+                        onEvent(new JsonObject
+                        {
+                            ["type"] = "note",
+                            ["text"] = "SELF-TEST: drawing unchanged after the tool call(s) — handed back for diagnosis",
+                        });
                         results.Add(new JsonObject
                         {
                             ["type"] = "text",

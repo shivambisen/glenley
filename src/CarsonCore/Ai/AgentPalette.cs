@@ -185,6 +185,9 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
                     case "reject":
                         RejectPending();
                         break;
+                    case "restore":
+                        RestoreCheckpoint();
+                        break;
                 }
             }
             catch (Exception ex)
@@ -369,6 +372,21 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
             Push(new JsonObject { ["type"] = "plan_done" });
             try { MainThread.Invoke(() => { DryRunHighlight.Clear(); return true; }); }
             catch { }
+        }
+
+        // ---- 19e: one-click restore of the last AI checkpoint ----
+
+        private static void RestoreCheckpoint()
+        {
+            if (busy)
+            {
+                Push(new JsonObject { ["type"] = "error", ["error"] = "wait for the current turn to finish before restoring" });
+                return;
+            }
+            string msg;
+            try { msg = MainThread.Invoke(Checkpoints.RestoreLast); }
+            catch (Exception ex) { msg = "restore failed: " + ex.Message; }
+            Push(new JsonObject { ["type"] = "note", ["text"] = msg });
         }
 
         /// <summary>Everything the palette assembles per turn (summary + floor reads + mentions +

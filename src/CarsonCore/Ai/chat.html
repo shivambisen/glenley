@@ -29,6 +29,18 @@
     display: none; padding: 6px 10px; border-bottom: 1px solid #333;
     color: #999; font-size: 11px; white-space: pre-wrap;
   }
+  #vlog {
+    display: none; max-height: 38%; overflow-y: auto;
+    border-bottom: 1px solid #333; background: #161616;
+    font: 10px/1.6 "Consolas", monospace; color: #8a8a8a;
+    padding: 6px 10px; white-space: pre-wrap; word-wrap: break-word;
+  }
+  #vlog .bad { color: #b98; }
+  #vlog .note { color: #9a8; }
+  .msg.note .bubble {
+    border-left: 2px solid #575; padding-left: 8px;
+    color: #9a8; white-space: pre-wrap; font-size: 11px;
+  }
   #log { flex: 1; overflow-y: auto; padding: 10px; }
   .msg { margin-bottom: 12px; max-width: 100%; }
   .msg.user { text-align: right; }
@@ -91,9 +103,12 @@
     <span class="brand">CARSON</span>
     <span class="model" id="model"></span>
     <button id="prov" title="Toggle provider: Claude subscription / billed API key">SUB</button>
+    <button id="vlogBtn" title="Command / verify log for this session">LOG</button>
+    <button id="restoreBtn" title="Restore the checkpoint taken before the last AI change">RESTORE</button>
     <button id="reset" title="Clear the conversation">CLEAR</button>
   </header>
   <div id="warn"></div>
+  <div id="vlog"></div>
   <div id="log"></div>
   <div id="plan">
     <span class="lbl" id="planLabel"></span>
@@ -120,6 +135,9 @@
   var planLabel = document.getElementById('planLabel');
   var applyBtn = document.getElementById('applyBtn');
   var rejectBtn = document.getElementById('rejectBtn');
+  var vlogEl = document.getElementById('vlog');
+  var vlogBtn = document.getElementById('vlogBtn');
+  var restoreBtn = document.getElementById('restoreBtn');
 
   var provider = 'subscription';
   var busy = false;
@@ -190,6 +208,25 @@
 
   function hidePlan() { planEl.style.display = 'none'; planLabel.textContent = ''; }
 
+  // Session command/verify log (19e): every tool run, note (checkpoint / self-test / restore)
+  // and error, timestamped. The LOG button toggles the panel.
+  function logLine(cls, text) {
+    var t = new Date();
+    var hh = ('0' + t.getHours()).slice(-2) + ':' + ('0' + t.getMinutes()).slice(-2) +
+             ':' + ('0' + t.getSeconds()).slice(-2);
+    var d = document.createElement('div');
+    if (cls) d.className = cls;
+    d.textContent = hh + '  ' + text;
+    vlogEl.appendChild(d);
+    vlogEl.scrollTop = vlogEl.scrollHeight;
+  }
+
+  function addNote(text) {
+    var m = el('div', 'msg note', log);
+    el('div', 'bubble', m).textContent = text;
+    scroll();
+  }
+
   function send() {
     var text = input.value.trim();
     if (!text || busy) return;
@@ -233,7 +270,13 @@
         var tm = el('div', 'msg tool', log);
         var tc = el('div', 'toolchip' + (evt.ok ? '' : ' bad'), tm);
         tc.textContent = (evt.ok ? '✓ ' : '✗ ') + evt.name + (evt.summary ? ' — ' + evt.summary : '');
+        logLine(evt.ok ? '' : 'bad', (evt.ok ? '✓ ' : '✗ ') + evt.name + (evt.summary ? ' — ' + evt.summary : ''));
         scroll();
+        break;
+      case 'note':
+        // Checkpoint / self-test / restore lines (19e) — in the chat and the log panel.
+        addNote(evt.text || '');
+        logLine('note', evt.text || '');
         break;
       case 'token_usage':
         usage = evt;
@@ -255,6 +298,7 @@
         break;
       case 'error':
         addError(evt.error || 'error');
+        logLine('bad', '✗ ' + (evt.error || 'error'));
         break;
       case 'reset_done':
         log.innerHTML = '';
@@ -284,6 +328,16 @@
   rejectBtn.addEventListener('click', function () {
     hidePlan();
     post({ type: 'reject' });
+  });
+  vlogBtn.addEventListener('click', function () {
+    var on = vlogEl.style.display === 'block';
+    vlogEl.style.display = on ? 'none' : 'block';
+    vlogBtn.classList.toggle('on', !on);
+    if (!on) vlogEl.scrollTop = vlogEl.scrollHeight;
+  });
+  restoreBtn.addEventListener('click', function () {
+    if (busy) return;
+    post({ type: 'restore' });
   });
 
   post({ type: 'ready' });
