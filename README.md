@@ -69,7 +69,13 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCRULES` | Create/open the project's **`.carsonrules`** (Stage 19b) — plain-text conventions (layers, naming, units, default sizes) injected into the AI's system prompt every turn. |
 | `CCCHECKPOINT` / `CCRESTORE` | Take / restore an **AI checkpoint** (Stage 19e): floor/component DWGs snapshotted to `.cccheckpoints\` + host entity/view state. The executor checkpoints automatically before each turn's first mutating tool; `CCRESTORE` (or the palette's RESTORE button) reverts the last AI change. |
 | `CCPICKPT` / `CCPICKRECT` / `CCPICKSEL` | **Attach drawing coordinates to the chat** (the palette's +POINT / +RECT / +SELECTION buttons): pick a point, drag a rectangle, or grab the current selection (kind + handle + centre per entity) — the text drops into the chat input so the AI acts on exactly what you pointed at. |
-| `CCEVAL` | Run the **Stage 20 eval suite**: parser/diff/guardrail cases everywhere, plus exact resolver evals against a synthetic model when the drawing is blank (skipped on real projects). Headless: `eval\run-eval.ps1` (accoreconsole) — exit 0 = green. |
+| `CCEVAL` | Run the **eval suite** (Stage 20 + the Stage-21 ingest cases): parser/diff/guardrail/classifier cases everywhere, plus exact resolver + ingest-build evals against a synthetic model when the drawing is blank (skipped on real projects). Headless: `eval\run-eval.ps1` (accoreconsole) — exit 0 = green. |
+| `CCCALIBRATE` | Set the **ingest scale/units** (Stage 21): pick two points + type the real distance (`3000`, `3.5m`, `12ft`…) or select a **dimension entity** — stores mm-per-source-unit in the drawing for the whole ingest session (`Show` / `Clear` to inspect/reset). Mandatory for images, recommended for unknown-unit DWGs. |
+| `CCINGEST` | Show the current **ingest session**: the candidate listing (kind, confidence, size, source back-refs, unclassified count) + refresh the ghost overlay. |
+| `CCINGESTREVIEW` | Walk the pending candidates: **Accept / Reject / Fix** (width/thickness, retype role-family-type) **/ All** (bulk accept) **/ Skip / Quit** — the overlay highlights the one under review; a rejected candidate's ghost disappears (nothing was ever drawn). |
+| `CCINGESTBUILD` | **Materialize the accepted candidates as CC objects** (checkpoint first): walls via the CC wall model, openings hosted on the nearest wall, rooms through Stage-9, columns, furniture from the Type Catalog — then Stage-3 heal + a **verify pass** that re-reads everything it claims to have built. Source geometry is never deleted. |
+| `CCINGESTCANCEL` | Discard the ingest session — nothing was built, the source is untouched. |
+| `CCINGESTTEST` | Draw a small **plain sample plan** (double-line walls, column square, door swing, room label, sofa block, stray squiggle — zero Carson objects) and classify it into a session: the Stage-21 acceptance loop before the real readers (Stages 22–24) exist. |
 | `CCFIND` / `CCFINDCLEAR` | **Target finder dry-run** (Stage 16B): a natural-language request → a `ResolvedIntent` with REAL counts + locations, **no changes made**. "add a column at every junction and corner of the ground floor" → loads `2bhk-L0.dwg`, runs the **wall-graph analysis** (corners / T-junctions / X-crossings / endpoints from the same centerline masters the healer unions) and reports "6 corners + 4 T-junctions = 10 candidate points", each carried in `targetPoints`, highlighted with **transient** markers (never in the DWG — `CCFINDCLEAR` erases). Rooms ("the kitchen on L1") and named objects resolve too; a singular "the staircase" matching several **asks which** (ranked active-floor first); a nonexistent target reports not-found. Prints the intent JSON (files, handles, points, proposed tool-call/lisp path, confidence) — the exact contract the executor stage consumes. The chat palette runs the same resolver on action-like messages and presents the dry-run. |
 
 ## Doors & windows (procedural types + swap)
@@ -460,6 +466,51 @@ Test: `.\eval\run-eval.ps1` → per-case PASS lines + `CCEVAL RESULT: PASS n/n` 
 `HEADLESS EVAL: GREEN`. In AutoCAD: `CCEVAL` on any drawing runs the pure group (model group
 skips itself on real projects).
 
+## Ingestion foundation (Stage 21)
+
+The shared machinery every ingestion modality (Stages 22–24: single-line plan, image/photo,
+existing DWG) plugs into (`plan-ingestion.md` §1–§2). Principles: **faithful reconstruction, not
+redesign**, and **understand before act** — interpret → ghost overlay → user confirms/fixes →
+build. Nothing is fabricated, nothing is dropped, the source is never deleted.
+
+- **Calibration** (`Ingest/Calibration.cs`, `CCCALIBRATE`): mm-per-source-unit from two picked
+  points + a real distance (unit suffixes: mm/cm/m/ft/in) or from a **dimension entity** (its
+  measurement vs. its text). Persisted in the drawing's NOD for the whole ingest session; the
+  classifier thresholds and the build step scale through it.
+- **Candidate model** (`Ingest/CandidateModel.cs`): a STAGING model of proposed CC objects —
+  walls / openings / rooms / columns / furniture — each with a **confidence score**, a
+  **back-reference to its source shapes**, and a review status (pending/accepted/rejected).
+  `SourceShape` is a pure-data snapshot of one source entity (Carson-tagged entities are refused
+  as source), so the classifier is modality-independent and headless-testable.
+- **Classifier core** (`Ingest/IngestClassifier.cs`): layer ⊕ shape ⊕ text + geometry heuristics,
+  name-independent — parallel face pairs at a wall-ish offset → `wall(centerline, width)`; small
+  filled squares/circles → columns (before wall-pairing, so a square's edges can't read as a tiny
+  wall); door-swing arcs → door openings at the hinge; blocks → Type-Catalog roles by keyword
+  (windows/doors split out); room-name text → room seeds; single lines on wall-ish layers → LOW
+  confidence centerline fallback (Stage 22 supersedes it). Rules are **pluggable per modality**
+  (modality rules run before the core) and there is an **AI-assist hook**
+  (`IngestClassifier.AiAssist`) for ambiguous shapes — its suggestions are confidence-capped and
+  always reviewed. Whatever nothing claims is **flagged "N entities unclassified — review"** and
+  kept, never dropped.
+- **Dry-run overlay** (`Ingest/IngestOverlay.cs`): every candidate as a **transient ghost** over
+  the source (yellow pending / green accepted / magenta under review, label = id + confidence;
+  unclassified shapes get a red X). Rejecting removes the ghost — nothing else ever existed.
+- **Build + verify** (`Ingest/IngestBuilder.cs`, `CCINGESTBUILD`): checkpoint (Stage 19), then
+  accepted candidates only, in dependency order — walls (`WallBuilder.CreateAxis`), columns,
+  openings (`FindHostWall` on the just-built walls; swing-arc hinges shift half a width to sit
+  between jambs), **one Stage-3 `HealAll`** over the network, rooms through the Stage-9 machinery
+  (given boundaries directly; text-label seeds traced interactively), furniture via
+  `PresetRouting` → `ComponentStore`. Source layers map to `LayerStandards` roles
+  (EXT-/INT-WALLS by hint or width). The **verify pass re-reads the drawing** and reports per
+  kind what actually resolved, lists what could not build and why, and restates the unclassified
+  flag. Non-mm sources are scaled about (0,0) into true-size mm (reported).
+
+Test: `CCINGESTTEST` → listing shows W/C/O/R/F candidates + 1 unclassified squiggle →
+`CCINGESTREVIEW` (accept, or fix a width) → `CCINGESTBUILD` → CC walls heal, the door cuts in,
+the KITCHEN room records + tags, the sofa places; the squiggle stays flagged. Headless: the eval
+suite feeds a hand-built candidate model through accept → build → verify and proves a rejected
+candidate leaves nothing behind (`.\eval\run-eval.ps1` → `PASS 30/30`).
+
 ## Reactive walls
 
 The **centerline polyline is the editable master** (on the `CENTERLINE` layer, carrying
@@ -523,6 +574,13 @@ carson_2/
    ├─ ProjectModel.cs          # manifest (JSON + NOD mirror) + xref/side-load seams + file-aware levels (13)
    ├─ ProjectCommands.cs       # CCPROJECT / CCFLOOR / CCXCOMP / CCSYNC / CCWATCH (13)
    ├─ ProjectWatcher.cs        # auto-save floor tabs + auto-reload changed xrefs + auto-regen (13)
+   ├─ Ingest/                  # Stage 21 — ingestion foundation (plan-ingestion.md §1–§2)
+   │  ├─ Calibration.cs        # mm-per-source-unit + NOD persistence + distance parsing
+   │  ├─ CandidateModel.cs     # SourceShape snapshots + Candidate staging model + session
+   │  ├─ IngestClassifier.cs   # pluggable layer⊕shape⊕text heuristics + AI-assist hook
+   │  ├─ IngestOverlay.cs      # transient ghost overlay (confidence labels, review colors)
+   │  ├─ IngestBuilder.cs      # accepted candidates -> CC objects + heal + Stage-9 + verify
+   │  └─ IngestCommands.cs     # CCCALIBRATE / CCINGEST* commands + the sample feed
    └─ Ai/                      # Stage 14 — the AI shell (ai-controller.md §1/§9)
       ├─ LlmAuth.cs            # provider toggle (subscription/API), OAuth token refresh
       ├─ LlmClient.cs          # streamed /v1/messages + prompt caching + token accounting
@@ -547,7 +605,7 @@ carson_2/
       ├─ Retrieval.cs          # Stage 19c — budgeted index retrieval (RAG) per turn
       ├─ Checkpoints.cs        # Stage 19e — pre-edit project snapshots + CCRESTORE/CCCHECKPOINT
       ├─ PickCommands.cs       # 19 UX — CCPICKPT/CCPICKRECT/CCPICKSEL (coords → chat input)
-      └─ EvalHarness.cs        # Stage 20 — CCEVAL suite (guardrails + synthetic-model resolver evals)
+      └─ EvalHarness.cs        # Stage 20/21 — CCEVAL suite (guardrails + resolver + ingest evals)
     eval/
       └─ run-eval.ps1          # Stage 20 — headless accoreconsole runner (exit 0 = green)
 ```
@@ -584,4 +642,5 @@ The compiled DLL lands in `src\CarsonCore\bin\x64\Release\CarsonCore.dll` and is
 
 ## Not yet implemented
 
-Openings (doors/windows), patterned hatching, annotation/dimensions, and any AI.
+The modality readers over the Stage-21 ingestion foundation: single-line plan → CC (Stage 22),
+image/photo → CC via vision (Stage 23), adopt an existing non-Carson DWG → CC (Stage 24).

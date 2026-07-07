@@ -46,7 +46,15 @@ namespace CarsonCore
         {
             var r = new Result();
             PureCases(r);
-            ModelCases(r);
+            IngestPureCases(r);
+            bool synthetic = ModelCases(r);
+            if (synthetic)
+                IngestBuildCases(r);   // builds at a far offset in the same throwaway drawing
+            else
+            {
+                r.Skip++;
+                r.Lines.Add("SKIP  ingest build case — needs the synthetic (blank-drawing) model");
+            }
             return r;
         }
 
@@ -160,9 +168,130 @@ namespace CarsonCore
             });
         }
 
-        // ---- group 2: resolver evals against a synthetic model (blank drawing only) ----
+        // ---- group 2: the Stage-21 ingest machinery, pure part (no drawing state) ----
 
-        private static void ModelCases(Result r)
+        private static void IngestPureCases(Result r)
+        {
+            Case(r, "calibrate: two points + real distance -> factor", () =>
+            {
+                Calibration c = Calibration.FromDistance(5.0, 5000.0);   // 5 units are really 5 m
+                if (Math.Abs(c.Factor - 1000.0) > 1e-9)
+                    return $"expected factor 1000, got {c.Factor}";
+                if (!Calibration.TryParseDistance("3.5m", out double m1) || Math.Abs(m1 - 3500) > 1e-9)
+                    return "'3.5m' did not parse to 3500 mm";
+                if (!Calibration.TryParseDistance("12ft", out double m2) || Math.Abs(m2 - 3657.6) > 0.01)
+                    return "'12ft' did not parse to 3657.6 mm";
+                return null;
+            });
+
+            Case(r, "classify: parallel face pair -> one wall with the measured width", () =>
+            {
+                var shapes = new List<SourceShape>
+                {
+                    IngLine("a", 0, 0, 5000, 0, "P-WALL"),
+                    IngLine("b", 0, 230, 5000, 230, "P-WALL"),
+                };
+                CandidateModel m = IngestClassifier.Classify(shapes, new Calibration());
+                Candidate w = m.Items.FirstOrDefault(c => c.Kind == CandidateKind.Wall);
+                return Expect(m.Items.Count == 1 && w != null && Math.Abs(w.Width - 230) < 5
+                              && w.Confidence >= 0.7 && w.SourceIds.Count == 2,
+                    $"got {m.Items.Count} candidate(s), width {(w == null ? 0 : w.Width):0}");
+            });
+
+            Case(r, "classify: small square -> column, not a tiny wall", () =>
+            {
+                var sq = new SourceShape
+                {
+                    Id = "sq", Kind = "polyline", Layer = "P-COL", Closed = true,
+                    Pts = { new Point3d(0, 0, 0), new Point3d(300, 0, 0),
+                            new Point3d(300, 300, 0), new Point3d(0, 300, 0) },
+                };
+                CandidateModel m = IngestClassifier.Classify(
+                    new List<SourceShape> { sq }, new Calibration());
+                return Expect(m.Items.Count == 1 && m.Items[0].Kind == CandidateKind.Column
+                              && m.Items[0].SizeA > 290 && m.Items[0].SizeA < 310,
+                    $"got {m.Items.Count} candidate(s): " +
+                    string.Join(",", m.Items.Select(c => c.Kind.ToString())));
+            });
+
+            Case(r, "classify: door swing arc + room label + sofa block", () =>
+            {
+                var shapes = new List<SourceShape>
+                {
+                    new SourceShape { Id = "arc", Kind = "arc", Layer = "P-DOOR",
+                        Center = new Point3d(0, 0, 0), Radius = 900, SweepDeg = 90,
+                        Pts = { new Point3d(900, 0, 0), new Point3d(0, 900, 0) } },
+                    new SourceShape { Id = "txt", Kind = "text", Layer = "P-TXT", Text = "KITCHEN",
+                        Pts = { new Point3d(2000, 2000, 0) }, Anchor = new Point3d(2000, 2000, 0) },
+                    new SourceShape { Id = "blk", Kind = "block", Layer = "P-FURN", Text = "CC_SRC_SOFA",
+                        Pts = { new Point3d(4000, 2000, 0) }, Anchor = new Point3d(4000, 2000, 0) },
+                };
+                CandidateModel m = IngestClassifier.Classify(shapes, new Calibration());
+                Candidate door = m.Items.FirstOrDefault(c => c.Kind == CandidateKind.Opening);
+                Candidate room = m.Items.FirstOrDefault(c => c.Kind == CandidateKind.Room);
+                Candidate sofa = m.Items.FirstOrDefault(c => c.Kind == CandidateKind.Furniture);
+                return Expect(m.Items.Count == 3
+                              && door != null && door.Family == "door" && Math.Abs(door.Width - 900) < 1
+                              && room != null && room.RoomType == "kitchen"
+                              && sofa != null && sofa.Role == "sofa",
+                    $"door={door != null} room={room?.RoomType} furn={sofa?.Role}");
+            });
+
+            Case(r, "classify: unknown squiggle is kept (unclassified, never dropped)", () =>
+            {
+                var zig = new SourceShape
+                {
+                    Id = "zig", Kind = "polyline", Layer = "P-MISC",
+                    Pts = { new Point3d(0, 0, 0), new Point3d(200, 200, 0),
+                            new Point3d(400, 0, 0), new Point3d(600, 300, 0) },
+                };
+                CandidateModel m = IngestClassifier.Classify(
+                    new List<SourceShape> { zig }, new Calibration());
+                return Expect(m.Items.Count == 0 && m.Unclassified.Count == 1
+                              && m.Listing().Contains("unclassified — review"),
+                    $"candidates={m.Items.Count} unclassified={m.Unclassified.Count}");
+            });
+
+            Case(r, "classify: calibration scales the heuristics (metres source)", () =>
+            {
+                // The same wall pair drawn in METRES: 0.23-unit gap = 230 mm at factor 1000.
+                var shapes = new List<SourceShape>
+                {
+                    IngLine("a", 0, 0, 5, 0, "P-WALL"),
+                    IngLine("b", 0, 0.23, 5, 0.23, "P-WALL"),
+                };
+                CandidateModel m = IngestClassifier.Classify(shapes,
+                    Calibration.FromDistance(1.0, 1000.0));
+                Candidate w = m.Items.FirstOrDefault(c => c.Kind == CandidateKind.Wall);
+                return Expect(w != null && Math.Abs(w.Width - 0.23) < 0.005,
+                    $"got {m.Items.Count} candidate(s) at factor 1000");
+            });
+
+            Case(r, "pipeline: rejected/pending candidates never reach the build plan", () =>
+            {
+                var m = new CandidateModel();
+                Candidate wall = m.Add(CandidateKind.Wall);
+                wall.Status = CandidateStatus.Accepted;
+                m.Add(CandidateKind.Column).Status = CandidateStatus.Rejected;
+                m.Add(CandidateKind.Furniture);   // stays pending
+                List<Candidate> plan = IngestBuilder.Plan(m);
+                return Expect(plan.Count == 1 && plan[0].Seq == wall.Seq,
+                    $"plan has {plan.Count} item(s), expected only the accepted wall");
+            });
+        }
+
+        private static SourceShape IngLine(string id, double x1, double y1, double x2, double y2,
+                                           string layer)
+            => new SourceShape
+            {
+                Id = id, Kind = "line", Layer = layer,
+                Pts = { new Point3d(x1, y1, 0), new Point3d(x2, y2, 0) },
+                Anchor = new Point3d((x1 + x2) / 2, (y1 + y2) / 2, 0),
+            };
+
+        // ---- group 3: resolver evals against a synthetic model (blank drawing only) ----
+
+        private static bool ModelCases(Result r)
         {
             bool built;
             try { built = BuildSyntheticModel(); }
@@ -170,14 +299,14 @@ namespace CarsonCore
             {
                 r.Fail++;
                 r.Lines.Add("FAIL  model: synthetic setup threw " + ex.GetType().Name + ": " + ex.Message);
-                return;
+                return false;
             }
             if (!built)
             {
                 r.Skip++;
                 r.Lines.Add("SKIP  model cases — this drawing already has CC walls; run CCEVAL on a " +
                             "blank drawing (or headless via eval\\run-eval.ps1) for the resolver evals");
-                return;
+                return false;
             }
 
             Case(r, "resolve: 'column at every corner' -> exactly the 4 corners", () =>
@@ -244,6 +373,84 @@ namespace CarsonCore
                 ResolvedIntent i = Resolve("delete all the staircases");
                 return Expect(i.TargetPoints.Count == 2 && i.ClarifyingQuestion.Length == 0,
                     $"points={i.TargetPoints.Count} q='{i.ClarifyingQuestion}'");
+            });
+
+            return true;
+        }
+
+        // ---- group 4: the Stage-21 acceptance loop, headless — feed a hand-built candidate
+        // model through accept -> build -> verify, at a far offset from the synthetic model ----
+
+        private static void IngestBuildCases(Result r)
+        {
+            var m = new CandidateModel { SourceDesc = "eval hand-built candidate model" };
+
+            Candidate wall = m.Add(CandidateKind.Wall);
+            wall.Path = new List<Point3d>
+            {
+                new Point3d(20000, 0, 0), new Point3d(26000, 0, 0), new Point3d(26000, 4000, 0),
+                new Point3d(20000, 4000, 0), new Point3d(20000, 0, 0),
+            };
+            wall.Width = 200;
+            wall.Role = "EXT-WALLS";
+            wall.Confidence = 1.0;
+            wall.Status = CandidateStatus.Accepted;
+
+            Candidate col = m.Add(CandidateKind.Column);
+            col.Center = new Point3d(20000, 0, 0);
+            col.SizeA = col.SizeB = 300;
+            col.Status = CandidateStatus.Accepted;
+
+            Candidate door = m.Add(CandidateKind.Opening);
+            door.Family = "door";
+            door.Center = new Point3d(23000, 0, 0);
+            door.Width = 900;
+            door.Status = CandidateStatus.Accepted;
+
+            Candidate room = m.Add(CandidateKind.Room);
+            room.Name = "Ingest room";
+            room.RoomType = "store";
+            room.Path = new List<Point3d>
+            {
+                new Point3d(20100, 100, 0), new Point3d(25900, 100, 0),
+                new Point3d(25900, 3900, 0), new Point3d(20100, 3900, 0),
+            };
+            room.Status = CandidateStatus.Accepted;
+
+            Candidate sofa = m.Add(CandidateKind.Furniture);   // REJECTED — must leave no trace
+            sofa.Role = "sofa";
+            sofa.Center = new Point3d(24000, 2000, 0);
+            sofa.Status = CandidateStatus.Rejected;
+
+            int compBefore = Txn.Run((tr, db) => ComponentStore.LoadAll(tr, db).Count);
+            string report;
+            try { report = IngestBuilder.Build(m, takeCheckpoint: false); }
+            catch (System.Exception ex)
+            {
+                r.Fail++;
+                r.Lines.Add("FAIL  ingest: build threw " + ex.GetType().Name + ": " + ex.Message);
+                return;
+            }
+
+            Case(r, "ingest: accepted wall/column/door/room built + verified (heal + Stage 9)", () =>
+            {
+                bool wallOk = wall.BuiltId != Guid.Empty && Txn.Run((tr, db) =>
+                    WallBuilder.GetMaster(tr, db, wall.BuiltId) != null);
+                bool doorOk = door.BuiltId != Guid.Empty && Txn.Run((tr, db) =>
+                    OpeningStore.LoadAll(tr, db).Any(o => o.Id == door.BuiltId));
+                bool roomOk = room.BuiltId != Guid.Empty && Txn.Run((tr, db) =>
+                    RoomStore.LoadAll(tr, db).Any(x => x.Id == room.BuiltId));
+                return Expect(wallOk && col.BuiltId != Guid.Empty && doorOk && roomOk
+                              && report.Contains("built and verified"),
+                    $"wall={wallOk} col={col.BuiltId != Guid.Empty} door={doorOk} room={roomOk} " +
+                    $"report: {Trunc(report)}");
+            });
+
+            Case(r, "ingest: rejected candidate leaves nothing behind", () =>
+            {
+                int compAfter = Txn.Run((tr, db) => ComponentStore.LoadAll(tr, db).Count);
+                return Expect(sofa.BuiltId == Guid.Empty && compAfter == compBefore,
+                    $"components before={compBefore} after={compAfter}");
             });
         }
 

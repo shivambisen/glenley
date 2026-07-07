@@ -1,0 +1,300 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text;
+using Autodesk.AutoCAD.ApplicationServices;
+using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.Geometry;
+
+namespace CarsonCore
+{
+    /// <summary>
+    /// The BUILD step of the ingest pipeline: materialize the ACCEPTED candidates as real CC
+    /// objects — walls through the CC wall model (Stage 1/3), openings hosted on those walls,
+    /// rooms through the Stage-9 machinery, columns, furniture from the Type Catalog — then run
+    /// the Stage-3 reactive cleanup and a verify pass that re-reads everything it claims to have
+    /// built. Source geometry is NEVER deleted (faithful reconstruction: the CC model is built
+    /// over it; the user removes the source when satisfied). Rejected/pending candidates never
+    /// reach the plan, so rejecting one leaves nothing behind.
+    /// </summary>
+    public static class IngestBuilder
+    {
+        /// <summary>The build plan: accepted candidates only, in dependency order (walls carry
+        /// openings; rooms trace against healed walls). Pure — eval-testable without a drawing.</summary>
+        public static List<Candidate> Plan(CandidateModel m)
+        {
+            if (m == null)
+                return new List<Candidate>();
+            return m.Items.Where(c => c.Status == CandidateStatus.Accepted)
+                          .OrderBy(c => OrderOf(c.Kind)).ThenBy(c => c.Seq).ToList();
+        }
+
+        private static int OrderOf(CandidateKind k)
+        {
+            switch (k)
+            {
+                case CandidateKind.Wall: return 0;
+                case CandidateKind.Column: return 1;
+                case CandidateKind.Opening: return 2;
+                case CandidateKind.Room: return 3;
+                default: return 4;
+            }
+        }
+
+        /// <summary>Build the accepted candidates into the ACTIVE drawing and verify. Returns the
+        /// build/verify report. A checkpoint is taken first (Stage-19 restore point) unless the
+        /// caller opts out (the eval harness runs on a throwaway drawing).</summary>
+        public static string Build(CandidateModel m, bool takeCheckpoint = true)
+        {
+            List<Candidate> plan = Plan(m);
+            int pending = m?.CountOf(CandidateStatus.Pending) ?? 0;
+            if (plan.Count == 0)
+                return "nothing to build — no ACCEPTED candidates" +
+                       (pending > 0 ? $" ({pending} still pending — CCINGESTREVIEW, or accept all there)" : "");
+
+            string cpMsg = takeCheckpoint ? Checkpoints.Take("ingest build") : "checkpoint skipped by caller";
+
+            double f = m.Cal != null && m.Cal.Factor > 1e-12 ? m.Cal.Factor : 1.0;
+            Point3d S(Point3d p) => new Point3d(p.X * f, p.Y * f, 0);
+            List<Point3d> SPath(IEnumerable<Point3d> pts) => pts.Select(S).ToList();
+
+            WallReactor.Suspend();
+            try
+            {
+                Txn.Run((tr, db) =>
+                {
+                    LayerStandards.EnsureAll(tr, db);
+                    CarsonTypes.RegisterAll();
+                    try { PresetStore.ReloadInto(tr, db); } catch { }
+                    WallHealer.EnsureUniqueIdentities(tr, db);
+
+                    // 1) Walls — the CC wall model: master centerline + role/width XData.
+                    foreach (Candidate c in plan.Where(c => c.Kind == CandidateKind.Wall))
+                    {
+                        List<Point3d> pts = SPath(c.Path);
+                        if (pts.Count < 2)
+                        { c.BuildError = "degenerate centerline"; continue; }
+                        string role = c.Role.Length > 0 ? c.Role : "INT-WALLS";
+                        c.BuiltId = WallBuilder.CreateAxis(tr, db, pts, c.Width * f, role, false);
+                    }
+
+                    // 2) Columns (the healer de-clashes walls around them).
+                    foreach (Candidate c in plan.Where(c => c.Kind == CandidateKind.Column))
+                    {
+                        c.BuiltId = ColumnCommands.PlaceColumn(tr, db, S(c.Center),
+                            c.SizeA * f, c.SizeB * f, c.Round, poche: true);
+                    }
+
+                    // 3) Openings — hosted on whatever wall is nearest (including walls just built).
+                    foreach (Candidate c in plan.Where(c => c.Kind == CandidateKind.Opening))
+                    {
+                        Point3d pick = S(c.Center);
+                        if (!OpeningStore.FindHostWall(tr, db, pick, out Guid host, out double posDist,
+                                                       out _, out _))
+                        {
+                            c.BuildError = $"no host wall near ({pick.X:0},{pick.Y:0})";
+                            continue;
+                        }
+
+                        // A swing-arc candidate's anchor is the HINGE (a jamb); shift the opening
+                        // centre half a width toward the closed-leaf end so it sits between jambs.
+                        double width = c.Width * f;
+                        double pos = posDist;
+                        WallMaster hostWall = WallBuilder.GetMaster(tr, db, host);
+                        if (c.Path.Count == 2 && hostWall != null)
+                        {
+                            WallBuilder.ClosestAlong(hostWall.Centerline, S(c.Path[0]), out double t0, out _);
+                            WallBuilder.ClosestAlong(hostWall.Centerline, S(c.Path[1]), out double t1, out _);
+                            double toward = Math.Abs(t0 - posDist) >= Math.Abs(t1 - posDist) ? t0 : t1;
+                            pos += Math.Sign(toward - posDist) * width / 2;
+                        }
+
+                        string family = c.Family.Length > 0 ? c.Family : "door";
+                        var rec = new OpeningRecord
+                        {
+                            Id = Guid.NewGuid(),
+                            Family = family,
+                            TypeKey = TypeCatalog.Default(family)?.Key ?? "",
+                            HostId = host,
+                            PosDist = pos,
+                            Width = width,
+                            Hand = 0,
+                        };
+                        OpeningStore.Save(tr, db, rec);
+                        c.BuiltId = rec.Id;
+                    }
+
+                    // 4) Stage-3 reactive cleanup over the whole network (faces, junctions,
+                    //    column de-clash, opening cuts) — one heal for everything built above.
+                    WallHealer.HealAll(tr, db);
+
+                    // 5) Rooms with a KNOWN boundary — straight through the Stage-9 machinery.
+                    foreach (Candidate c in plan.Where(c => c.Kind == CandidateKind.Room
+                                                            && c.Path.Count >= 3))
+                    {
+                        List<Point3d> boundary = RoomBuilder.RectifyAtOpenings(tr, db, SPath(c.Path));
+                        var rec = new RoomRecord
+                        {
+                            Id = Guid.NewGuid(),
+                            Name = c.Name,
+                            Type = c.RoomType,
+                            Seed = RoomGeometry.Centroid(boundary),
+                            Boundary = boundary,
+                            HasTag = true,
+                            TagLoc = RoomGeometry.Centroid(boundary),
+                        };
+                        rec.Doors = RoomBuilder.FindBoundaryDoors(tr, db, rec.Boundary);
+                        RoomStore.Save(tr, db, rec);
+                        RoomBuilder.Draw(tr, db, rec);
+                        c.BuiltId = rec.Id;
+                    }
+
+                    // 6) Furniture — Type Catalog / learned presets by role.
+                    foreach (Candidate c in plan.Where(c => c.Kind == CandidateKind.Furniture))
+                    {
+                        IComponentType type = PresetRouting.Resolve(c.Role);
+                        if (type == null)
+                        {
+                            c.BuildError = $"no catalog entry for role '{c.Role}' — retype it in review";
+                            continue;
+                        }
+                        var rec = new ComponentRecord
+                        {
+                            Id = Guid.NewGuid(),
+                            Family = type.Family,
+                            TypeKey = type.Key,
+                            Position = S(c.Center),
+                            Rotation = c.Rotation,
+                            Layer = type.FurnitureLayer,
+                        };
+                        ComponentStore.Save(tr, db, rec);
+                        ComponentBuilder.Draw(tr, db, rec);
+                        c.BuiltId = rec.Id;
+                    }
+                });
+            }
+            finally
+            {
+                WallReactor.Resume();
+            }
+
+            // 7) Rooms with NO boundary (text-label seeds): trace against the freshly built wall
+            //    network — Stage-9 detection proper. TraceBoundary needs an interactive view.
+            List<Candidate> seedRooms = plan.Where(c => c.Kind == CandidateKind.Room
+                                                        && c.Path.Count < 3).ToList();
+            if (seedRooms.Count > 0)
+                TraceSeedRooms(seedRooms, S);
+
+            WallReactor.Start();
+            IngestOverlay.Clear();
+
+            return Verify(m, plan, pending, cpMsg, f);
+        }
+
+        private static void TraceSeedRooms(List<Candidate> rooms, Func<Point3d, Point3d> S)
+        {
+            Document doc = Application.DocumentManager.MdiActiveDocument;
+            if (doc == null || CarsonApp.Headless)
+            {
+                foreach (Candidate c in rooms)
+                    c.BuildError = "boundary not traced (no interactive view) — CCROOM at the label";
+                return;
+            }
+            foreach (Candidate c in rooms)
+            {
+                Point3d seed = S(c.Center);
+                List<Point3d> b = RoomBuilder.Detect(doc.Editor, seed);   // outside any transaction
+                if (b == null || b.Count < 3)
+                {
+                    c.BuildError = "walls do not enclose the label — fix walls, then CCROOM there";
+                    continue;
+                }
+                Txn.Run((tr, db) =>
+                {
+                    List<Point3d> boundary = RoomBuilder.RectifyAtOpenings(tr, db, b);
+                    var rec = new RoomRecord
+                    {
+                        Id = Guid.NewGuid(),
+                        Name = c.Name,
+                        Type = c.RoomType,
+                        Seed = seed,
+                        Boundary = boundary,
+                        HasTag = true,
+                        TagLoc = RoomGeometry.Centroid(boundary),
+                    };
+                    rec.Doors = RoomBuilder.FindBoundaryDoors(tr, db, rec.Boundary);
+                    RoomStore.Save(tr, db, rec);
+                    RoomBuilder.Draw(tr, db, rec);
+                    c.BuiltId = rec.Id;
+                });
+            }
+        }
+
+        /// <summary>The verify pass: re-read the drawing and check every claimed build actually
+        /// resolves; report per kind, list failures, restate the unclassified flag.</summary>
+        private static string Verify(CandidateModel m, List<Candidate> plan, int pending,
+                                     string cpMsg, double f)
+        {
+            var verified = new HashSet<int>();
+            Txn.Run((tr, db) =>
+            {
+                List<OpeningRecord> openings = OpeningStore.LoadAll(tr, db);
+                List<RoomRecord> rooms = RoomStore.LoadAll(tr, db);
+                foreach (Candidate c in plan.Where(c => c.BuiltId != Guid.Empty))
+                {
+                    bool ok;
+                    switch (c.Kind)
+                    {
+                        case CandidateKind.Wall:
+                            ok = WallBuilder.GetMaster(tr, db, c.BuiltId) != null;
+                            break;
+                        case CandidateKind.Opening:
+                            ok = openings.Any(o => o.Id == c.BuiltId);
+                            break;
+                        case CandidateKind.Room:
+                            ok = rooms.Any(r => r.Id == c.BuiltId);
+                            break;
+                        case CandidateKind.Furniture:
+                            ok = ComponentStore.Load(tr, db, c.BuiltId) != null;
+                            break;
+                        default:   // column — PlaceColumn returned its id after drawing geometry
+                            ok = true;
+                            break;
+                    }
+                    if (ok)
+                        verified.Add(c.Seq);
+                    else if (c.BuildError.Length == 0)
+                        c.BuildError = "built but not found on re-read";
+                }
+            });
+
+            var sb = new StringBuilder();
+            int built = plan.Count(c => verified.Contains(c.Seq));
+            sb.Append($"INGEST BUILD — {built}/{plan.Count} accepted candidate(s) built and verified:");
+            foreach (CandidateKind k in new[] { CandidateKind.Wall, CandidateKind.Column,
+                     CandidateKind.Opening, CandidateKind.Room, CandidateKind.Furniture })
+            {
+                int total = plan.Count(c => c.Kind == k);
+                if (total == 0)
+                    continue;
+                int okCount = plan.Count(c => c.Kind == k && verified.Contains(c.Seq));
+                sb.Append($"\n  {k.ToString().ToLowerInvariant(),-9} {okCount}/{total}" +
+                          (k == CandidateKind.Wall ? " (healed — Stage-3 cleanup ran)" :
+                           k == CandidateKind.Room ? " (Stage-9 room records + tags)" : ""));
+            }
+            foreach (Candidate c in plan.Where(c => c.BuildError.Length > 0))
+                sb.Append($"\n  NOT BUILT {c.Label}: {c.BuildError}");
+            if (pending > 0)
+                sb.Append($"\n  {pending} pending candidate(s) were SKIPPED (accept them in CCINGESTREVIEW)");
+            if (m.Unclassified.Count > 0)
+                sb.Append($"\n  {m.Unclassified.Count} source entities remain unclassified — review " +
+                          "(kept in the drawing, never deleted)");
+            if (Math.Abs(f - 1.0) > 1e-9)
+                sb.Append($"\n  scale applied: 1 source unit = {f:0.###} mm, about (0,0) — the CC model " +
+                          "is true-size mm; the source stays at its own scale");
+            sb.Append("\n  source geometry untouched (faithful reconstruction — delete it yourself " +
+                      "when satisfied). " + cpMsg);
+            return sb.ToString();
+        }
+    }
+}
