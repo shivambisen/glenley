@@ -66,6 +66,8 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCINDEXQ` | Query the index from the command line (the target finder's API): `level=1 type=stair`, `type=door room=kitchen`, `file=L2`, `top=10`, plus free words as a **semantic text query** over the descriptions. |
 | `CCFLOORREAD` | **Read a floor through the xref** (Stage 16A): resolve a floor ("ground", `L2`, a level index/name; Enter = the active floor file) → its source DWG is side-loaded and the REAL contents print — walls with centerlines/widths, rooms with areas, doors/windows resolved onto their walls, stairs, columns, structure, fixtures — without opening the file. The chat palette does the same automatically when a message mentions a floor, so the AI sees inside the xref instead of "one block reference". |
 | `CCLSP` | Export a floor's **canonical `.lsp` script** (Stage 18) and print its block index — every drawable object as an id-tagged, region-editable entmake block (walls/columns/structs with identity XData; stairs/components exploded to primitives; derived content read-only). The same regions the AI edits via `apply_lsp_edit`. |
+| `CCRULES` | Create/open the project's **`.carsonrules`** (Stage 19b) — plain-text conventions (layers, naming, units, default sizes) injected into the AI's system prompt every turn. |
+| `CCCHECKPOINT` / `CCRESTORE` | Take / restore an **AI checkpoint** (Stage 19e): floor/component DWGs snapshotted to `.cccheckpoints\` + host entity/view state. The executor checkpoints automatically before each turn's first mutating tool; `CCRESTORE` (or the palette's RESTORE button) reverts the last AI change. |
 | `CCFIND` / `CCFINDCLEAR` | **Target finder dry-run** (Stage 16B): a natural-language request → a `ResolvedIntent` with REAL counts + locations, **no changes made**. "add a column at every junction and corner of the ground floor" → loads `2bhk-L0.dwg`, runs the **wall-graph analysis** (corners / T-junctions / X-crossings / endpoints from the same centerline masters the healer unions) and reports "6 corners + 4 T-junctions = 10 candidate points", each carried in `targetPoints`, highlighted with **transient** markers (never in the DWG — `CCFINDCLEAR` erases). Rooms ("the kitchen on L1") and named objects resolve too; a singular "the staircase" matching several **asks which** (ranked active-floor first); a nonexistent target reports not-found. Prints the intent JSON (files, handles, points, proposed tool-call/lisp path, confidence) — the exact contract the executor stage consumes. The chat palette runs the same resolver on action-like messages and presents the dry-run. |
 
 ## Doors & windows (procedural types + swap)
@@ -393,6 +395,36 @@ line 20mm longer"* (no tool does that) → the AI reads the stair's region, show
 you approve → the stair geometry updates in place; asking it to apply the same diff again is a
 clean no-op ("SEARCH not found — already applied"); the `.ccbak` (or host UNDO) restores.
 
+## Cursor context & UX (Stage 19)
+
+The Cursor-grade layer around the executor (`ai-controller.md` §6–§8):
+
+- **@-mentions** (`Ai/Mentions.cs`): `@floor4` / `@floor:ground` / `@L2` attach a full floor read;
+  `@room:kitchen`, `@component:stair-core`, `@view:section` attach matching building-index entries;
+  `@handle:<id>` attaches the object's entry **plus its canonical `.lsp` region** (provenance).
+  Each mention shows an attached/failed chip; the index self-refreshes.
+- **`.carsonrules`** (`Ai/ProjectRules.cs`): project conventions next to the host DWG, injected
+  into the system prompt every turn (cached by write-time, capped). `CCRULES` creates a starter
+  template and opens it.
+- **Retrieval** (`Ai/Retrieval.cs`): the index entries most relevant to the request auto-attach
+  under a hard per-turn context budget (24k chars), deduped against @-mentions, with a visible
+  dropped-count — the prompt never silently overflows.
+- **Change preview + Apply/Reject** (19d): a turn that ends in a proposal — a resolver dry-run
+  plan (red target stars + a dashed green **ghost of the proposed cut line**) or a `.lsp`
+  SEARCH/REPLACE diff — arms an **APPLY / REJECT** bar in the palette. Apply executes exactly the
+  previewed plan; Reject discards with nothing drawn.
+- **Checkpoints + Restore + Log** (`Ai/Checkpoints.cs`): before a turn's first mutating tool, every
+  project floor/component DWG is snapshotted into `.cccheckpoints\` along with the host's
+  entity/view state. **RESTORE** (palette button / `CCRESTORE`) reverts the last AI change: files
+  copied back (xrefs reload), host entities added since removed, view records dropped.
+  `CCCHECKPOINT` takes one manually. The **LOG** panel timestamps every tool run, checkpoint,
+  SELF-TEST hand-back, restore and error.
+
+Test: `@floor:ground what walls are there` → mention chip + the floor read scopes the answer.
+`CCRULES` → set "internal walls 100mm" → new walls follow it. *"section through the stair"* →
+ghost cut line + APPLY/REJECT → Apply cuts it; a checkpoint chip precedes the change and RESTORE
+brings the previous state back.
+
 ## Reactive walls
 
 The **centerline polyline is the editable master** (on the `CENTERLINE` layer, carrying
@@ -474,7 +506,11 @@ carson_2/
       ├─ Executor.cs           # Stage 17 — agentic loop: execute tool_use, SafeExecute, self-test gate
       ├─ LspScript.cs          # Stage 18 — canonical .lsp export (id-tagged entmake blocks + provenance)
       ├─ LspEditor.cs          # Stage 18 — SEARCH/REPLACE atomic editor + dialect parser + idempotent reload
-      └─ LspCommands.cs        # Stage 18 — CCLSP
+      ├─ LspCommands.cs        # Stage 18 — CCLSP
+      ├─ Mentions.cs           # Stage 19a — @floor/@room/@component/@view/@handle context attach
+      ├─ ProjectRules.cs       # Stage 19b — .carsonrules system-context injection + CCRULES
+      ├─ Retrieval.cs          # Stage 19c — budgeted index retrieval (RAG) per turn
+      └─ Checkpoints.cs        # Stage 19e — pre-edit project snapshots + CCRESTORE/CCCHECKPOINT
 ```
 
 ## Build
