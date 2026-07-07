@@ -498,7 +498,7 @@ namespace CarsonCore
         /// <summary>When the user's message targets floor(s), read them and return their real
         /// summaries for the LLM context (appended after the host drawing summary). Empty string
         /// when no floor is referenced. Call on the UI thread (does DB work).</summary>
-        public static string AugmentContext(string userText)
+        public static string AugmentContext(string userText, ICollection<int>? skipLevels = null)
         {
             return MainThread.Invoke(() =>
             {
@@ -512,6 +512,8 @@ namespace CarsonCore
                     using (Transaction tr = doc.Database.TransactionManager.StartTransaction())
                     {
                         List<FloorTarget> targets = FromText(tr, doc.Database, userText);
+                        if (skipLevels != null)   // @-mentions already attached these floors
+                            targets = targets.Where(t => !skipLevels.Contains(t.Level)).ToList();
                         foreach (FloorTarget t in targets.Take(2))   // cap the context size
                         {
                             FloorModel m = Read(tr, doc.Database, t);

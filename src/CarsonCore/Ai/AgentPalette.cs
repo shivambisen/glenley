@@ -205,11 +205,24 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
             try { summary = DrawingSummary.Build(); }
             catch (Exception ex) { summary = "Drawing summary unavailable: " + ex.Message; }
 
+            // 19a: @-mentions — the user explicitly attached floors / rooms / components / views /
+            // handles; resolve each deterministically and show a chip for what got attached.
+            Mentions.Result mentions = new Mentions.Result();
+            try
+            {
+                mentions = CollectMentions(text);
+                foreach ((string name, bool ok, string note) in mentions.Chips)
+                    Push(new JsonObject { ["type"] = "tool", ["name"] = name, ["ok"] = ok, ["summary"] = note });
+            }
+            catch { }
+
             // 16A: when the message targets a floor ("the ground floor", "L2"…), read that
             // floor's REAL geometry through the xref and give the model its true contents —
-            // the host summary alone only sees the floor as one block reference.
-            try { summary += FloorReader.AugmentContext(text); }
+            // the host summary alone only sees the floor as one block reference. Floors an
+            // @-mention already attached are skipped (no double read).
+            try { summary += FloorReader.AugmentContext(text, mentions.FloorLevels); }
             catch { }
+            summary += mentions.Context;
 
             // 16B: action-like requests resolve to a deterministic DRY-RUN ResolvedIntent —
             // counts, points, proposed path — highlighted transiently. Stage 17 also hands the
@@ -240,6 +253,24 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
                 finally
                 {
                     busy = false;
+                }
+            });
+        }
+
+        /// <summary>Resolve the message's @-mentions under a host transaction (UI thread).</summary>
+        private static Mentions.Result CollectMentions(string text)
+        {
+            return MainThread.Invoke(() =>
+            {
+                Document? doc = AcadApp.DocumentManager.MdiActiveDocument;
+                if (doc == null)
+                    return new Mentions.Result();
+                using (doc.LockDocument())
+                using (Transaction tr = doc.Database.TransactionManager.StartTransaction())
+                {
+                    Mentions.Result r = Mentions.Collect(tr, doc.Database, text);
+                    tr.Commit();
+                    return r;
                 }
             });
         }
