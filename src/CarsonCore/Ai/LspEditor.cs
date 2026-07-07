@@ -511,20 +511,36 @@ namespace CarsonCore
 
         // ---- floor plumbing shared by the tools ----
 
-        /// <summary>Resolve a floor spec ("" = the host drawing) to its target + absolute DWG.</summary>
+        /// <summary>Resolve a floor spec to its target + absolute DWG. "" = the active floor
+        /// (else the host drawing); "host" or the host DWG's name also address the host.</summary>
         internal static (FloorTarget Target, string AbsDwg) ResolveFloor(string floorSpec)
         {
             FloorTarget? t = null;
             string err = "";
             Txn.Run((tr, db) =>
             {
-                if (string.IsNullOrWhiteSpace(floorSpec))
+                string spec = (floorSpec ?? "").Trim();
+                string hostName = "";
+                try { hostName = Path.GetFileNameWithoutExtension(db.Filename); } catch { }
+                if (spec.Length == 0)
+                {
                     t = FloorReader.ActiveFloor(tr, db) ?? new FloorTarget();
+                }
+                else if (spec.Equals("host", StringComparison.OrdinalIgnoreCase)
+                         || spec.Equals(hostName, StringComparison.OrdinalIgnoreCase)
+                         || spec.Equals(hostName + ".dwg", StringComparison.OrdinalIgnoreCase))
+                {
+                    t = new FloorTarget();   // the host drawing itself
+                }
                 else
-                    t = FloorReader.Resolve(tr, db, floorSpec.Trim(), out err);
+                {
+                    t = FloorReader.Resolve(tr, db, spec, out err);
+                }
             });
             if (t == null)
-                throw new InvalidOperationException(err.Length > 0 ? err : "floor not resolved");
+                throw new InvalidOperationException(err.Length > 0
+                    ? err + " (use 'host' for the host drawing itself)"
+                    : "floor not resolved");
             string abs = t.File.Length == 0 ? Txn.ActiveDb.Filename : t.AbsPath;
             return (t, abs);
         }

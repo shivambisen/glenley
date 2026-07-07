@@ -117,11 +117,13 @@ namespace CarsonCore
                         ["ok"] = !isErr,
                         ["summary"] = Truncate(result, 180),
                     });
+                    // Generous cap: an .lsp region or a floor read must come back WHOLE — a
+                    // truncated source is worse than a longer prompt (the model edits blind).
                     results.Add(new JsonObject
                     {
                         ["type"] = "tool_result",
                         ["tool_use_id"] = use["id"]?.GetValue<string>() ?? "",
-                        ["content"] = Truncate(result, 4000),
+                        ["content"] = Truncate(result, 16000),
                         ["is_error"] = isErr,
                     });
                 }
@@ -282,8 +284,11 @@ namespace CarsonCore
                     foreach (FloorTarget t in floors)
                     {
                         FloorModel m = FloorReader.Read(tr, db, t);
+                        // PlainEntities included: grids/annotations land as untagged geometry —
+                        // without it a successful grid draw read as "nothing changed".
                         sb.Append($" | {m.FileName}: w{m.Walls.Count} o{m.Openings.Count} r{m.Rooms.Count} " +
-                                  $"st{m.Stairs.Count} c{m.Columns.Count} strc{m.Structs.Count} f{m.Components.Count}");
+                                  $"st{m.Stairs.Count} c{m.Columns.Count} strc{m.Structs.Count} f{m.Components.Count} " +
+                                  $"p{m.PlainEntities}");
                     }
 
                     sb.Append(" | views=").Append(SectionStore.LoadAll(tr, db).Count);

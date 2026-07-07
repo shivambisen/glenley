@@ -115,22 +115,32 @@ namespace CarsonCore
 
         /// <summary>Deterministic core of CCSTAIR given a known corner path (no jig) — solve
         /// riser/tread from H, build the record + developed profile, draw the plan block, refresh
-        /// schedules. Shared with the Stage-17 executor tool. Returns a result message
-        /// ("error: …" when nothing was drawn).</summary>
-        internal static string CreateStair(List<Point3d> corners, double h, double w, int side)
+        /// schedules. Runs against the GIVEN database (host or a routed floor file) so the
+        /// Stage-17 executor tool can draw into the floor the corners sit on. Returns a result
+        /// message ("error: …" when nothing was drawn).</summary>
+        internal static string CreateStair(Transaction tr, Database db, List<Point3d> corners,
+            double h, double w, int side)
         {
             CarsonTypes.RegisterAll();
             if (corners == null || corners.Count < 2)
                 return "error: need at least two corner points (the footprint edge, start to end)";
             if (h <= 0) h = Config.FloorToFloorHeight;
             if (w <= 0) w = 1000.0;
-            side = side >= 0 ? 1 : -1;
+
+            // side 0 = AUTO: like interactive CCSTAIR, the body extends AWAY from the wall nearest
+            // the start corner — the corner path is the wall-side edge, so a blind default of 1 put
+            // half the stair inside (or beyond) the wall whenever the path ran the other way round.
+            FindNearbyWall(tr, db, corners[0], out _, out int wallSide);
+            if (side == 0)
+                side = wallSide == 0 ? 1 : -wallSide;
+            else
+                side = side >= 0 ? 1 : -1;
 
             StairSolution sol = StairSolver.Solve(h, 0, w, "straight");
             if (!sol.Ok)
                 return "error: stair does not solve for H " + h.ToString("0") + ": " + sol.Message;
 
-            RailMode rail = ResolveRail(RailMode.Auto, 0, side);
+            RailMode rail = ResolveRail(RailMode.Auto, wallSide, side);
             List<Point3d> centerline = StairPath.Centerline(corners, w, side);
 
             var rec = StairRecord.From(sol);
@@ -141,19 +151,16 @@ namespace CarsonCore
             rec.Profile = StairPath.Runs(centerline, rec.Risers, sol.Going, w);
             rec.ComputeElevations();
 
-            int placed = 0;
-            Txn.Run((tr, db) =>
-            {
-                WallXData.EnsureRegApp(tr, db);
-                StairStore.Save(tr, db, rec);
-                List<StairSeg> segs = StairPath.Plan(centerline, sol.Going, w, sol.Treads, rail, out placed);
-                ObjectId btrId = BuildBlock(tr, db, segs, UpText(centerline, sol.Going, w));
-                InsertStairPlan(tr, db, btrId, rec, Layer);
-                Schedules.Refresh(tr, db);
-            });
+            WallXData.EnsureRegApp(tr, db);
+            StairStore.Save(tr, db, rec);
+            List<StairSeg> segs = StairPath.Plan(centerline, sol.Going, w, sol.Treads, rail, out int placed);
+            ObjectId btrId = BuildBlock(tr, db, segs, UpText(centerline, sol.Going, w));
+            InsertStairPlan(tr, db, btrId, rec, Layer);
+            Schedules.Refresh(tr, db);
 
             string msg = $"stair created: {sol.Risers} risers R={sol.Riser:0.#} T={sol.Going:0.#}, " +
-                         $"{placed}/{sol.Treads} treads placed, {corners.Count - 1} flight(s), width {w:0}";
+                         $"{placed}/{sol.Treads} treads placed, {corners.Count - 1} flight(s), width {w:0}, " +
+                         $"side {side}" + (wallSide != 0 ? " (body away from the nearest wall)" : "");
             if (placed < sol.Treads)
                 msg += $" — WARNING only {placed}/{sol.Treads} treads fit; extend the corner path so all steps land";
             return msg;
@@ -780,26 +787,35 @@ namespace CarsonCore
         /// and which perpendicular side it sits on (+1 left of the wall, −1 right; 0 = none).</summary>
         private static void FindNearbyWall(Point3d p, out Vector3d? alignDir, out int wallSide)
         {
+            Vector3d? d = null;
+            int s = 0;
+            Txn.Run((tr, db) => FindNearbyWall(tr, db, p, out d, out s));
+            alignDir = d;
+            wallSide = s;
+        }
+
+        /// <summary>Same wall probe against a GIVEN database (a routed floor file), so the tool
+        /// path resolves the stair side from the walls the stair actually sits between.</summary>
+        internal static void FindNearbyWall(Transaction tr, Database db, Point3d p,
+            out Vector3d? alignDir, out int wallSide)
+        {
             alignDir = null;
             wallSide = 0;
             Vector3d dir = Vector3d.XAxis;
             int s = 0;
             double best = double.MaxValue;
-            Txn.Run((tr, db) =>
+            foreach (WallMaster m in WallBuilder.EnumerateMasters(tr, db))
             {
-                foreach (WallMaster m in WallBuilder.EnumerateMasters(tr, db))
+                WallBuilder.ClosestAlong(m.Centerline, p, out double da, out double pd);
+                if (pd < best && pd <= Math.Max(m.Width, 1500.0) &&
+                    WallBuilder.PointAtDist(m.Centerline, da, out Point3d wc, out Vector3d wd))
                 {
-                    WallBuilder.ClosestAlong(m.Centerline, p, out double da, out double pd);
-                    if (pd < best && pd <= Math.Max(m.Width, 1500.0) &&
-                        WallBuilder.PointAtDist(m.Centerline, da, out Point3d wc, out Vector3d wd))
-                    {
-                        best = pd;
-                        dir = wd;
-                        var perp = new Vector3d(-wd.Y, wd.X, 0);
-                        s = (wc - p).DotProduct(perp) >= 0 ? 1 : -1;
-                    }
+                    best = pd;
+                    dir = wd;
+                    var perp = new Vector3d(-wd.Y, wd.X, 0);
+                    s = (wc - p).DotProduct(perp) >= 0 ? 1 : -1;
                 }
-            });
+            }
             if (best < double.MaxValue)
             {
                 alignDir = dir;

@@ -54,6 +54,21 @@ Working rules:
   '>>>>>>> REPLACE') and only after their approval call apply_lsp_edit with confirm=true.
   Reloads are idempotent (the region erases + recreates); a .ccbak checkpoint is taken and UNDO
   reverses host edits. Never approximate an editorial change with unrelated drawing tools.
+  CAUTION: editorially editing a stair/component region replaces its PARAMETRIC block — sections
+  and readers lose the object. Prefer delete_objects + draw_stair (etc.) for structural changes;
+  keep editorial edits for cosmetic tweaks, and warn the user of this trade-off before applying.
+- To REMOVE something (a stair, furniture, a hatch, a room definition, editorial geometry), use
+  delete_objects with a point on it — never try to empty a .lsp region and never leave
+  half-deleted geometry behind. kind=hatch and kind=room must be named explicitly.
+- HATCHING: hatch_area with a point inside a ROOM fills the room's stored boundary (any floor,
+  any zoom) and takes an optional color (e.g. yellow); for a non-room region pass explicit
+  corners. 'Hatch all rooms' = one hatch_area call per room centre.
+- furnish_room REPLACES a furnished room's furniture in place — an unchanged entity count after
+  re-furnishing the same template is SUCCESS, not a failure; use delete_objects kind=furniture
+  first (or another variant) when the user wants a fresh arrangement.
+- draw_stair: omit 'side' — it auto-resolves so the body extends away from the nearest wall and
+  stays inside the stairwell. A section cut through a stair pochés the cut flight automatically
+  (update_views refreshes older sections).
 
 Every message includes a live summary of the active drawing, and — when the message targets a
 floor — the REAL contents of that floor's DWG read through the xref. Answer questions factually

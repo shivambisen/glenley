@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.EditorInput;
@@ -69,8 +70,75 @@ namespace CarsonCore
             ed.WriteMessage($"\n{made} hatch(es) created on {Layer}.");
         }
 
+        /// <summary>Hatch an EXPLICIT closed point loop on A-HATCH — no boundary tracing, so it works
+        /// on any database (a side-loaded floor file) regardless of what is on screen. A room's stored
+        /// boundary or a caller-supplied polygon goes straight in. <paramref name="colorIndex"/> &gt; 0
+        /// overrides the hatch colour (ACI: 1 red, 2 yellow, 3 green…); 0 keeps ByLayer.
+        /// Returns 1 on success.</summary>
+        public static int HatchLoop(Transaction tr, Database db, IList<Point3d> pts, string pattern,
+                                    double scale, int colorIndex = 0)
+        {
+            if (pts == null || pts.Count < 3)
+                return 0;
+            LayerStandards.EnsureLayer(tr, db, Layer);
+            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+            var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+
+            var hatch = new Hatch();
+            hatch.SetDatabaseDefaults();
+            hatch.Layer = Layer;
+            ms.AppendEntity(hatch);
+            tr.AddNewlyCreatedDBObject(hatch, true);
+
+            hatch.PatternScale = scale <= 0 ? 1.0 : scale;
+            hatch.SetHatchPattern(HatchPatternType.PreDefined, pattern);
+            if (colorIndex > 0 && colorIndex <= 255)
+                hatch.ColorIndex = colorIndex;
+
+            var verts = new Point2dCollection();
+            var bulges = new DoubleCollection();
+            foreach (Point3d p in pts) { verts.Add(new Point2d(p.X, p.Y)); bulges.Add(0.0); }
+            try { hatch.AppendLoop(HatchLoopTypes.Polyline, verts, bulges); }
+            catch { hatch.Erase(); return 0; }
+
+            // Re-apply so the pattern bakes with the set scale, then evaluate.
+            hatch.SetHatchPattern(HatchPatternType.PreDefined, pattern);
+            try { hatch.EvaluateHatch(true); } catch { }
+
+            try
+            {
+                var dot = (DrawOrderTable)tr.GetObject(ms.DrawOrderTableId, OpenMode.ForWrite);
+                dot.MoveToBottom(new ObjectIdCollection { hatch.ObjectId });
+            }
+            catch { }
+            return 1;
+        }
+
+        /// <summary>ACI colour index for a colour name ("yellow" → 2) or a numeric string; 0 = no
+        /// override (unknown/empty).</summary>
+        public static int ColorIndexFor(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+                return 0;
+            switch (name.Trim().ToLowerInvariant())
+            {
+                case "red": return 1;
+                case "yellow": return 2;
+                case "green": return 3;
+                case "cyan": return 4;
+                case "blue": return 5;
+                case "magenta": return 6;
+                case "white": case "black": return 7;
+                case "gray": case "grey": return 8;
+                case "orange": return 30;
+                default:
+                    return int.TryParse(name.Trim(), out int aci) && aci > 0 && aci <= 255 ? aci : 0;
+            }
+        }
+
         /// <summary>Create a non-associative hatch on A-HATCH from traced boundary curves. Returns 1 on success.</summary>
-        public static int HatchBounds(Transaction tr, Database db, DBObjectCollection bounds, string pattern, double scale)
+        public static int HatchBounds(Transaction tr, Database db, DBObjectCollection bounds, string pattern, double scale,
+                                      int colorIndex = 0)
         {
             LayerStandards.EnsureLayer(tr, db, Layer);
             var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
@@ -84,6 +152,8 @@ namespace CarsonCore
 
             hatch.PatternScale = scale <= 0 ? 1.0 : scale;
             hatch.SetHatchPattern(HatchPatternType.PreDefined, pattern);
+            if (colorIndex > 0 && colorIndex <= 255)
+                hatch.ColorIndex = colorIndex;
 
             bool any = false;
             foreach (DBObject o in bounds)

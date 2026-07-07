@@ -794,11 +794,14 @@ namespace CarsonCore
         ///   3. POSITION: every element's X comes from PROJECTING its actual plan geometry onto the cut
         ///      (<paramref name="along"/>), so the section sits exactly under the plan with no anchor
         ///      fix-ups, whatever directions the stair takes.
-        /// A flight is CUT (hatched) when the plane physically passes through its body — its centre lies
-        /// within half the stair width of the plane (<paramref name="depth"/> = signed perpendicular
-        /// distance to the plane) — so hatching is correct for EVERY cut position and direction, forward
-        /// or reversed. <paramref name="front"/> says whether a world point is on the visible side
-        /// (solid) or behind the plane (dashed).
+        /// A flight is CUT (hatched) when the plane physically passes through its body: the signed
+        /// perpendicular distance (<paramref name="depth"/>) CHANGES SIGN between the run's two ends —
+        /// the plane crosses the flight, wherever along it — OR the whole run lies within half the
+        /// stair width of the plane (a cut running along the flight). This holds for side-profile AND
+        /// end-on flights, so a section cut perpendicular to a flight pochés it too (the old
+        /// centre-within-half-width test could never mark an end-on flight cut, which left an
+        /// east-west cut through a north-south flight completely unhatched). <paramref name="front"/>
+        /// says whether a world point is on the visible side (solid) or behind the plane (dashed).
         /// </summary>
         public static FoldedResult Projected(IList<Point3d> cl, double riser, double going, double width,
                                              int totalRisers, Func<Point3d, double> along,
@@ -869,8 +872,13 @@ namespace CarsonCore
                 double pa = along(W(Math.Max(0.0, d0 - going * 0.5)));
                 double pb = along(W(Math.Min(total, d1 + going * 0.5)));
                 bool parallel = Math.Abs(pb - pa) > 0.5 * (t * going);
-                // CUT when the plane passes through this flight's body (centre within half a width).
-                bool isCut = parallel && Math.Abs(depth(W((d0 + d1) * 0.5))) <= half + 1.0;
+                // CUT when the plane passes through this flight's body: depth changes sign along the
+                // run (the plane crosses it, side-profile or end-on), or the run sits within half a
+                // width of the plane (the cut runs along the flight).
+                double dEnter = depth(W(Math.Max(0.0, d0 - going * 0.5)));
+                double dExit = depth(W(Math.Min(total, d1 + going * 0.5)));
+                bool isCut = dEnter * dExit <= 0.0
+                          || Math.Abs(depth(W((d0 + d1) * 0.5))) <= half + 1.0;
                 cutFlags[fi] = isCut;
                 bool vis = front(W((d0 + d1) * 0.5));
 
@@ -973,14 +981,16 @@ namespace CarsonCore
                     // separate slab, no landing bottom line across the band).
                     double zTop = z + risers * riser;
                     double zCap = last ? zTop : zTop - slabT;   // stacked lines stop below the landing mass
+                    // A CUT end-on flight is concrete the plane passes through — poché the band like
+                    // every other cut slab (the riser stack still reads on top of the fill).
                     res.Boundaries.Add(new StairBoundary(new[]
                     {
                         new Point3d(b0, z, 0), new Point3d(b1, z, 0),
                         new Point3d(b1, zTop, 0), new Point3d(b0, zTop, 0),
-                    }, solid: vis, hatch: false, "Connector"));
+                    }, solid: isCut || vis, hatch: isCut, "Connector"));
                     res.FlightCount++;
-                    res.Trace.Add($"Flight seg{seg} {t}t/{risers}r end-on x[{b0:0},{b1:0}] z->{zTop:0}");
-                    if (vis)
+                    res.Trace.Add($"Flight seg{seg} {t}t/{risers}r end-on x[{b0:0},{b1:0}] z->{zTop:0} cut={isCut}");
+                    if (vis || isCut)
                         for (int i = 1; i < risers; i++)
                         {
                             double ly = z + i * riser;
@@ -988,8 +998,8 @@ namespace CarsonCore
                                 res.DetailSegs.Add(new StairSeg(new Point3d(b0, ly, 0), new Point3d(b1, ly, 0)));
                         }
                     z = zTop;
-                    if (fi == 0) AddFloorSlab(res, new Point3d(b0, 0, 0), -1, fl, slabT, false, vis);
-                    if (last) AddFloorSlab(res, new Point3d(b1, z, 0), 1, fl, slabT, false, vis);
+                    if (fi == 0) AddFloorSlab(res, new Point3d(b0, 0, 0), -1, fl, slabT, isCut, vis);
+                    if (last) AddFloorSlab(res, new Point3d(b1, z, 0), 1, fl, slabT, isCut, vis);
                     prevB0 = b0; prevB1 = b1; prevEndX = b1;
                 }
 

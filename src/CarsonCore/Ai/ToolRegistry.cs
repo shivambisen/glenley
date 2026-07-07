@@ -89,6 +89,20 @@ namespace CarsonCore
                         ("tolerance", "number", "Search radius in mm around each point; default 600.")),
                     "points"),
 
+                Def("delete_objects",
+                    "Delete Carson objects near each [x,y] point: stairs (block + record + schedules), components/" +
+                    "furniture, beams/slabs/plinths/parapets, columns, or AI-editorial geometry (deleting one entity " +
+                    "of an editorial region removes the WHOLE region). Searches the host drawing AND the floor file " +
+                    "under each point; walls re-heal. This is the tool for 'remove that stair / that furniture / " +
+                    "that hatch / the edited geometry' — never try to empty a .lsp region instead.",
+                    PropsWithPoints("points", "Points at/near the objects to delete [[x,y],…].",
+                        ("kind", "string", "Restrict what may be deleted: stair, component (alias: furniture, " +
+                            "fixture), column, beam, slab, plinth, parapet, editorial, hatch (a hatch fill near the " +
+                            "point), room (the room definition + label + floor tile; walls and furniture stay), or " +
+                            "any (default — hatch and room only match when named explicitly)."),
+                        ("tolerance", "number", "Search radius in mm around each point; default 1000.")),
+                    "points"),
+
                 Def("draw_grid",
                     "Draw a structural grid (numbered vertical + lettered horizontal lines with bubbles). PREFER " +
                     "explicit positions: xs = the X of every vertical line, ys = the Y of every horizontal line " +
@@ -177,11 +191,15 @@ namespace CarsonCore
                 Def("create_room",
                     "Create a Room from the closed wall loop around the point [x,y] (like CCROOM): traces the " +
                     "boundary, straightens door detours, records boundary doors. Over a floor xref the room is " +
-                    "written into the floor file.",
-                    Props(("x", "number", "A point INSIDE the room, X."),
-                          ("y", "number", "A point INSIDE the room, Y."),
-                          ("name", "string", "Room name (optional)."),
-                          ("room_type", "string", "Room type key, e.g. bedroom, kitchen, toilet (optional).")),
+                    "written into the floor file. If tracing fails (walls don't close), pass corners to define " +
+                    "the boundary polygon explicitly.",
+                    PropsWithPoints("corners",
+                        "Optional explicit room boundary polygon [[x,y],…] in host coords — use when boundary " +
+                        "tracing fails or the exact shape is known.",
+                        ("x", "number", "A point INSIDE the room, X."),
+                        ("y", "number", "A point INSIDE the room, Y."),
+                        ("name", "string", "Room name (optional)."),
+                        ("room_type", "string", "Room type key, e.g. bedroom, kitchen, toilet (optional).")),
                     "x", "y"),
 
                 Def("tag_room_areas",
@@ -193,7 +211,9 @@ namespace CarsonCore
                 Def("furnish_room",
                     "Furnish the room at [x,y] from its type's template (deterministic solver: fits everything, " +
                     "avoids walls/columns/stairs/door swings; kitchen counters, beds, sofas, WC/basin/shower, floor " +
-                    "tile). The room must exist (create_room).",
+                    "tile). The room must exist (create_room). Re-furnishing a furnished room REPLACES its " +
+                    "furniture in place — same template = little or no visible change, which is success. Use a " +
+                    "different variant for a new arrangement, or delete_objects kind=furniture to clear first.",
                     Props(("x", "number", "A point inside the room, X."),
                           ("y", "number", "A point inside the room, Y."),
                           ("room_type", "string", "Assign/override the room type first (needed when the room has no templated type)."),
@@ -207,7 +227,9 @@ namespace CarsonCore
                     PropsWithPoints("corners", "Corner points [[x,y],…] of the footprint edge, at least two.",
                         ("floor_height", "number", "Floor-to-floor height H in mm; default from Config."),
                         ("width", "number", "Stair width in mm; default 1000."),
-                        ("side", "integer", "Which side of the corner path the body extends: 1 (default) or -1.")),
+                        ("side", "integer", "Which side of the corner path the body extends: 1 or -1. OMIT for " +
+                            "AUTO (recommended) — the body extends away from the wall nearest the first corner, " +
+                            "so the stair stays inside the stairwell.")),
                     "corners"),
 
                 Def("draw_beam",
@@ -226,11 +248,19 @@ namespace CarsonCore
                     "points"),
 
                 Def("hatch_area",
-                    "Hatch the closed area around the point [x,y] on A-HATCH (traces the boundary like CCHATCH).",
-                    Props(("x", "number", "A point inside the area, X."),
-                          ("y", "number", "A point inside the area, Y."),
-                          ("pattern", "string", "ANSI31 (default), SOLID, NET, CONCRETE, or any AutoCAD pattern name."),
-                          ("scale", "number", "Hatch scale; default the annotation scale.")),
+                    "Hatch a closed area on A-HATCH. A point inside a ROOM hatches the room's stored boundary " +
+                    "(works on any floor, any zoom — use this for 'hatch the rooms'); corners hatch an explicit " +
+                    "polygon; otherwise the boundary is traced around the point like CCHATCH. Routed into the " +
+                    "floor file under the point/corners.",
+                    PropsWithPoints("corners",
+                        "Optional explicit boundary polygon [[x,y],…] in host coords (e.g. a stair landing or any " +
+                        "region that isn't a room).",
+                        ("x", "number", "A point inside the area, X."),
+                        ("y", "number", "A point inside the area, Y."),
+                        ("pattern", "string", "ANSI31 (default), SOLID, NET, CONCRETE, or any AutoCAD pattern name."),
+                        ("scale", "number", "Hatch scale; default the annotation scale."),
+                        ("color", "string", "Optional hatch colour: red, yellow, green, cyan, blue, magenta, " +
+                            "white, gray, orange, or an ACI number 1-255; default ByLayer.")),
                     "x", "y"),
 
                 Def("place_component",
@@ -309,6 +339,7 @@ namespace CarsonCore
                 case "draw_wall": return DrawWall(a);
                 case "create_column_layout": return CreateColumnLayout(a);
                 case "delete_columns": return DeleteColumns(a);
+                case "delete_objects": return DeleteObjects(a);
                 case "delete_grid": return DeleteGrid(a);
                 case "draw_grid": return DrawGrid(a);
                 case "draw_section": return DrawSection(a);
@@ -538,6 +569,201 @@ namespace CarsonCore
             return erased > 0
                 ? $"{erased} column(s) deleted; walls healed back"
                 : $"error: no columns found within {tol:0}mm of the given point(s)";
+        }
+
+        private static string DeleteObjects(JsonObject a)
+        {
+            List<Point3d> pts = Pts(a, "points");
+            if (pts.Count == 0)
+                return "error: no [x,y] points given";
+            string kind = Str(a, "kind", "any").ToLowerInvariant();
+            if (kind == "furniture" || kind == "fixture")
+                kind = "component";   // furniture/fixtures ARE components (ComponentStore records)
+            double tol = Num(a, "tolerance", 1000.0);
+
+            int erased = 0;
+            var what = new List<string>();
+
+            // Host first (misplaced objects and legacy geometry live here even over an xref)…
+            WallReactor.Suspend();
+            try { Txn.Run((tr, db) => erased += EraseObjectsNear(tr, db, pts, tol, kind, what)); }
+            finally { WallReactor.Resume(); }
+
+            // …then each floor file under the points.
+            var byFile = new Dictionary<string, (string File, List<Point3d> FilePts)>(StringComparer.OrdinalIgnoreCase);
+            foreach (Point3d p in pts)
+            {
+                ProjectEdit.FloorHit? hit = null;
+                Txn.Run((tr, db) => hit = ProjectEdit.HitTest(tr, db, p));
+                if (hit == null)
+                    continue;
+                if (!byFile.TryGetValue(hit.AbsPath, out (string File, List<Point3d> FilePts) g))
+                {
+                    g = (hit.File, new List<Point3d>());
+                    byFile[hit.AbsPath] = g;
+                }
+                g.FilePts.Add(p - hit.Offset);
+            }
+            foreach (KeyValuePair<string, (string File, List<Point3d> FilePts)> kv in byFile)
+            {
+                int n = 0;
+                ProjectEdit.EditFloor(kv.Key, (t, fdb) =>
+                {
+                    n = EraseObjectsNear(t, fdb, kv.Value.FilePts, tol, kind, what);
+                    if (n > 0)
+                        WallHealer.HealAll(t, fdb);
+                });
+                erased += n;
+            }
+
+            WallHealer.Heal();
+            WallReactor.Start();
+            return erased > 0
+                ? $"{erased} entity(ies) deleted ({string.Join(", ", what.Distinct())}); walls healed"
+                : $"error: no matching {(kind == "any" ? "Carson/editorial" : kind)} objects within {tol:0}mm of the given point(s)";
+        }
+
+        /// <summary>Erase Carson-tagged / editorial-stamped entities near the points. An editorial
+        /// hit takes its whole region (same CARSON_LSP stamp) with it; a stair takes its record +
+        /// schedules; a column takes its poché.</summary>
+        private static int EraseObjectsNear(Transaction tr, Database db, List<Point3d> pts, double tol,
+            string kind, List<string> what)
+        {
+            var kinds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                { WallXData.StairMarker, "stair" },
+                { WallXData.CompMarker, "component" },
+                { WallXData.ColMarker, "column" },
+                { WallXData.BeamMarker, "beam" },
+                { WallXData.SlabMarker, "slab" },
+                { WallXData.PlinthMarker, "plinth" },
+                { WallXData.ParapetMarker, "parapet" },
+            };
+
+            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+            var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+            var ids = new List<ObjectId>();
+            foreach (ObjectId oid in ms)
+                ids.Add(oid);
+
+            int erased = 0;
+            bool stairGone = false;
+            var colCentres = new List<Point3d>();
+            var stamps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var roomIds = new HashSet<Guid>();
+
+            foreach (ObjectId oid in ids)
+            {
+                if (!(tr.GetObject(oid, OpenMode.ForRead) is Entity ent) || ent.IsErased)
+                    continue;
+                string? marker = null;
+                try { marker = WallXData.Marker(ent); } catch { }
+                string? stamp = LspScript.ReadStamp(ent);
+                string? k = marker != null && kinds.TryGetValue(marker, out string kk) ? kk
+                          : stamp != null ? "editorial" : null;
+                // "hatch" and "room" are OPT-IN kinds — they never match the "any" sweep, so a
+                // broad delete can't silently take wall poché or a room definition with it.
+                if (kind == "hatch")
+                {
+                    if (!(ent is Hatch))
+                        continue;
+                    k = "hatch";
+                }
+                else if (kind == "room")
+                {
+                    if (marker != WallXData.RoomMarker && marker != WallXData.RoomTagMarker
+                        && marker != WallXData.FurnishMarker)
+                        continue;
+                    k = "room";
+                }
+                else if (k == null || (kind != "any" && kind != k))
+                    continue;
+                if (!TryCentre(ent, out Point3d c) || !pts.Any(p => p.DistanceTo(c) <= tol))
+                    continue;
+
+                if (k == "stair" && WallXData.TryReadId(ent, WallXData.StairMarker, out Guid sid))
+                {
+                    try { StairStore.Remove(tr, db, sid); } catch { }
+                    stairGone = true;
+                }
+                if (k == "component" && WallXData.TryReadId(ent, WallXData.CompMarker, out Guid cid))
+                {
+                    try { ComponentStore.Remove(tr, db, cid); } catch { }
+                }
+                if (k == "column")
+                    colCentres.Add(c);
+                if (k == "editorial" && stamp != null)
+                    stamps.Add(stamp);
+                if (k == "room")
+                {
+                    if (WallXData.TryReadId(ent, WallXData.RoomMarker, out Guid r1)) roomIds.Add(r1);
+                    else if (WallXData.TryReadId(ent, WallXData.RoomTagMarker, out Guid r2)) roomIds.Add(r2);
+                    else if (WallXData.TryReadId(ent, WallXData.FurnishMarker, out Guid r3)) roomIds.Add(r3);
+                }
+
+                ent.UpgradeOpen();
+                ent.Erase();
+                erased++;
+                if (!what.Contains(k))
+                    what.Add(k);
+            }
+
+            // A room is one object: its record, boundary polyline, name/area tag and floor tile all
+            // go together (walls and furniture stay — those have their own kinds).
+            if (roomIds.Count > 0)
+            {
+                foreach (Guid rid in roomIds)
+                    try { RoomStore.Remove(tr, db, rid); } catch { }
+                foreach (ObjectId oid in ids)
+                {
+                    if (!(tr.GetObject(oid, OpenMode.ForRead) is Entity ent) || ent.IsErased)
+                        continue;
+                    bool mine = (WallXData.TryReadId(ent, WallXData.RoomMarker, out Guid g1) && roomIds.Contains(g1))
+                             || (WallXData.TryReadId(ent, WallXData.RoomTagMarker, out Guid g2) && roomIds.Contains(g2))
+                             || (WallXData.TryReadId(ent, WallXData.FurnishMarker, out Guid g3) && roomIds.Contains(g3));
+                    if (!mine)
+                        continue;
+                    ent.UpgradeOpen();
+                    ent.Erase();
+                    erased++;
+                }
+            }
+
+            // An editorial region is one object: take the rest of every touched stamp with it.
+            if (stamps.Count > 0)
+            {
+                foreach (ObjectId oid in ids)
+                {
+                    if (!(tr.GetObject(oid, OpenMode.ForRead) is Entity ent) || ent.IsErased)
+                        continue;
+                    string? stamp = LspScript.ReadStamp(ent);
+                    if (stamp == null || !stamps.Contains(stamp))
+                        continue;
+                    ent.UpgradeOpen();
+                    ent.Erase();
+                    erased++;
+                }
+            }
+
+            // Columns leave their poché hatches behind — sweep them.
+            if (colCentres.Count > 0)
+            {
+                foreach (ObjectId oid in ids)
+                {
+                    DBObject? o = null;
+                    try { o = tr.GetObject(oid, OpenMode.ForRead); } catch { continue; }
+                    if (!(o is Hatch h) || h.IsErased
+                        || !string.Equals(h.Layer, WallBuilder.HatchLayer, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (!TryCentre(h, out Point3d c) || !colCentres.Any(x => x.DistanceTo(c) <= tol))
+                        continue;
+                    try { h.UpgradeOpen(); h.Erase(); } catch { }
+                }
+            }
+
+            if (stairGone)
+                try { Schedules.Refresh(tr, db); } catch { }
+            return erased;
         }
 
         /// <summary>Erase every column entity (ColMarker XData) whose centre lies within
@@ -984,10 +1210,25 @@ namespace CarsonCore
             var pt = new Point3d(Num(a, "x", 0), Num(a, "y", 0), 0);
             Editor ed = AcadApp.DocumentManager.MdiActiveDocument.Editor;
 
-            // Trace the enclosing wall loop (outside any transaction — same as CCROOM).
-            List<Point3d> boundary = RoomBuilder.Detect(ed, pt);
-            if (boundary == null || boundary.Count < 3)
-                return "error: no enclosed wall loop found around that point — the walls may not close";
+            // Explicit corners beat tracing: deterministic, view-independent, and the only way in
+            // when the wall network genuinely doesn't close. The seed/routing point becomes the
+            // polygon's centroid so the record and the floor routing stay consistent.
+            List<Point3d> boundary = Pts(a, "corners");
+            if (boundary.Count >= 3)
+            {
+                pt = RoomGeometry.Centroid(boundary);
+            }
+            else
+            {
+                // Trace the enclosing wall loop (outside any transaction — same as CCROOM).
+                // TraceBoundary only sees what is on screen, so retry zoomed to the point.
+                boundary = ZoomedRetry(pt, () => RoomBuilder.Detect(ed, pt),
+                                        b => b != null && b.Count >= 3);
+                if (boundary == null || boundary.Count < 3)
+                    return "error: no enclosed wall loop found around that point — the walls may not " +
+                           "close there. Pass corners:[[x,y],…] (the room's boundary polygon, host " +
+                           "coords) to create the room explicitly";
+            }
 
             var rec = new RoomRecord
             {
@@ -1146,7 +1387,9 @@ namespace CarsonCore
                 }
             }
             if (room == null)
-                return "error: no room at that point — create one with create_room first";
+                return "error: no room at that point — pass HOST coordinates (the same numbers " +
+                       "read_drawing/resolve_target report); if the room truly doesn't exist yet, " +
+                       "create it with create_room first";
             RoomRecord rm = room;
 
             string overrideType = Str(a, "room_type").ToLowerInvariant();
@@ -1177,6 +1420,17 @@ namespace CarsonCore
             int variant = Math.Abs(Int(a, "variant", 0)) % Math.Max(1, FurnishingSolver.VariantCount);
             SolveResult res = FurnishingSolver.Solve(req, variant);
 
+            // Commit REPLACES the room's previous furnishing (erase + re-place). Count what is
+            // being replaced so the result message is honest — re-furnishing an already-furnished
+            // room with the same template nets ZERO visible change, which is success, not a no-op
+            // failure.
+            int replaced = 0;
+            if (hit != null)
+                ProjectEdit.ReadFloor(hit.AbsPath,
+                    (t, d) => replaced = ComponentStore.LoadAll(t, d).Count(c => c.RoomId == rm.Id));
+            else
+                Txn.Run((tr, db) => replaced = ComponentStore.LoadAll(tr, db).Count(c => c.RoomId == rm.Id));
+
             if (hit != null)
             {
                 bool ok = ProjectEdit.EditFloor(hit.AbsPath, (t, d) => FurnishCommands.Commit(t, d, rm, tmpl, res));
@@ -1192,6 +1446,10 @@ namespace CarsonCore
             skipped.AddRange(unresolved.Select(u => u + " (no catalog entry)"));
             return $"furnished {RoomTaxonomy.Display(rm.Type)}: placed {res.Placed.Count} item(s)" +
                    (hit != null ? $" in {hit.File}" : "") +
+                   (replaced > 0
+                       ? $" — REPLACED the room's {replaced} existing item(s) (furnish_room redraws a " +
+                         "furnished room in place; entity counts may not change and that is expected)"
+                       : "") +
                    (skipped.Count > 0 ? "; skipped (didn't fit): " + string.Join(", ", skipped) : "");
         }
 
@@ -1200,10 +1458,33 @@ namespace CarsonCore
         private static string DrawStair(JsonObject a)
         {
             List<Point3d> corners = Pts(a, "corners");
+            if (corners.Count < 2)
+                return "error: need at least two corner points";
             double h = Num(a, "floor_height", Config.FloorToFloorHeight);
             double w = Num(a, "width", 1000.0);
-            int side = Int(a, "side", 1);
-            return StairCommands.CreateStair(corners, h, w, side);
+            int side = Int(a, "side", 0);   // 0 = auto: away from the wall nearest the first corner
+
+            // Stage 13 routing — a stair drawn over a floor xref belongs in the floor FILE (its
+            // record, block, schedules and sections all live with that floor's walls).
+            ProjectEdit.FloorHit? hitOrNull = null;
+            Txn.Run((tr, db) => hitOrNull = ProjectEdit.HitTest(tr, db, corners[0]));
+            if (hitOrNull != null)
+            {
+                ProjectEdit.FloorHit hit = hitOrNull;
+                List<Point3d> fileCorners = corners.Select(p => p - hit.Offset).ToList();
+                string msg = "";
+                bool ok = ProjectEdit.EditFloor(hit.AbsPath, (t, d) =>
+                    msg = StairCommands.CreateStair(t, d, fileCorners, h, w, side));
+                if (!ok)
+                    return $"error: stair creation in {hit.File} failed";
+                return msg.StartsWith("error", StringComparison.OrdinalIgnoreCase)
+                    ? msg
+                    : msg + $" — in {hit.File}; the xref reloads automatically";
+            }
+
+            string result = "";
+            Txn.Run((tr, db) => result = StairCommands.CreateStair(tr, db, corners, h, w, side));
+            return result;
         }
 
         private static string DrawStruct(JsonObject a, bool beam)
@@ -1229,21 +1510,119 @@ namespace CarsonCore
             string pattern = Str(a, "pattern", "ANSI31").Trim().ToUpperInvariant();
             if (pattern == "CONCRETE") pattern = "AR-CONC";
             double scale = Num(a, "scale", Config.AnnotationScale);
+            int color = Hatching.ColorIndexFor(Str(a, "color"));
+            string colorNote = color > 0 ? $", colour {Str(a, "color").Trim().ToLowerInvariant()}" : "";
 
+            // 1) EXPLICIT corners — deterministic and view-independent; routed into the floor
+            //    file under them like every other drawing tool.
+            List<Point3d> corners = Pts(a, "corners");
+            if (corners.Count >= 3)
+            {
+                ProjectEdit.FloorHit? cHitOrNull = null;
+                Txn.Run((tr, db) => cHitOrNull = ProjectEdit.HitTest(tr, db, corners[0]));
+                int made = 0;
+                if (cHitOrNull != null)
+                {
+                    ProjectEdit.FloorHit cHit = cHitOrNull;
+                    List<Point3d> filePts = corners.Select(p => p - cHit.Offset).ToList();
+                    ProjectEdit.EditFloor(cHit.AbsPath,
+                        (t, d) => made = Hatching.HatchLoop(t, d, filePts, pattern, scale, color));
+                    return made > 0
+                        ? $"hatched the given {corners.Count}-corner boundary with {pattern}{colorNote} in {cHit.File}"
+                        : "error: the hatch could not be built from those corners";
+                }
+                Txn.Run((tr, db) => made = Hatching.HatchLoop(tr, db, corners, pattern, scale, color));
+                return made > 0
+                    ? $"hatched the given {corners.Count}-corner boundary with {pattern}{colorNote} on {Hatching.Layer}"
+                    : "error: the hatch could not be built from those corners";
+            }
+
+            // 2) A ROOM containing the point — its STORED boundary is hatched directly (no screen
+            //    tracing, so it works on any floor at any zoom). Host rooms first, then the floor
+            //    file under the point.
+            int roomMade = 0;
+            string roomName = "";
+            Txn.Run((tr, db) =>
+            {
+                RoomRecord? r = RoomStore.LoadAll(tr, db).FirstOrDefault(x => RoomGeometry.Contains(x.Boundary, pt));
+                if (r == null)
+                    return;
+                roomMade = Hatching.HatchLoop(tr, db, r.Boundary, pattern, scale, color);
+                roomName = string.IsNullOrEmpty(r.Name) ? RoomTaxonomy.Display(r.Type) : r.Name;
+            });
+            if (roomMade > 0)
+                return $"hatched room '{roomName}' with {pattern}{colorNote} on {Hatching.Layer}";
+
+            ProjectEdit.FloorHit? fhOrNull = null;
+            Txn.Run((tr, db) => fhOrNull = ProjectEdit.HitTest(tr, db, pt));
+            if (fhOrNull != null)
+            {
+                ProjectEdit.FloorHit fh = fhOrNull;
+                Point3d fp = pt - fh.Offset;
+                ProjectEdit.EditFloor(fh.AbsPath, (t, d) =>
+                {
+                    RoomRecord? r = RoomStore.LoadAll(t, d).FirstOrDefault(x => RoomGeometry.Contains(x.Boundary, fp));
+                    if (r == null)
+                        return;
+                    roomMade = Hatching.HatchLoop(t, d, r.Boundary, pattern, scale, color);
+                    roomName = string.IsNullOrEmpty(r.Name) ? RoomTaxonomy.Display(r.Type) : r.Name;
+                });
+                if (roomMade > 0)
+                    return $"hatched room '{roomName}' with {pattern}{colorNote} in {fh.File}";
+            }
+
+            // 3) Fallback — trace like CCHATCH. TraceBoundary only sees what is ON SCREEN, so if
+            //    the first attempt finds nothing the view is briefly zoomed to the point and restored.
             Editor ed = AcadApp.DocumentManager.MdiActiveDocument.Editor;
-            DBObjectCollection? bounds = null;
-            try { bounds = ed.TraceBoundary(pt, false); }
-            catch { }
+            DBObjectCollection? bounds = ZoomedRetry(pt, () =>
+            {
+                try { return ed.TraceBoundary(pt, false); }
+                catch { return null; }
+            }, b => b != null && b.Count > 0);
             if (bounds == null || bounds.Count == 0)
-                return $"error: no closed boundary found around ({pt.X:0},{pt.Y:0})";
+                return $"error: ({pt.X:0},{pt.Y:0}) is not inside a room and no closed boundary could be " +
+                       "traced around it — pass corners:[[x,y],…] to hatch an explicit polygon, or " +
+                       "create_room first and hatch the room";
 
-            int made = 0;
-            Txn.Run((tr, db) => made = Hatching.HatchBounds(tr, db, bounds, pattern, scale));
+            int traced = 0;
+            Txn.Run((tr, db) => traced = Hatching.HatchBounds(tr, db, bounds, pattern, scale, color));
             foreach (DBObject o in bounds)
                 o.Dispose();
-            return made > 0
-                ? $"hatched with {pattern} at scale {scale:0.#} on {Hatching.Layer}"
+            return traced > 0
+                ? $"hatched with {pattern}{colorNote} at scale {scale:0.#} on {Hatching.Layer}"
                 : "error: boundary traced but the hatch could not be built";
+        }
+
+        /// <summary>Run <paramref name="attempt"/>; if the result fails <paramref name="ok"/>, zoom
+        /// the view to a window around <paramref name="pt"/>, retry, and RESTORE the user's view.
+        /// Editor boundary tracing (TraceBoundary — hatch_area, create_room) only detects entities
+        /// visible on screen, which made those tools fail whenever the user happened to be zoomed
+        /// elsewhere.</summary>
+        private static T ZoomedRetry<T>(Point3d pt, Func<T> attempt, Func<T, bool> ok)
+        {
+            T result = attempt();
+            if (ok(result))
+                return result;
+            Editor ed = AcadApp.DocumentManager.MdiActiveDocument.Editor;
+            ViewTableRecord? saved = null;
+            try
+            {
+                saved = ed.GetCurrentView();
+                var v = (ViewTableRecord)saved.Clone();
+                double aspect = saved.Width > 1e-6 && saved.Height > 1e-6 ? saved.Width / saved.Height : 1.5;
+                v.CenterPoint = new Point2d(pt.X, pt.Y);
+                v.Height = 30000.0;
+                v.Width = 30000.0 * aspect;
+                ed.SetCurrentView(v);
+                result = attempt();
+            }
+            catch { }
+            finally
+            {
+                if (saved != null)
+                    try { ed.SetCurrentView(saved); } catch { }
+            }
+            return result;
         }
 
         private static string PlaceComponent(JsonObject a)

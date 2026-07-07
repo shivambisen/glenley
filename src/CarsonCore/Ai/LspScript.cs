@@ -135,7 +135,9 @@ namespace CarsonCore
                         break;
                     case WallXData.StairMarker when ent is BlockReference sbr:
                         AppendExploded(doc, sbr, "stair-" + IdOf(ent, marker),
-                            "stair plan geometry (exploded from its block; the stair RECORD keeps driving sections)");
+                            "stair plan geometry — WARNING: editing this region REPLACES the parametric stair " +
+                            "block (sections/readers lose it). Editorial edits are for cosmetic line tweaks only; " +
+                            "structural stair changes go through delete_objects + draw_stair");
                         break;
                     case WallXData.CompMarker when ent is BlockReference cbr:
                         AppendExploded(doc, cbr, "comp-" + IdOf(ent, marker), "component geometry (exploded from its block)");
