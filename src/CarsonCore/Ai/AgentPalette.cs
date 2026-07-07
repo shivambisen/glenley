@@ -231,6 +231,12 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
             try { summary += ResolveDryRun(text, out intent); }
             catch { }
 
+            // 19b: .carsonrules — the project's conventions ride in the SYSTEM prompt (stable per
+            // file, so prompt caching still holds until the rules file itself changes).
+            string systemPrompt = SystemPrompt;
+            try { systemPrompt += ProjectRules.SystemBlock(); }
+            catch { }
+
             history.Add(new JsonObject { ["role"] = "user", ["content"] = text });
             int userIdx = history.Count - 1;
 
@@ -238,7 +244,7 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
             {
                 try
                 {
-                    string stop = await Executor.RunTurnAsync(history, SystemPrompt, summary, intent, evt => Push(evt));
+                    string stop = await Executor.RunTurnAsync(history, systemPrompt, summary, intent, evt => Push(evt));
                     Push(new JsonObject { ["type"] = "done", ["stop_reason"] = stop });
                 }
                 catch (Exception ex)
