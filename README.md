@@ -78,6 +78,8 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCINGESTTEST` | Draw a small **plain sample plan** (double-line walls, column square, door swing, room label, sofa block, stray squiggle — zero Carson objects) and classify it into a session: the Stage-21 acceptance loop before the real readers (Stages 22–24) exist. |
 | `CCTRACE` / `CCFROMSINGLELINE` | **Single-line plan → CC** (Stage 22): select the centerline entities (or pick a layer — dims/labels/symbols around the plan are swept in automatically), choose default exterior/interior thicknesses → the network is graphed (split at junctions, door **gaps bridged into one continuous wall**), enclosed loops become rooms **named from the labels inside them**, gaps become door/window candidates (a matching swing arc or window block confirms the type), and every linear dimension is **verified against the drawn segments** — all shown in the dry-run listing/ghosts BEFORE anything is built. Then `CCINGESTREVIEW` → `CCINGESTBUILD` as usual. Thickness-range dimensions (50–600 mm) near a wall set that wall's width. |
 | `CCTRACETEST` | Draw the built-in **single-line 2BHK sample** (13 centerlines with 3 arced + 1 bare door gap, 4 true dimensions, 5 room labels) and trace it — the Stage-22 acceptance loop. |
+| `CCFROMIMAGE` | **Raster plan → CC via AI vision** (Stage 23): pick a photo/scan (png/jpg/webp/gif) → attached as an underlay → **mandatory calibration** (two picked points + a real distance, or the longest **AI-read printed dimension**) rescales the underlay to true millimetres → the vision LLM vectorizes walls/openings/columns/labels/dimensions in pixels → mapped to real mm and structured by the Stage-22 network rule — ghosts overlay the image so the fit is visible, printed dimensions are **verified against the calibrated spans** (scale sanity check), then the usual review → build. Nothing is built until you accept. |
+| `CCIMAGETEST` | Run the identical image pipeline on a **canned vision response** (two-room plan, thickness read off the image, an AI door confirming a bridged gap, one true printed dimension) — no API key, no photo. |
 | `CCFIND` / `CCFINDCLEAR` | **Target finder dry-run** (Stage 16B): a natural-language request → a `ResolvedIntent` with REAL counts + locations, **no changes made**. "add a column at every junction and corner of the ground floor" → loads `2bhk-L0.dwg`, runs the **wall-graph analysis** (corners / T-junctions / X-crossings / endpoints from the same centerline masters the healer unions) and reports "6 corners + 4 T-junctions = 10 candidate points", each carried in `targetPoints`, highlighted with **transient** markers (never in the DWG — `CCFINDCLEAR` erases). Rooms ("the kitchen on L1") and named objects resolve too; a singular "the staircase" matching several **asks which** (ranked active-floor first); a nonexistent target reports not-found. Prints the intent JSON (files, handles, points, proposed tool-call/lisp path, confidence) — the exact contract the executor stage consumes. The chat palette runs the same resolver on action-like messages and presents the dry-run. |
 
 ## Doors & windows (procedural types + swap)
@@ -553,6 +555,39 @@ match` → `CCINGESTREVIEW` → `CCINGESTBUILD` → double-line walls with clean
 in, named+tagged rooms. Headless: the eval traces + builds the same 2BHK
 (`.\eval\run-eval.ps1` → `HEADLESS EVAL: GREEN`).
 
+## Image / photo plan → CC (Stage 23)
+
+A raster plan (photo, scan, screenshot) becomes **scaled** CC objects. The Phase-4 vision LLM
+only **vectorizes** — everything after that is deterministic code on the Stage-21/22 pipeline,
+and nothing is built until the user accepts:
+
+- **Underlay + mandatory calibration** (`CCFROMIMAGE`): the image is attached as a raster
+  underlay at a nominal size, then calibration is REQUIRED — pick two points spanning a known
+  distance, or accept the longest **printed dimension the AI read** (mm ÷ pixel span). The
+  underlay is rescaled in place to true millimetres (1 unit = 1 mm), so the candidate ghosts —
+  and later the built CC objects — land exactly ON the image.
+- **Vision vectorizing** (`Ingest/ImagePlan.cs`): a strict JSON-only prompt asks for wall
+  CENTERLINES (gaps left where doors/windows interrupt), opening/column/furniture points with
+  pixel sizes, room labels, and printed dimensions **converted to mm** — all in raw image pixels,
+  reconstruct-only-what's-visible. The reply is parsed fail-closed (prose/garbage refused).
+- **Structuring is Stage 22**: the centerlines run through the same network rule — junctions,
+  gap-bridging, loops → rooms named from the labels, EXT/INT roles — and the AI's point
+  classifications land as confidence-capped candidates (`ImagePointsRule`): legible wall
+  thicknesses override chain widths, an AI door that coincides with a bridged gap **confirms**
+  that candidate instead of duplicating it, unknown roles stay for review.
+- **Scale sanity check**: every printed dimension is verified against its calibrated span — a
+  disagreement shows as `DIMENSION MISMATCH: dimension says 8000 mm but the drawn span measures
+  10000 mm` in the dry-run listing, and a plan with no printed dimensions gets an explicit
+  `SCALE WARNING`. A measured wall matching a labelled dimension is asserted in the eval.
+- The LLM call reuses the Stage-14 plumbing (`LlmClient.ChatTurnAsync` with an image content
+  block; subscription/API auth, retry, refresh) and is the ONLY non-deterministic piece — the
+  whole rest of the modality is eval-tested headlessly with canned vision responses.
+
+Test: `CCFROMIMAGE` → pick a plan photo → calibrate → ghosts on the image → review → build at
+real mm. Without a key/photo: `CCIMAGETEST` runs the same pipeline on the canned response
+(5 walls, 2 named rooms, a confirmed door + a window, a column, a bed, `dimensions: 1/1 …
+match`). Headless: `.\eval\run-eval.ps1` → `HEADLESS EVAL: GREEN`.
+
 ## Reactive walls
 
 The **centerline polyline is the editable master** (on the `CENTERLINE` layer, carrying
@@ -624,7 +659,9 @@ carson_2/
    │  ├─ IngestBuilder.cs      # accepted candidates -> CC objects + heal + Stage-9 + verify
    │  ├─ IngestCommands.cs     # CCCALIBRATE / CCINGEST* commands + the sample feed
    │  ├─ SingleLine.cs         # Stage 22 — centerline network -> walls/rooms/openings + dim verify
-   │  └─ SingleLineCommands.cs # Stage 22 — CCTRACE / CCFROMSINGLELINE / CCTRACETEST
+   │  ├─ SingleLineCommands.cs # Stage 22 — CCTRACE / CCFROMSINGLELINE / CCTRACETEST
+   │  ├─ ImagePlan.cs          # Stage 23 — vision JSON parse + px->mm map + AI point candidates
+   │  └─ ImageCommands.cs      # Stage 23 — CCFROMIMAGE (underlay + calibrate + vision) / CCIMAGETEST
    └─ Ai/                      # Stage 14 — the AI shell (ai-controller.md §1/§9)
       ├─ LlmAuth.cs            # provider toggle (subscription/API), OAuth token refresh
       ├─ LlmClient.cs          # streamed /v1/messages + prompt caching + token accounting
@@ -686,5 +723,5 @@ The compiled DLL lands in `src\CarsonCore\bin\x64\Release\CarsonCore.dll` and is
 
 ## Not yet implemented
 
-The modality readers over the Stage-21 ingestion foundation: single-line plan → CC (Stage 22),
-image/photo → CC via vision (Stage 23), adopt an existing non-Carson DWG → CC (Stage 24).
+The last ingestion modality over the Stage-21 foundation: adopting an existing non-Carson DWG
+(arbitrary lines/blocks/layers) as CC smart objects (Stage 24).

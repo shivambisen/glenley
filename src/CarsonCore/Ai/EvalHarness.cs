@@ -48,6 +48,7 @@ namespace CarsonCore
             PureCases(r);
             IngestPureCases(r);
             TracePureCases(r);
+            ImagePureCases(r);
             bool synthetic = ModelCases(r);
             if (synthetic)
             {
@@ -393,7 +394,75 @@ namespace CarsonCore
             });
         }
 
-        // ---- group 4: resolver evals against a synthetic model (blank drawing only) ----
+        // ---- group 4: the Stage-23 image reader, deterministic part (canned vision replies) ----
+
+        private static void ImagePureCases(Result r)
+        {
+            Case(r, "vision: canned reply parses; garbage fails closed", () =>
+            {
+                ImagePlan.PlanData d = ImagePlan.Parse(ImageSample.Json);
+                if (d.Walls.Count != 6 || d.Openings.Count != 2 || d.Labels.Count != 2
+                    || d.Dims.Count != 1 || d.Columns.Count != 1 || d.Furniture.Count != 1)
+                    return $"parsed walls={d.Walls.Count} openings={d.Openings.Count} " +
+                           $"labels={d.Labels.Count} dims={d.Dims.Count}";
+                try { ImagePlan.Parse("the plan looks lovely, about 10m wide I think"); }
+                catch (InvalidOperationException) { return null; }
+                return "a prose reply was accepted as a plan (must fail closed)";
+            });
+
+            Case(r, "vision: canned plan -> walls/rooms/openings; wall matches printed dim", () =>
+            {
+                CandidateModel m = ClassifyCannedImage(ImageSample.Json);
+                List<Candidate> walls = m.Items.Where(c => c.Kind == CandidateKind.Wall).ToList();
+                List<Candidate> rooms = m.Items.Where(c => c.Kind == CandidateKind.Room).ToList();
+                List<Candidate> opens = m.Items.Where(c => c.Kind == CandidateKind.Opening).ToList();
+                string notes = string.Join(" ", m.Notes);
+
+                // The bottom wall: 10 m run matching the printed 10000 mm dimension, its width
+                // read off the image (20 px @ 10 mm/px = 200 mm, overriding the 230 default).
+                Candidate bottom = walls.FirstOrDefault(c =>
+                    Math.Abs(WallBuilder.TotalLength(c.Path) - 10000) < 20
+                    && c.Note.Contains("thickness read off the image"));
+                Candidate door = opens.FirstOrDefault(c => c.Family == "door");
+                Candidate win = opens.FirstOrDefault(c => c.Family == "window");
+                return Expect(walls.Count == 5
+                              && bottom != null && Math.Abs(bottom.Width - 200) < 1
+                              && rooms.Count == 2
+                              && rooms.Any(c => c.Name == "KITCHEN" && c.RoomType == "kitchen")
+                              && rooms.Any(c => c.Name == "BEDROOM" && c.RoomType == "bedroom")
+                              && opens.Count == 2
+                              && door != null && Math.Abs(door.Width - 900) < 5
+                              && door.Note.Contains("confirmed by AI vision")
+                              && win != null
+                              && m.Items.Count(c => c.Kind == CandidateKind.Column) == 1
+                              && m.Items.Any(c => c.Kind == CandidateKind.Furniture
+                                                  && c.Role == "bed-double")
+                              && notes.Contains("1/1") && notes.Contains("match"),
+                    $"walls={walls.Count} bottomW={(bottom == null ? 0 : bottom.Width):0} " +
+                    $"rooms=[{string.Join(",", rooms.Select(c => c.Name))}] opens={opens.Count} " +
+                    $"notes='{Trunc(notes)}'");
+            });
+
+            Case(r, "vision: a printed dimension that contradicts the scale is flagged", () =>
+            {
+                CandidateModel m = ClassifyCannedImage(ImageSample.BadScaleJson);
+                string notes = string.Join(" ", m.Notes);
+                return Expect(notes.Contains("DIMENSION MISMATCH") && notes.Contains("8000"),
+                    $"notes='{Trunc(notes)}'");
+            });
+        }
+
+        private static CandidateModel ClassifyCannedImage(string json)
+        {
+            ImagePlan.PlanData data = ImagePlan.Parse(json);
+            var map = new ImagePlan.PxMap(Point3d.Origin, ImageSample.MmPerPx, ImageSample.ImageHpx);
+            return IngestClassifier.Classify(ImagePlan.ToShapes(data, map),
+                new Calibration { Factor = 1.0, Method = "image (canned)" },
+                new IIngestRule[] { new SingleLineNetworkRule(230, 115),
+                                    new ImagePointsRule(data, map) });
+        }
+
+        // ---- group 5: resolver evals against a synthetic model (blank drawing only) ----
 
         private static bool ModelCases(Result r)
         {
@@ -482,7 +551,7 @@ namespace CarsonCore
             return true;
         }
 
-        // ---- group 5: the Stage-21 acceptance loop, headless — feed a hand-built candidate
+        // ---- group 6: the Stage-21 acceptance loop, headless — feed a hand-built candidate
         // model through accept -> build -> verify, at a far offset from the synthetic model ----
 
         private static void IngestBuildCases(Result r)
@@ -558,7 +627,7 @@ namespace CarsonCore
             });
         }
 
-        // ---- group 6: the Stage-22 acceptance — the single-line 2BHK, traced + built ----
+        // ---- group 7: the Stage-22 acceptance — the single-line 2BHK, traced + built ----
 
         private static void TraceBuildCase(Result r)
         {
