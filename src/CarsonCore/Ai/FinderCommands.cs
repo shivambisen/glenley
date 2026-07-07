@@ -12,13 +12,15 @@ using Autodesk.AutoCAD.Runtime;
 
 namespace CarsonCore
 {
-    /// <summary>Transient (never database-resident) markers for the finder's dry-run: a circle +
-    /// cross at every identified target point. Cleared on the next dry-run, by CCFINDCLEAR, or
-    /// when the palette starts a new resolution. Drawing NOTHING into the DWG is the point.</summary>
+    /// <summary>Transient (never database-resident) markers for the finder's dry-run: a small red
+    /// star at every identified target point. Auto-clears after 5 seconds, on the next dry-run,
+    /// or via CCFINDCLEAR. Drawing NOTHING into the DWG is the point.</summary>
     public static class DryRunHighlight
     {
-        private const double R = 180.0;   // marker radius, mm
+        private const double R = 90.0;      // star outer radius, mm
+        private const int LifeMs = 5000;    // auto-clear after this
         private static readonly List<Drawable> live = new List<Drawable>();
+        private static System.Windows.Forms.Timer? timer;   // ticks on the UI thread — safe for transients
 
         public static void Show(IList<Point3d> points)
         {
@@ -27,19 +29,33 @@ namespace CarsonCore
             var vp = new Autodesk.AutoCAD.Geometry.IntegerCollection();
             foreach (Point3d p in points)
             {
-                var c = new Circle(p, Vector3d.ZAxis, R) { ColorIndex = 2 };            // yellow ring
-                var l1 = new Line(p + new Vector3d(-R, -R, 0) * 0.7, p + new Vector3d(R, R, 0) * 0.7) { ColorIndex = 2 };
-                var l2 = new Line(p + new Vector3d(-R, R, 0) * 0.7, p + new Vector3d(R, -R, 0) * 0.7) { ColorIndex = 2 };
-                foreach (Entity e in new Entity[] { c, l1, l2 })
+                var star = new Autodesk.AutoCAD.DatabaseServices.Polyline();
+                for (int i = 0; i < 10; i++)   // 5-pointed star: outer/inner vertices alternate
                 {
-                    tm.AddTransient(e, TransientDrawingMode.Main, 128, vp);
-                    live.Add(e);
+                    double a = Math.PI / 2 + i * Math.PI / 5;
+                    double r = i % 2 == 0 ? R : R * 0.4;
+                    star.AddVertexAt(i, new Point2d(p.X + r * Math.Cos(a), p.Y + r * Math.Sin(a)), 0, 0, 0);
                 }
+                star.Closed = true;
+                star.ColorIndex = 1;   // red
+                tm.AddTransient(star, TransientDrawingMode.Main, 128, vp);
+                live.Add(star);
+            }
+            if (live.Count > 0)
+            {
+                if (timer == null)
+                {
+                    timer = new System.Windows.Forms.Timer { Interval = LifeMs };
+                    timer.Tick += (s, e) => Clear();
+                }
+                timer.Stop();
+                timer.Start();
             }
         }
 
         public static void Clear()
         {
+            timer?.Stop();
             TransientManager tm = TransientManager.CurrentTransientManager;
             var vp = new Autodesk.AutoCAD.Geometry.IntegerCollection();
             foreach (Drawable d in live)
@@ -121,7 +137,7 @@ namespace CarsonCore
             {
                 DryRunHighlight.Show(intent.TargetPoints);
                 ed.WriteMessage($"\n{intent.TargetPoints.Count} target(s) highlighted (transient only — " +
-                                "CCFINDCLEAR or the next CCFIND clears them).");
+                                "fades in 5 s; CCFINDCLEAR clears sooner).");
             }
         }
 

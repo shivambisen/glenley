@@ -281,6 +281,7 @@ namespace CarsonCore
         {
             string fileName = rel.Length == 0 ? "host" : rel;
             var handleByGuid = new Dictionary<string, string>();   // marker guid -> entity handle
+            var indexedStairs = new HashSet<Guid>();               // block-indexed; store pass skips these
 
             var bt = (BlockTable)t.GetObject(d.BlockTableId, OpenMode.ForRead);
             var ms = (BlockTableRecord)t.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
@@ -339,8 +340,49 @@ namespace CarsonCore
                         break;
 
                     case WallXData.StairMarker:
-                        if (WallXData.TryReadId(ent, WallXData.StairMarker, out Guid stid))
+                        // Stairs are indexed from their PLAN BLOCKS (a copied plan carries the
+                        // block + self-describing XData but no NOD record — the section
+                        // generator's lesson); the record store below only adds NOD-only stairs.
+                        if (ent is BlockReference stbr
+                            && WallXData.TryReadId(ent, WallXData.StairMarker, out Guid stid))
+                        {
                             handleByGuid["stair:" + stid.ToString("N")] = ent.Handle.ToString();
+                            StairRecord? sinst = null;
+                            if (WallXData.TryReadStair(stbr, out StairRecord sfx))
+                                sinst = sfx;
+                            else
+                            {
+                                StairRecord? srec = StairStore.Load(t, d, stid);
+                                if (srec != null && srec.Path != null && srec.Path.Count >= 2)
+                                {
+                                    sinst = srec;
+                                    Vector3d soff = stbr.Position.GetAsVector();
+                                    sinst.Path = srec.Path.Select(p => p + soff).ToList();
+                                }
+                            }
+                            if (sinst != null && sinst.Path.Count > 0)
+                            {
+                                Point3d scen = new Point3d(sinst.Path.Average(p => p.X),
+                                                           sinst.Path.Average(p => p.Y), 0) + shift;
+                                var sr = new IndexRecord
+                                {
+                                    File = rel,
+                                    Handle = ent.Handle.ToString(),
+                                    Guid = stid.ToString("N"),
+                                    Type = "stair",
+                                    Sub = sinst.TypeKey,
+                                    Layer = ent.Layer ?? "A-STAIR",
+                                    Bbox = BoundaryBox(sinst.Path, shift),
+                                    Params = $"type={sinst.TypeKey} width={sinst.Width:0} rise={sinst.Height:0} risers={sinst.Risers}",
+                                };
+                                sr.Key = $"{rel}|stair:{sr.Guid}|{scen.X:0},{scen.Y:0}";
+                                sr.Level = NearestLevel(levels, scen);
+                                sr.Desc = $"{sinst.TypeKey} stair, {sinst.Width:0}mm wide, rising {sinst.Height:0}mm " +
+                                          $"({sinst.Risers} risers), level {LevelName(levels, sr.Level)}, file {fileName}";
+                                pending.Add((sr, scen, true));
+                                indexedStairs.Add(stid);
+                            }
+                        }
                         break;
 
                     case WallXData.RoomMarker:
@@ -422,7 +464,7 @@ namespace CarsonCore
 
             foreach (StairRecord s in StairStore.LoadAll(t, d))
             {
-                if (s.Path.Count == 0)
+                if (s.Path.Count == 0 || indexedStairs.Contains(s.Id))
                     continue;
                 Point3d sc = Centroid(s.Path) + shift;
                 var r = new IndexRecord

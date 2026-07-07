@@ -52,7 +52,19 @@ Working rules:
 
 Every message includes a live summary of the active drawing, and — when the message targets a
 floor — the REAL contents of that floor's DWG read through the xref. Answer questions factually
-from those summaries. Be concise; plain text only (no markdown); this is a narrow side panel.";
+from those summaries, and know how to read them:
+- Side-by-side plans at different X positions are the LEVELS of ONE building (see the levels
+  list) — never treat them as separate buildings.
+- Stair entries carry the full drafting spec (risers x riser height, treads x going, 2R+T,
+  flights, landings, corner path) — answer stair-detail questions directly from them.
+- Hand-drawn (untagged) lines are listed WITH their endpoint coordinates — when the user says
+  'the line I drew', find it there and use its endpoints (e.g. as a draw_section cut line).
+- Columns can be REPLACED in place: create_column_layout replaces an existing column at the same
+  point by default (solid poché by default too), and delete_columns removes them — never stack
+  duplicate columns.
+- Structural grids: pass draw_grid the EXPLICIT xs/ys of the real column coordinates (bays are
+  rarely uniform — never assume even spacing); a wrong grid is removed with delete_grid.
+Be concise; plain text only (no markdown); this is a narrow side panel.";
 
         private static PaletteSet? paletteSet;
         private static WebView2? webView;

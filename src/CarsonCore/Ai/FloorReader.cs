@@ -35,9 +35,31 @@ namespace CarsonCore
         public Guid Id; public string Name = ""; public string Type = ""; public double AreaM2;
         public List<Point3d> Boundary = new List<Point3d>(); public Point3d Centroid; public int Doors;
     }
-    public sealed class StairInfo { public Guid Id; public string TypeKey = ""; public double Width, Height; public int Risers; public List<Point3d> Path = new List<Point3d>(); public Point3d Centroid; }
+    public sealed class StairInfo
+    {
+        public Guid Id; public string TypeKey = ""; public double Width, Height; public int Risers;
+        public double Riser;     // riser height, mm
+        public double Going;     // tread going, mm
+        public int Flights;      // corner-path segments (each = one flight; landings at the turns)
+        public List<Point3d> Path = new List<Point3d>(); public Point3d Centroid;
+        /// <summary>Unit direction of the first flight (path start → next point) — the run.</summary>
+        public Vector3d RunDir = Vector3d.XAxis;
+    }
     public sealed class ComponentInfo { public Guid Id; public string Family = ""; public string TypeKey = ""; public Point3d Position; }
     public sealed class StructInfo { public string Kind = ""; public Guid Id; public int Level; public double W, D; public Point3d Center; public string Handle = ""; }
+    /// <summary>Anything Carson-tagged the reader has no dedicated shape for — counted so no
+    /// object class is ever silently invisible to the AI.</summary>
+    public sealed class OtherInfo { public string Marker = ""; public int Count; }
+
+    /// <summary>An UNTAGGED line/polyline the user drew by hand (a section cut mark, a sketch
+    /// line…), WITH its geometry — so "cut along the line I drew" is answerable.</summary>
+    public sealed class PlainLineInfo
+    {
+        public string Kind = "line";   // line | polyline
+        public Point3d A, B;           // endpoints (polyline: first -> last vertex)
+        public string Layer = "";
+        public double Length;
+    }
 
     /// <summary>A floor that can be read: which file, which level, where its xref sits in the host.</summary>
     public sealed class FloorTarget
@@ -69,6 +91,9 @@ namespace CarsonCore
         public List<StairInfo> Stairs = new List<StairInfo>();
         public List<ComponentInfo> Components = new List<ComponentInfo>();
         public List<StructInfo> Structs = new List<StructInfo>();
+        public List<OtherInfo> Others = new List<OtherInfo>();      // tagged-but-unclassified, by marker
+        public int PlainEntities;                                    // untagged raw geometry count
+        public List<PlainLineInfo> PlainLines = new List<PlainLineInfo>();  // hand-drawn lines, with coords
 
         public string FileName => Target.File.Length == 0 ? "(host drawing)" : Target.File;
 
@@ -87,7 +112,10 @@ namespace CarsonCore
             {
                 if (++shown > 16) { sb.AppendLine($"  … +{Walls.Count - 16} more walls"); break; }
                 Point3d a = w.Centerline.First(), b = w.Centerline.Last();
-                sb.AppendLine($"  wall {w.Role} {w.Width:0} ({a.X:0},{a.Y:0})->({b.X:0},{b.Y:0}) len {w.Length:0}");
+                bool closed = w.Centerline.Count > 2 && a.DistanceTo(b) < 1.0;
+                sb.AppendLine(closed
+                    ? $"  wall {w.Role} {w.Width:0} CLOSED LOOP, {w.Centerline.Count - 1} segment(s), perimeter {w.Length:0}"
+                    : $"  wall {w.Role} {w.Width:0} ({a.X:0},{a.Y:0})->({b.X:0},{b.Y:0}), {w.Centerline.Count - 1} segment(s), len {w.Length:0}");
             }
 
             if (Rooms.Count > 0)
@@ -101,12 +129,28 @@ namespace CarsonCore
             if (Columns.Count > 0)
                 sb.AppendLine($"columns: {Columns.Count} [{string.Join(", ", Columns.Take(12).Select(c => $"{c.Shape} {c.A:0}x{c.B:0} @({c.Center.X:0},{c.Center.Y:0})"))}]");
             if (Stairs.Count > 0)
-                sb.AppendLine("stairs: " + string.Join("; ", Stairs.Select(s =>
-                    $"{s.TypeKey}, w {s.Width:0}, rising {s.Height:0} ({s.Risers} risers), centre ({s.Centroid.X:0},{s.Centroid.Y:0})")));
+                foreach (StairInfo s in Stairs)
+                {
+                    sb.AppendLine($"stair: {s.TypeKey}, width {s.Width:0}, total rise {s.Height:0} = " +
+                                  $"{s.Risers} risers x {s.Riser:0.#} high, {Math.Max(0, s.Risers - 1)} treads x " +
+                                  $"{s.Going:0.#} going (2R+T = {2 * s.Riser + s.Going:0.#}), {s.Flights} flight(s)" +
+                                  (s.Flights > 1 ? $" with {s.Flights - 1} landing(s) at the turns" : "") +
+                                  $", centre ({s.Centroid.X:0},{s.Centroid.Y:0}), run direction ({s.RunDir.X:0.##},{s.RunDir.Y:0.##})");
+                    sb.AppendLine("  stair corner path: " + string.Join(" -> ",
+                        s.Path.Take(6).Select(p => $"({p.X:0},{p.Y:0})")) + (s.Path.Count > 6 ? " …" : ""));
+                }
             if (Structs.Count > 0)
                 sb.AppendLine("structure: " + string.Join(", ", Structs.GroupBy(s => s.Kind).Select(g => $"{g.Count()}x {g.Key}")));
             if (Components.Count > 0)
                 sb.AppendLine("fixtures/furniture: " + string.Join(", ", Components.GroupBy(c => c.Family).Select(g => $"{g.Count()}x {g.Key}")));
+            if (Others.Count > 0)
+                sb.AppendLine("other tagged geometry: " + string.Join(", ", Others.Select(o => $"{o.Count}x {o.Marker.ToLowerInvariant()}")));
+            if (PlainEntities > 0)
+                sb.AppendLine($"plus {PlainEntities} plain (untagged) entities.");
+            if (PlainLines.Count > 0)
+                sb.AppendLine("hand-drawn (untagged) lines — usable as references, e.g. a marked cut line: " +
+                              string.Join("; ", PlainLines.Select(l =>
+                                  $"{l.Kind} ({l.A.X:0},{l.A.Y:0})->({l.B.X:0},{l.B.Y:0}) len {l.Length:0} [{l.Layer}]")));
 
             var lines = sb.ToString().Split('\n');
             return lines.Length <= maxLines ? sb.ToString() : string.Join("\n", lines.Take(maxLines)) + "\n  …";
@@ -239,9 +283,21 @@ namespace CarsonCore
             return model;
         }
 
+        // Derived/decoration markers — represented through their master objects, not listed as
+        // "other" noise.
+        private static readonly HashSet<string> DerivedMarkers = new HashSet<string>
+        {
+            WallXData.FaceMarker, WallXData.SymMarker, WallXData.StairNumMarker,
+            WallXData.RoomMarker, WallXData.RoomTagMarker, WallXData.FurnishMarker,
+            WallXData.CompMarker, WallXData.StructEdgeMarker, WallXData.SectionMarker,
+            WallXData.StairSecMarker, WallXData.SchedMarker,
+        };
+
         private static void Collect(Transaction t, Database d, FloorModel m)
         {
             var handleByGuid = new Dictionary<Guid, string>();
+            var otherCounts = new Dictionary<string, int>();
+            var seenStair = new HashSet<string>();
 
             var bt = (BlockTable)t.GetObject(d.BlockTableId, OpenMode.ForRead);
             var ms = (BlockTableRecord)t.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
@@ -252,7 +308,74 @@ namespace CarsonCore
                 string? marker = null;
                 try { marker = WallXData.Marker(ent); } catch { }
                 if (marker == null)
+                {
+                    m.PlainEntities++;
+                    // Keep the GEOMETRY of hand-drawn lines (capped) — the user marks cut lines
+                    // and references this way, and "cut along the line I drew" needs coordinates.
+                    if (m.PlainLines.Count < 12)
+                    {
+                        if (ent is Line ln && ln.Length > 1.0)
+                            m.PlainLines.Add(new PlainLineInfo
+                            {
+                                Kind = "line", A = ln.StartPoint, B = ln.EndPoint,
+                                Layer = ln.Layer, Length = ln.Length,
+                            });
+                        else if (ent is Polyline ppl && ppl.NumberOfVertices >= 2 && ppl.Length > 1.0)
+                            m.PlainLines.Add(new PlainLineInfo
+                            {
+                                Kind = "polyline",
+                                A = ppl.GetPoint3dAt(0), B = ppl.GetPoint3dAt(ppl.NumberOfVertices - 1),
+                                Layer = ppl.Layer, Length = ppl.Length,
+                            });
+                    }
                     continue;
+                }
+
+                // Stairs live as PLAN BLOCKS, not store records alone: a copied plan carries the
+                // block (with self-describing XData) but no NOD record — the same lesson the
+                // section generator learned. Self-describing XData wins (its path is already at
+                // this block's world location); a legacy block rebuilds from the shared record
+                // shifted by its insertion.
+                if (marker == WallXData.StairMarker && ent is BlockReference sbr
+                    && WallXData.TryReadId(ent, WallXData.StairMarker, out Guid sgid))
+                {
+                    StairRecord? inst = null;
+                    if (WallXData.TryReadStair(sbr, out StairRecord fromXData))
+                        inst = fromXData;
+                    else
+                    {
+                        StairRecord? rec = StairStore.Load(t, d, sgid);
+                        if (rec != null && rec.Path != null && rec.Path.Count >= 2)
+                        {
+                            inst = rec;
+                            Vector3d off = sbr.Position.GetAsVector();
+                            inst.Path = rec.Path.Select(p => p + off).ToList();
+                        }
+                    }
+                    if (inst == null || inst.Path.Count == 0)
+                        continue;
+                    Point3d cen = Centroid(inst.Path);
+                    if (!seenStair.Add($"{sgid:N}|{cen.X:0}|{cen.Y:0}"))
+                        continue;   // duplicate block over the same spot
+                    Vector3d run = inst.Path.Count >= 2 && inst.Path[0].DistanceTo(inst.Path[1]) > 1
+                        ? (inst.Path[1] - inst.Path[0]).GetNormal()
+                        : Vector3d.XAxis;
+                    m.Stairs.Add(new StairInfo
+                    {
+                        Id = sgid,
+                        TypeKey = inst.TypeKey,
+                        Width = inst.Width,
+                        Height = inst.Height,
+                        Risers = inst.Risers,
+                        Riser = inst.Riser,
+                        Going = inst.Going,
+                        Flights = Math.Max(1, inst.Path.Count - 1),
+                        Path = new List<Point3d>(inst.Path),
+                        Centroid = cen,
+                        RunDir = run,
+                    });
+                    continue;
+                }
 
                 if (marker == WallXData.AxisMarker
                     && ent is Polyline pl
@@ -289,7 +412,16 @@ namespace CarsonCore
                     catch { }
                     m.Structs.Add(new StructInfo { Kind = sm.ToLowerInvariant(), Id = sid, Level = slvl, W = sw, D = sd, Center = c, Handle = ent.Handle.ToString() });
                 }
+                else if (!DerivedMarkers.Contains(marker) && marker != WallXData.AxisMarker
+                         && marker != WallXData.ColMarker && marker != WallXData.StairMarker)
+                {
+                    // Unknown/future marker — surface it instead of silently dropping it.
+                    otherCounts[marker] = otherCounts.TryGetValue(marker, out int n) ? n + 1 : 1;
+                }
             }
+
+            foreach (KeyValuePair<string, int> kv in otherCounts)
+                m.Others.Add(new OtherInfo { Marker = kv.Key, Count = kv.Value });
 
             List<WallMaster> masters = WallBuilder.EnumerateMasters(t, d);
             foreach (OpeningRecord o in OpeningStore.LoadAll(t, d))
@@ -326,10 +458,13 @@ namespace CarsonCore
                 });
             }
 
+            // NOD-only stair records (no plan block at all — rare) still count.
             foreach (StairRecord s in StairStore.LoadAll(t, d))
             {
-                if (s.Path.Count == 0)
+                if (s.Path.Count == 0 || m.Stairs.Any(x => x.Id == s.Id))
                     continue;
+                Vector3d run = s.Path.Count >= 2 && s.Path[0].DistanceTo(s.Path[1]) > 1
+                    ? (s.Path[1] - s.Path[0]).GetNormal() : Vector3d.XAxis;
                 m.Stairs.Add(new StairInfo
                 {
                     Id = s.Id,
@@ -337,8 +472,12 @@ namespace CarsonCore
                     Width = s.Width,
                     Height = s.Height,
                     Risers = s.Risers,
+                    Riser = s.Riser,
+                    Going = s.Going,
+                    Flights = Math.Max(1, s.Path.Count - 1),
                     Path = new List<Point3d>(s.Path),
                     Centroid = Centroid(s.Path),
+                    RunDir = run,
                 });
             }
 

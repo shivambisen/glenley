@@ -82,7 +82,18 @@ namespace CarsonCore
             // expired, so we don't even send a request that's destined to 401.
             await LlmAuth.EnsureFreshTokenAsync(force: false);
 
-            HttpResponseMessage response = await SendAsync(payload);
+            HttpResponseMessage response;
+            try
+            {
+                response = await SendAsync(payload);
+            }
+            catch (HttpRequestException)
+            {
+                // Transient transport hiccup ("an error occurred while sending the request") —
+                // one retry after a beat before surfacing it to the user.
+                await Task.Delay(1200);
+                response = await SendAsync(payload);
+            }
             // Subscription OAuth tokens expire; on an auth rejection force a refresh (exchange the
             // stored refresh token for a new access token) and retry once.
             if ((response.StatusCode == HttpStatusCode.Unauthorized || response.StatusCode == HttpStatusCode.Forbidden)
@@ -100,7 +111,14 @@ namespace CarsonCore
                 string detail = string.Empty;
                 try { detail = await response.Content.ReadAsStringAsync(); } catch { }
                 if (detail.Length > 600) detail = detail.Substring(0, 600) + "…";
-                throw new InvalidOperationException($"Anthropic API {(int)response.StatusCode}: {detail}");
+                // A subscription 401/403 that SURVIVED the forced refresh above means the stored
+                // refresh token is dead too — only a real re-login fixes that. Say so plainly.
+                string hint = (response.StatusCode == HttpStatusCode.Unauthorized
+                               || response.StatusCode == HttpStatusCode.Forbidden) && LlmAuth.UseSubscription
+                    ? " — the subscription token was rejected and auto-refresh could not obtain a new one; " +
+                      "run `claude` once to sign in again, or set CARSON_LLM_PROVIDER=api"
+                    : string.Empty;
+                throw new InvalidOperationException($"Anthropic API {(int)response.StatusCode}: {detail}{hint}");
             }
 
             using Stream stream = await response.Content.ReadAsStreamAsync();

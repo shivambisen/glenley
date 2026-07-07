@@ -104,6 +104,14 @@ namespace CarsonCore
                 }
                 catch (Exception ex)
                 {
+                    // No live access token — but a stored REFRESH token still means we can sign
+                    // ourselves in: EnsureFreshTokenAsync exchanges it before the request goes
+                    // out, so this is not a blocker.
+                    if (HasRefreshToken())
+                    {
+                        error = string.Empty;
+                        return true;
+                    }
                     error = "no_subscription_auth: " + ex.Message;
                     return false;
                 }
@@ -212,8 +220,12 @@ namespace CarsonCore
                     }
                 }
 
+                // Refresh when forced (a 401 just happened), when the token is (nearly) expired,
+                // AND when there is no usable access token at all (signed out / stale file) —
+                // that last case is the auto sign-in: the refresh token alone gets us going.
+                bool missing = string.IsNullOrWhiteSpace(cachedToken);
                 bool expiring = cachedExpiresAtMs > 0 && NowMs() >= cachedExpiresAtMs - ExpirySkewMs;
-                if ((!force && !expiring) || string.IsNullOrWhiteSpace(cachedRefreshToken))
+                if ((!force && !expiring && !missing) || string.IsNullOrWhiteSpace(cachedRefreshToken))
                     return;
 
                 refreshToken = cachedRefreshToken;
@@ -253,12 +265,25 @@ namespace CarsonCore
         private static string CombineBeta(string a, string? b)
             => string.IsNullOrWhiteSpace(b) ? a : a + "," + b;
 
+        // True when a stored refresh token exists — i.e. the access token being absent/expired is
+        // recoverable without the user re-signing in (EnsureFreshTokenAsync exchanges it).
+        private static bool HasRefreshToken()
+        {
+            lock (Gate)
+            {
+                if (!string.IsNullOrWhiteSpace(cachedRefreshToken))
+                    return true;
+            }
+            try { return !string.IsNullOrWhiteSpace(ReadClaudeCodeCreds().RefreshToken); }
+            catch { return false; }
+        }
+
         private static string GetSubscriptionToken()
         {
             lock (Gate)
             {
-                if (cachedToken != null && DateTime.UtcNow - cachedAtUtc < TokenCacheTtl)
-                    return cachedToken;
+                if (!string.IsNullOrWhiteSpace(cachedToken) && DateTime.UtcNow - cachedAtUtc < TokenCacheTtl)
+                    return cachedToken!;
 
                 // An explicit env token wins (lets CI / a custom setup inject one directly).
                 string? envTok = Environment.GetEnvironmentVariable("ANTHROPIC_AUTH_TOKEN");

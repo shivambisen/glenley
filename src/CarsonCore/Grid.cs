@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.EditorInput;
@@ -22,30 +24,59 @@ namespace CarsonCore
                                 int cols, double colSpacing, int rows, double rowSpacing,
                                 double markerSize)
         {
+            var xs = new List<double>();
+            for (int c = 0; c < cols; c++)
+                xs.Add(origin.X + c * colSpacing);
+            var ys = new List<double>();
+            for (int r = 0; r < rows; r++)
+                ys.Add(origin.Y + r * rowSpacing);
+            Draw(tr, db, xs, ys, markerSize);
+        }
+
+        /// <summary>Grid lines at EXPLICIT positions — real structural bays are rarely uniform,
+        /// so the lines can land exactly ON the columns. xs = X of each vertical line (numbered
+        /// 1,2,3… left→right), ys = Y of each horizontal line (lettered A,B,C… bottom→top).
+        /// When one list is empty, that direction is skipped and the missing extent comes from
+        /// the span* fallback (so a single added line still gets a sensible length).</summary>
+        public static void Draw(Transaction tr, Database db, IList<double> xsIn, IList<double> ysIn,
+                                double markerSize,
+                                double spanMinX = 0, double spanMinY = 0,
+                                double spanMaxX = 0, double spanMaxY = 0)
+        {
+            List<double> xs = xsIn.OrderBy(v => v).ToList();
+            List<double> ys = ysIn.OrderBy(v => v).ToList();
+            if (xs.Count == 0 && ys.Count == 0)
+                return;
             LayerStandards.EnsureLayer(tr, db, AxisLayer);
 
-            double minX = origin.X;
-            double minY = origin.Y;
-            double maxX = origin.X + Math.Max(0, cols - 1) * colSpacing;
-            double maxY = origin.Y + Math.Max(0, rows - 1) * rowSpacing;
+            double minX = xs.Count > 0 ? xs[0] : spanMinX;
+            double maxX = xs.Count > 0 ? xs[xs.Count - 1] : spanMaxX;
+            double minY = ys.Count > 0 ? ys[0] : spanMinY;
+            double maxY = ys.Count > 0 ? ys[ys.Count - 1] : spanMaxY;
+
+            double gap = double.MaxValue;
+            for (int i = 0; i + 1 < xs.Count; i++)
+                gap = Math.Min(gap, xs[i + 1] - xs[i]);
+            for (int i = 0; i + 1 < ys.Count; i++)
+                gap = Math.Min(gap, ys[i + 1] - ys[i]);
+            if (gap == double.MaxValue || gap <= 0)
+                gap = 3000.0;
+            double ltScale = Math.Max(1.0, gap / 15.0);
             double radius = markerSize / 2.0;
-            double ltScale = Math.Max(1.0, Math.Min(colSpacing, rowSpacing) / 15.0);
 
             // Vertical grid lines (constant X) -> numeric bubbles at the bottom.
-            for (int c = 0; c < cols; c++)
+            for (int c = 0; c < xs.Count; c++)
             {
-                double x = origin.X + c * colSpacing;
-                var bottom = new Point3d(x, minY - markerSize, 0.0);
-                AddLine(tr, db, bottom, new Point3d(x, maxY + markerSize, 0.0), ltScale);
+                var bottom = new Point3d(xs[c], minY - markerSize, 0.0);
+                AddLine(tr, db, bottom, new Point3d(xs[c], maxY + markerSize, 0.0), ltScale);
                 AddBubble(tr, db, bottom, radius, (c + 1).ToString(), markerSize);
             }
 
             // Horizontal grid lines (constant Y) -> letter bubbles at the left.
-            for (int r = 0; r < rows; r++)
+            for (int r = 0; r < ys.Count; r++)
             {
-                double y = origin.Y + r * rowSpacing;
-                var left = new Point3d(minX - markerSize, y, 0.0);
-                AddLine(tr, db, left, new Point3d(maxX + markerSize, y, 0.0), ltScale);
+                var left = new Point3d(minX - markerSize, ys[r], 0.0);
+                AddLine(tr, db, left, new Point3d(maxX + markerSize, ys[r], 0.0), ltScale);
                 AddBubble(tr, db, left, radius, GridLetter(r), markerSize);
             }
         }

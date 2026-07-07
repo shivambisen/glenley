@@ -202,6 +202,9 @@ namespace CarsonCore
             public readonly List<string> ObjectTypes = new List<string>();
             public string RoomWord = "";
             public bool Plural;
+            public bool SectionThrough;                       // "section/cut through <target>"
+            public string CutDir = "";                        // horizontal|vertical|along|across
+            public string Anchor = "";                        // start|end — "lower landing", "top"…
         }
 
         private static Parsed Parse(string request)
@@ -245,8 +248,39 @@ namespace CarsonCore
                        || p.Features.Count > 0
                        || HasAny(s, "corners", "junctions", "columns", "doors", "windows", "walls", "rooms");
 
+            // "cut a section through the staircase" — a section whose CUT LINE passes through a
+            // target object; the object word is the target, not the thing created.
+            // "cut/draw a section <anything> <target>" — any cut-ish verb + the section word +
+            // a concrete target makes it a section-through; the connector ("through", "from",
+            // "at the lower landing"…) is free-form, so don't demand a specific preposition.
+            bool cutIntent = p.Action == "create" || HasAny(s, " cut ", " cutting ");
+            if (cutIntent
+                && (p.ObjectTypes.Contains("section") || HasAny(s, " cut ", " cutting "))
+                && (p.ObjectTypes.Count(ty => ty != "section" && ty != "elevation") > 0 || p.RoomWord.Length > 0))
+            {
+                p.SectionThrough = true;
+                p.Action = "create";
+                p.NewType = "section";
+                p.ObjectTypes.Remove("section");
+                if (HasAny(s, "horizontal", "east to west", "west to east", "east-west", "west-east",
+                              " e-w ", " w-e ", " ew ", " we cut"))
+                    p.CutDir = "horizontal";
+                else if (HasAny(s, "vertical", "north to south", "south to north", "north-south",
+                                   "south-north", " n-s ", " s-n "))
+                    p.CutDir = "vertical";
+                else if (HasAny(s, "along")) p.CutDir = "along";
+                else if (HasAny(s, "across")) p.CutDir = "across";
+
+                // Anchor qualifier: "lower landing" / "bottom" cut through the target's START,
+                // "upper landing" / "top" through its END (a stair path runs bottom -> top).
+                if (HasAny(s, "lower landing", "bottom landing", " bottom ", "first step", "foot of", "lower end", " start "))
+                    p.Anchor = "start";
+                else if (HasAny(s, "upper landing", "top landing", " top ", "last step", "head of", "upper end", " end "))
+                    p.Anchor = "end";
+            }
+
             // "add a column …" — the created type is an object word used with a create verb.
-            if (p.Action == "create" && p.ObjectTypes.Count > 0)
+            if (p.Action == "create" && p.NewType.Length == 0 && p.ObjectTypes.Count > 0)
                 p.NewType = p.ObjectTypes[0];
 
             return p;
@@ -267,9 +301,14 @@ namespace CarsonCore
             var report = new StringBuilder();
             report.AppendLine("DRY-RUN — no changes made.");
 
-            // Which floor(s)? explicit mention > active floor file > the only floor.
+            // Which floor(s)? explicit mention > "each/every/all floors" (the whole project) >
+            // active floor file > the only floor.
             List<FloorTarget> floors = FloorReader.FromText(tr, hostDb, request);
             List<FloorTarget> all = FloorReader.All(tr, hostDb);
+            if (floors.Count == 0 && System.Text.RegularExpressions.Regex.IsMatch(
+                    request, @"\b(?:every|each|all)\s+(?:floor|level|storey|story|stories)s?\b",
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                floors.AddRange(all);
             if (floors.Count == 0)
             {
                 FloorTarget? active = FloorReader.ActiveFloor(tr, hostDb);
@@ -291,6 +330,13 @@ namespace CarsonCore
             var models = new List<FloorModel>();
             foreach (FloorTarget t in floors)
                 models.Add(FloorReader.Read(tr, hostDb, t));
+
+            // --- "section through <target>": propose the actual CUT LINE (dry-run) ---
+            if (p.SectionThrough)
+            {
+                ResolveSectionThrough(intent, report, p, models);
+                return intent;
+            }
 
             // --- geometric features: corners / junctions / endpoints ---
             if (p.Features.Count > 0)
@@ -398,6 +444,175 @@ namespace CarsonCore
                 "a room (kitchen…), or a feature (corners, junctions), optionally with a floor.";
             intent.Report = report.Append(intent.ClarifyingQuestion).ToString();
             return intent;
+        }
+
+        /// <summary>"Section through the staircase (horizontal)" → the concrete cut line CCSECTION
+        /// would be drawn with: anchored on the target's centre, oriented by the direction word
+        /// (default: a stair cuts ALONG its run so the flights/risers show; anything else E-W),
+        /// spanning the floor's wall extents. Reports the endpoints + what the line crosses.
+        /// Dry-run: nothing is drawn.</summary>
+        private static void ResolveSectionThrough(ResolvedIntent intent, StringBuilder report, Parsed p,
+                                                  List<FloorModel> models)
+        {
+            string ty = p.ObjectTypes.FirstOrDefault() ?? (p.RoomWord.Length > 0 ? "room" : "");
+            if (ty.Length == 0)
+            {
+                intent.Confidence = 0.3;
+                intent.ClarifyingQuestion = "Section through what — a stair, a room, a door…?";
+                intent.Report = report.Append(intent.ClarifyingQuestion).ToString();
+                return;
+            }
+
+            // Candidate targets, with the direction their geometry runs in.
+            var hits = new List<(FloorModel M, string Desc, Point3d Pt, Vector3d Run)>();
+            foreach (FloorModel m in models)
+            {
+                Vector3d sh = m.Target.Shift;
+                switch (ty)
+                {
+                    case "stair":
+                        // Anchor: default the stair CENTRE; "lower landing"/"bottom" = the path
+                        // start (first riser), "upper landing"/"top" = the path end.
+                        hits.AddRange(m.Stairs.Select(s =>
+                        {
+                            Point3d anchor = p.Anchor == "start" && s.Path.Count > 0 ? s.Path[0]
+                                           : p.Anchor == "end" && s.Path.Count > 0 ? s.Path[s.Path.Count - 1]
+                                           : s.Centroid;
+                            string where = p.Anchor == "start" ? " (at the lower landing)"
+                                         : p.Anchor == "end" ? " (at the upper landing)" : "";
+                            return (m, $"{s.TypeKey} stair on {m.Target.LevelName}{where}", anchor + sh, s.RunDir);
+                        }));
+                        break;
+                    case "room":
+                        hits.AddRange(m.Rooms
+                            .Where(r => p.RoomWord.Length == 0
+                                        || r.Type.IndexOf(p.RoomWord, StringComparison.OrdinalIgnoreCase) >= 0
+                                        || r.Name.IndexOf(p.RoomWord, StringComparison.OrdinalIgnoreCase) >= 0)
+                            .Select(r => (m, $"room '{r.Name}' on {m.Target.LevelName}", r.Centroid + sh, Vector3d.XAxis)));
+                        break;
+                    case "door":
+                    case "window":
+                        hits.AddRange(m.Openings.Where(o => o.Family == ty)
+                            .Select(o => (m, $"{o.TypeKey} {ty} on {m.Target.LevelName}", o.Center + sh, Vector3d.XAxis)));
+                        break;
+                    case "column":
+                        hits.AddRange(m.Columns.Select(c =>
+                            (m, $"{c.Shape} column on {m.Target.LevelName}", c.Center + sh, Vector3d.XAxis)));
+                        break;
+                    default:
+                        break;
+                }
+            }
+            if (hits.Count == 0)
+            {
+                intent.Confidence = 0.2;
+                intent.ClarifyingQuestion = $"No {ty} found in the searched floor(s) to cut through.";
+                intent.Report = report.Append(intent.ClarifyingQuestion).ToString();
+                return;
+            }
+
+            hits = hits.OrderByDescending(h => IsActive(h.M)).ThenBy(h => h.M.Target.Level).ToList();
+            if (hits.Count > 1 && !p.Plural)
+            {
+                intent.Confidence = 0.5;
+                intent.ClarifyingQuestion = $"Which {ty}? " + string.Join("; ",
+                    hits.Select((h, i) => $"[{i + 1}] {h.Desc} @({h.Pt.X:0},{h.Pt.Y:0})"));
+                report.AppendLine($"Found {hits.Count} {ty}s:");
+                foreach ((FloorModel _, string desc, Point3d pt, Vector3d _) in hits)
+                    report.AppendLine($"  {desc} @({pt.X:0},{pt.Y:0})");
+                report.AppendLine(intent.ClarifyingQuestion);
+                intent.Report = report.ToString();
+                foreach ((FloorModel _, string _, Point3d pt, Vector3d _) in hits)
+                    intent.TargetPoints.Add(pt);
+                return;
+            }
+
+            (FloorModel M, string Desc, Point3d Pt, Vector3d Run) target = hits[0];
+
+            // Direction of the cut line in plan.
+            Vector3d dir;
+            string dirWord;
+            switch (p.CutDir)
+            {
+                case "horizontal": dir = Vector3d.XAxis; dirWord = "horizontal (E-W)"; break;
+                case "vertical": dir = Vector3d.YAxis; dirWord = "vertical (N-S)"; break;
+                case "along": dir = target.Run; dirWord = "along the run"; break;
+                case "across": dir = target.Run.RotateBy(Math.PI / 2, Vector3d.ZAxis); dirWord = "across the run"; break;
+                default:
+                    // A stair section defaults to ALONG the run (shows flights + risers);
+                    // everything else defaults to E-W.
+                    if (ty == "stair") { dir = target.Run; dirWord = "along the stair run (shows the flights)"; }
+                    else { dir = Vector3d.XAxis; dirWord = "horizontal (E-W)"; }
+                    break;
+            }
+            if (dir.Length < 1e-9) dir = Vector3d.XAxis;
+            dir = dir.GetNormal();
+
+            // Span the floor's walls (host coords) + margin, clipped to the line through the anchor.
+            (Point3d min, Point3d max) = WallExtents(target.M);
+            double margin = 1000;
+            double tMin = double.MaxValue, tMax = double.MinValue;
+            foreach (double t in new[]
+            {
+                Math.Abs(dir.X) > 1e-9 ? (min.X - margin - target.Pt.X) / dir.X : double.NaN,
+                Math.Abs(dir.X) > 1e-9 ? (max.X + margin - target.Pt.X) / dir.X : double.NaN,
+                Math.Abs(dir.Y) > 1e-9 ? (min.Y - margin - target.Pt.Y) / dir.Y : double.NaN,
+                Math.Abs(dir.Y) > 1e-9 ? (max.Y + margin - target.Pt.Y) / dir.Y : double.NaN,
+            })
+            {
+                if (double.IsNaN(t)) continue;
+                tMin = Math.Min(tMin, t);
+                tMax = Math.Max(tMax, t);
+            }
+            if (tMin > tMax) { tMin = -6000; tMax = 6000; }
+            Point3d a = target.Pt + dir * tMin, b = target.Pt + dir * tMax;
+
+            // What the proposed line crosses (real numbers, from the loaded floor).
+            int wallsCrossed = 0;
+            Vector3d shf = target.M.Target.Shift;
+            foreach (WallInfo w in target.M.Walls)
+                for (int i = 0; i + 1 < w.Centerline.Count; i++)
+                    if (SegCross2(a, b, w.Centerline[i] + shf, w.Centerline[i + 1] + shf))
+                    { wallsCrossed++; break; }
+
+            intent.TargetFiles.Add(target.M.Target.File.Length == 0 ? "host" : target.M.Target.File);
+            intent.TargetPoints.Add(a);
+            intent.TargetPoints.Add(target.Pt);
+            intent.TargetPoints.Add(b);
+            intent.IntendedChange = $"create section: cut line through the {ty} at ({target.Pt.X:0},{target.Pt.Y:0}), {dirWord}";
+            intent.ProposedPath = "tool-call";
+            intent.Confidence = 0.85;
+            report.AppendLine($"Proposed CCSECTION cut (through {target.Desc}):");
+            report.AppendLine($"  anchor: the {ty}'s centre ({target.Pt.X:0},{target.Pt.Y:0})");
+            report.AppendLine($"  direction: {dirWord}");
+            report.AppendLine($"  cut line: ({a.X:0},{a.Y:0}) -> ({b.X:0},{b.Y:0}), crossing {wallsCrossed} wall(s)");
+            report.AppendLine("  run CCSECTION and pick those two points (then a placement point). NOT executed.");
+            intent.Report = report.ToString();
+        }
+
+        private static (Point3d Min, Point3d Max) WallExtents(FloorModel m)
+        {
+            double minX = double.MaxValue, minY = double.MaxValue, maxX = double.MinValue, maxY = double.MinValue;
+            Vector3d sh = m.Target.Shift;
+            foreach (WallInfo w in m.Walls)
+                foreach (Point3d p in w.Centerline)
+                {
+                    minX = Math.Min(minX, p.X + sh.X); maxX = Math.Max(maxX, p.X + sh.X);
+                    minY = Math.Min(minY, p.Y + sh.Y); maxY = Math.Max(maxY, p.Y + sh.Y);
+                }
+            if (minX > maxX)
+                return (new Point3d(-6000, -6000, 0), new Point3d(6000, 6000, 0));
+            return (new Point3d(minX, minY, 0), new Point3d(maxX, maxY, 0));
+        }
+
+        private static bool SegCross2(Point3d a, Point3d b, Point3d c, Point3d d)
+        {
+            double rx = b.X - a.X, ry = b.Y - a.Y, sx = d.X - c.X, sy = d.Y - c.Y;
+            double den = rx * sy - ry * sx;
+            if (Math.Abs(den) < 1e-9) return false;
+            double t = ((c.X - a.X) * sy - (c.Y - a.Y) * sx) / den;
+            double u = ((c.X - a.X) * ry - (c.Y - a.Y) * rx) / den;
+            return t >= 0 && t <= 1 && u >= 0 && u <= 1;
         }
 
         /// <summary>Shared tail: counts, disambiguation (0 → not found; singular×many → ask,

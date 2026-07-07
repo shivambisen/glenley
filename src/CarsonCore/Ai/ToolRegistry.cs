@@ -70,23 +70,51 @@ namespace CarsonCore
                 Def("create_column_layout",
                     "Place one or many structural columns, one at each [x,y] point (e.g. the corner/junction points " +
                     "from resolve_target). Columns get XData, land on the COLS layer and the walls heal around them " +
-                    "(de-clash) automatically.",
+                    "(de-clash) automatically. Points over a floor xref route the columns into that floor's file. " +
+                    "By default an existing column already sitting at a point is REPLACED (so re-running with new " +
+                    "width/poche upgrades in place, never stacks duplicates); pass replace=false to stack anyway.",
                     PropsWithPoints("points", "Column centre points [[x,y],…].",
                         ("width", "number", "Column width/diameter in mm; default from Config."),
                         ("depth", "number", "Column depth in mm; default = width."),
                         ("round", "boolean", "Round instead of rectangular; default false."),
-                        ("poche", "boolean", "Solid poché fill; default false.")),
+                        ("poche", "boolean", "Solid poché fill; default TRUE (structural columns read solid in plan)."),
+                        ("replace", "boolean", "Replace any existing column at each point; default true.")),
+                    "points"),
+
+                Def("delete_columns",
+                    "Delete the column nearest each [x,y] point (within tolerance), including its poché fill; the " +
+                    "walls heal back. Searches the host drawing AND the floor file under each point. Use with " +
+                    "coordinates from resolve_target or read_drawing.",
+                    PropsWithPoints("points", "Points at/near the columns to delete [[x,y],…].",
+                        ("tolerance", "number", "Search radius in mm around each point; default 600.")),
                     "points"),
 
                 Def("draw_grid",
-                    "Draw a structural grid: numbered vertical + lettered horizontal grid lines with bubbles.",
-                    Props(("origin_x", "number", "Grid origin X in mm; default 0."),
-                          ("origin_y", "number", "Grid origin Y in mm; default 0."),
-                          ("cols", "integer", "Number of vertical grid lines."),
-                          ("col_spacing", "number", "Spacing between vertical lines in mm."),
-                          ("rows", "integer", "Number of horizontal grid lines."),
-                          ("row_spacing", "number", "Spacing between horizontal lines in mm.")),
-                    "cols", "col_spacing", "rows", "row_spacing"),
+                    "Draw a structural grid (numbered vertical + lettered horizontal lines with bubbles). PREFER " +
+                    "explicit positions: xs = the X of every vertical line, ys = the Y of every horizontal line " +
+                    "(host mm) — real bays are rarely uniform, so put the lines exactly ON the column coordinates " +
+                    "from resolve_target. Alternatively pass a uniform grid (origin + cols/col_spacing/rows/" +
+                    "row_spacing). Drawn over a floor xref, the grid routes into that floor's file.",
+                    PropsWith2Arrays(
+                        ("xs", "X coordinates (mm) of the vertical grid lines, left to right."),
+                        ("ys", "Y coordinates (mm) of the horizontal grid lines, bottom to top."),
+                        ("origin_x", "number", "Uniform mode: grid origin X in mm."),
+                        ("origin_y", "number", "Uniform mode: grid origin Y in mm."),
+                        ("cols", "integer", "Uniform mode: number of vertical grid lines."),
+                        ("col_spacing", "number", "Uniform mode: spacing between vertical lines in mm."),
+                        ("rows", "integer", "Uniform mode: number of horizontal grid lines."),
+                        ("row_spacing", "number", "Uniform mode: spacing between horizontal lines in mm."))),
+
+                Def("delete_grid",
+                    "Delete structural grid lines/bubbles (AXIS layer) lying fully inside the window (x1,y1)-" +
+                    "(x2,y2) — searches the host drawing and the floor file under the window. To remove one wrong " +
+                    "vertical line, use a thin tall window around its X that also covers its number bubble below " +
+                    "the plan; a window around everything clears the whole grid.",
+                    Props(("x1", "number", "Window corner X."),
+                          ("y1", "number", "Window corner Y."),
+                          ("x2", "number", "Opposite corner X."),
+                          ("y2", "number", "Opposite corner Y.")),
+                    "x1", "y1", "x2", "y2"),
 
                 Def("draw_section",
                     "Generate a full-height LIVE building section from a cut line across a plan: walls/columns poché, " +
@@ -250,6 +278,8 @@ namespace CarsonCore
                 case "resolve_target": return ResolveTarget(a);
                 case "draw_wall": return DrawWall(a);
                 case "create_column_layout": return CreateColumnLayout(a);
+                case "delete_columns": return DeleteColumns(a);
+                case "delete_grid": return DeleteGrid(a);
                 case "draw_grid": return DrawGrid(a);
                 case "draw_section": return DrawSection(a);
                 case "draw_elevation": return DrawElevation(a);
@@ -348,37 +378,297 @@ namespace CarsonCore
             double w = Num(a, "width", Config.ColumnSize);
             double d = Num(a, "depth", w);
             bool round = Bool(a, "round", false);
-            bool poche = Bool(a, "poche", false);
+            bool poche = Bool(a, "poche", true);   // structural columns read solid in plan
+            bool replace = Bool(a, "replace", true);
+            double tol = Math.Max(Math.Max(w, d), 300.0);
 
-            int placed = 0;
+            // Stage 13 routing — group the points by where they live (host vs each floor file),
+            // so a column dropped on a floor xref lands IN that floor's DWG and its own reads,
+            // heals and sections all see it.
+            var hostPts = new List<Point3d>();
+            var byFile = new Dictionary<string, (string File, Vector3d Off, List<Point3d> FilePts)>(StringComparer.OrdinalIgnoreCase);
+            foreach (Point3d p in pts)
+            {
+                ProjectEdit.FloorHit? hit = null;
+                Txn.Run((tr, db) => hit = ProjectEdit.HitTest(tr, db, p));
+                if (hit == null)
+                {
+                    hostPts.Add(p);
+                    continue;
+                }
+                if (!byFile.TryGetValue(hit.AbsPath, out (string File, Vector3d Off, List<Point3d> FilePts) g))
+                {
+                    g = (hit.File, hit.Offset, new List<Point3d>());
+                    byFile[hit.AbsPath] = g;
+                }
+                g.FilePts.Add(p - hit.Offset);
+            }
+
+            int placed = 0, replaced = 0;
+            var where = new List<string>();
+
+            // Replacement must also sweep the HOST at every point — earlier/manual columns may sit
+            // there on top of the xref (CCCOL places host-side).
+            if (replace)
+            {
+                WallReactor.Suspend();
+                try { Txn.Run((tr, db) => replaced += EraseColumnsNear(tr, db, pts, tol)); }
+                finally { WallReactor.Resume(); }
+            }
+
+            foreach (KeyValuePair<string, (string File, Vector3d Off, List<Point3d> FilePts)> kv in byFile)
+            {
+                List<Point3d> filePts = kv.Value.FilePts;
+                int rep = 0;
+                bool ok = ProjectEdit.EditFloor(kv.Key, (t, fdb) =>
+                {
+                    if (replace)
+                        rep = EraseColumnsNear(t, fdb, filePts, tol);
+                    foreach (Point3d p in filePts)
+                        ColumnCommands.PlaceColumn(t, fdb, p, w, d, round, poche);
+                    WallHealer.HealAll(t, fdb);
+                });
+                if (!ok)
+                    return $"error: column placement in {kv.Value.File} failed" +
+                           (placed > 0 ? $" ({placed} already placed elsewhere)" : "");
+                replaced += rep;
+                placed += filePts.Count;
+                where.Add($"{filePts.Count} into {kv.Value.File}");
+            }
+
+            if (hostPts.Count > 0)
+            {
+                WallReactor.Suspend();
+                try
+                {
+                    Txn.Run((tr, db) =>
+                    {
+                        foreach (Point3d p in hostPts)
+                            ColumnCommands.PlaceColumn(tr, db, p, w, d, round, poche);
+                    });
+                }
+                finally { WallReactor.Resume(); }
+                placed += hostPts.Count;
+                where.Add($"{hostPts.Count} in the host drawing");
+            }
+
+            WallHealer.Heal();
+            WallReactor.Start();
+            return $"{placed} column(s) placed ({(round ? $"round Ø{w:0.#}" : $"{w:0.#}x{d:0.#}")}" +
+                   $"{(poche ? ", solid poché" : "")}) — {string.Join(", ", where)}" +
+                   (replaced > 0 ? $"; {replaced} existing column(s) at those points replaced" : "") +
+                   "; walls healed around them";
+        }
+
+        private static string DeleteColumns(JsonObject a)
+        {
+            List<Point3d> pts = Pts(a, "points");
+            if (pts.Count == 0)
+                return "error: no [x,y] points given";
+            double tol = Num(a, "tolerance", 600.0);
+
+            int erased = 0;
+            // Host first (manual/legacy columns live here even over an xref)…
             WallReactor.Suspend();
+            try { Txn.Run((tr, db) => erased += EraseColumnsNear(tr, db, pts, tol)); }
+            finally { WallReactor.Resume(); }
+
+            // …then each floor file under the points.
+            var byFile = new Dictionary<string, (string File, List<Point3d> FilePts)>(StringComparer.OrdinalIgnoreCase);
+            foreach (Point3d p in pts)
+            {
+                ProjectEdit.FloorHit? hit = null;
+                Txn.Run((tr, db) => hit = ProjectEdit.HitTest(tr, db, p));
+                if (hit == null)
+                    continue;
+                if (!byFile.TryGetValue(hit.AbsPath, out (string File, List<Point3d> FilePts) g))
+                {
+                    g = (hit.File, new List<Point3d>());
+                    byFile[hit.AbsPath] = g;
+                }
+                g.FilePts.Add(p - hit.Offset);
+            }
+            foreach (KeyValuePair<string, (string File, List<Point3d> FilePts)> kv in byFile)
+            {
+                int n = 0;
+                ProjectEdit.EditFloor(kv.Key, (t, fdb) =>
+                {
+                    n = EraseColumnsNear(t, fdb, kv.Value.FilePts, tol);
+                    if (n > 0)
+                        WallHealer.HealAll(t, fdb);
+                });
+                erased += n;
+            }
+
+            WallHealer.Heal();
+            WallReactor.Start();
+            return erased > 0
+                ? $"{erased} column(s) deleted; walls healed back"
+                : $"error: no columns found within {tol:0}mm of the given point(s)";
+        }
+
+        /// <summary>Erase every column entity (ColMarker XData) whose centre lies within
+        /// <paramref name="tol"/> of any point — plus its poché hatch. Caller heals afterwards.</summary>
+        private static int EraseColumnsNear(Transaction tr, Database db, List<Point3d> pts, double tol)
+        {
+            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+            var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+            var ids = new List<ObjectId>();
+            foreach (ObjectId oid in ms)
+                ids.Add(oid);
+
+            var centres = new List<Point3d>();
+            int erased = 0;
+            foreach (ObjectId oid in ids)
+            {
+                if (!(tr.GetObject(oid, OpenMode.ForRead) is Entity ent))
+                    continue;
+                string? marker = null;
+                try { marker = WallXData.Marker(ent); } catch { }
+                if (marker != WallXData.ColMarker)
+                    continue;
+                if (!TryCentre(ent, out Point3d c) || !pts.Any(p => p.DistanceTo(c) <= tol))
+                    continue;
+                ent.UpgradeOpen();
+                ent.Erase();
+                centres.Add(c);
+                erased++;
+            }
+
+            if (centres.Count > 0)
+            {
+                // The solid poché is a separate hatch — drop any sitting on an erased column.
+                foreach (ObjectId oid in ids)
+                {
+                    DBObject? o = null;
+                    try { o = tr.GetObject(oid, OpenMode.ForRead); } catch { continue; }
+                    if (!(o is Hatch h) || h.IsErased)
+                        continue;
+                    if (!string.Equals(h.Layer, WallBuilder.HatchLayer, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (!TryCentre(h, out Point3d c) || !centres.Any(x => x.DistanceTo(c) <= tol))
+                        continue;
+                    try { h.UpgradeOpen(); h.Erase(); } catch { }
+                }
+            }
+            return erased;
+        }
+
+        private static bool TryCentre(Entity ent, out Point3d centre)
+        {
             try
             {
-                Txn.Run((tr, db) =>
-                {
-                    foreach (Point3d p in pts)
-                    {
-                        ColumnCommands.PlaceColumn(tr, db, p, w, d, round, poche);
-                        placed++;
-                    }
-                });
+                Extents3d e = ent.GeometricExtents;
+                centre = new Point3d((e.MinPoint.X + e.MaxPoint.X) / 2, (e.MinPoint.Y + e.MaxPoint.Y) / 2, 0);
+                return true;
             }
-            finally { WallReactor.Resume(); }
-            WallHealer.Heal();   // walls read around the new columns
-            WallReactor.Start();
-            return $"{placed} column(s) placed ({(round ? $"round Ø{w:0.#}" : $"{w:0.#}x{d:0.#}")}) on " +
-                   $"{ColumnCommands.ColsLayer}; walls healed around them";
+            catch
+            {
+                centre = Point3d.Origin;
+                return false;
+            }
         }
 
         private static string DrawGrid(JsonObject a)
         {
-            int cols = Int(a, "cols", 0), rows = Int(a, "rows", 0);
-            double colSp = Num(a, "col_spacing", 0), rowSp = Num(a, "row_spacing", 0);
-            if (cols < 1 || rows < 1 || colSp <= 0 || rowSp <= 0)
-                return "error: cols/rows (>=1) and col_spacing/row_spacing (>0) are required";
-            var origin = new Point3d(Num(a, "origin_x", 0), Num(a, "origin_y", 0), 0);
-            Txn.Run((tr, db) => GridBuilder.Draw(tr, db, origin, cols, colSp, rows, rowSp, Config.GridBubbleSize));
-            return $"grid drawn: {cols} x {rows} lines from ({origin.X:0},{origin.Y:0})";
+            List<double> xs = NumList(a, "xs");
+            List<double> ys = NumList(a, "ys");
+
+            if (xs.Count == 0 && ys.Count == 0)
+            {
+                // Uniform mode.
+                int cols = Int(a, "cols", 0), rows = Int(a, "rows", 0);
+                double colSp = Num(a, "col_spacing", 0), rowSp = Num(a, "row_spacing", 0);
+                if (cols < 1 || rows < 1 || colSp <= 0 || rowSp <= 0)
+                    return "error: pass explicit xs/ys line positions, or a full uniform grid " +
+                           "(cols/col_spacing/rows/row_spacing)";
+                double ox = Num(a, "origin_x", 0), oy = Num(a, "origin_y", 0);
+                for (int c = 0; c < cols; c++) xs.Add(ox + c * colSp);
+                for (int r = 0; r < rows; r++) ys.Add(oy + r * rowSp);
+            }
+
+            // Span fallback for a single-direction grid (e.g. one added vertical line).
+            Extents(out double eMinX, out double eMinY, out double eMaxX, out double eMaxY);
+
+            // Stage 13 routing — a grid drawn over a floor xref belongs in the floor FILE.
+            var probe = new Point3d(xs.Count > 0 ? xs[0] : eMinX, ys.Count > 0 ? ys[0] : eMinY, 0);
+            ProjectEdit.FloorHit? hitOrNull = null;
+            Txn.Run((tr, db) => hitOrNull = ProjectEdit.HitTest(tr, db, probe));
+            if (hitOrNull != null)
+            {
+                ProjectEdit.FloorHit hit = hitOrNull;
+                List<double> fx = xs.Select(v => v - hit.Offset.X).ToList();
+                List<double> fy = ys.Select(v => v - hit.Offset.Y).ToList();
+                bool ok = ProjectEdit.EditFloor(hit.AbsPath, (t, d) =>
+                    GridBuilder.Draw(t, d, fx, fy, Config.GridBubbleSize,
+                        eMinX - hit.Offset.X, eMinY - hit.Offset.Y,
+                        eMaxX - hit.Offset.X, eMaxY - hit.Offset.Y));
+                return ok
+                    ? $"grid drawn into {hit.File}: {xs.Count} vertical + {ys.Count} horizontal line(s); " +
+                      "the xref reloads automatically"
+                    : $"error: grid creation in {hit.File} failed";
+            }
+
+            Txn.Run((tr, db) => GridBuilder.Draw(tr, db, xs, ys, Config.GridBubbleSize, eMinX, eMinY, eMaxX, eMaxY));
+            return $"grid drawn: {xs.Count} vertical + {ys.Count} horizontal line(s)";
+        }
+
+        private static string DeleteGrid(JsonObject a)
+        {
+            var min = new Point3d(Math.Min(Num(a, "x1", 0), Num(a, "x2", 0)),
+                                  Math.Min(Num(a, "y1", 0), Num(a, "y2", 0)), 0);
+            var max = new Point3d(Math.Max(Num(a, "x1", 0), Num(a, "x2", 0)),
+                                  Math.Max(Num(a, "y1", 0), Num(a, "y2", 0)), 0);
+            if (max.X - min.X < 1 || max.Y - min.Y < 1)
+                return "error: give a real window — two opposite corners (x1,y1)-(x2,y2)";
+
+            int erased = 0;
+            Txn.Run((tr, db) => erased += EraseGridInBox(tr, db, min, max));
+
+            var centre = new Point3d((min.X + max.X) / 2, (min.Y + max.Y) / 2, 0);
+            ProjectEdit.FloorHit? hitOrNull = null;
+            Txn.Run((tr, db) => hitOrNull = ProjectEdit.HitTest(tr, db, centre));
+            if (hitOrNull != null)
+            {
+                ProjectEdit.FloorHit hit = hitOrNull;
+                int n = 0;
+                ProjectEdit.EditFloor(hit.AbsPath, (t, d) =>
+                    n = EraseGridInBox(t, d, min - hit.Offset, max - hit.Offset));
+                erased += n;
+            }
+
+            return erased > 0
+                ? $"{erased} grid entity(ies) deleted from the window"
+                : "error: no grid entities (AXIS layer) lie fully inside that window — widen it " +
+                  "(remember the number/letter bubbles sit just outside the plan edge)";
+        }
+
+        /// <summary>Erase every AXIS-layer entity whose extents lie fully inside the window.</summary>
+        private static int EraseGridInBox(Transaction tr, Database db, Point3d min, Point3d max)
+        {
+            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+            var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+            var ids = new List<ObjectId>();
+            foreach (ObjectId oid in ms)
+                ids.Add(oid);
+
+            int erased = 0;
+            foreach (ObjectId oid in ids)
+            {
+                if (!(tr.GetObject(oid, OpenMode.ForRead) is Entity ent)
+                    || !string.Equals(ent.Layer, GridBuilder.AxisLayer, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                Extents3d e;
+                try { e = ent.GeometricExtents; }
+                catch { continue; }
+                if (e.MinPoint.X < min.X - 1 || e.MaxPoint.X > max.X + 1
+                    || e.MinPoint.Y < min.Y - 1 || e.MaxPoint.Y > max.Y + 1)
+                    continue;
+                ent.UpgradeOpen();
+                ent.Erase();
+                erased++;
+            }
+            return erased;
         }
 
         // ---- sections / elevations ----
@@ -418,15 +708,29 @@ namespace CarsonCore
             return SectionCommands.CreateElevation(face, inside, place, out string msg) ? msg : "error: " + msg;
         }
 
-        /// <summary>Placement clear of the plans: right of every wall in the project, one plan-width out.</summary>
+        /// <summary>Placement clear of the plans AND of every already-stored section/elevation
+        /// view: right of the walls, stepping DOWN one view-height per existing view nearby — so
+        /// repeated generations never stack on each other.</summary>
         private static bool AutoPlace(out Point3d place)
         {
-            if (!Extents(out double minX, out double minY, out double maxX, out _))
+            if (!Extents(out double minX, out double minY, out double maxX, out double maxY))
             {
                 place = Point3d.Origin;
                 return false;
             }
-            place = new Point3d(maxX + Math.Max((maxX - minX) * 0.5, 8000.0), minY, 0);
+
+            var used = new List<Point3d>();
+            try { Txn.Run((tr, db) => { foreach (SectionView v in SectionStore.LoadAll(tr, db)) used.Add(v.Placement); }); }
+            catch { }
+
+            double step = Math.Max(maxY - minY + 8000.0, 15000.0);
+            var candidate = new Point3d(maxX + Math.Max((maxX - minX) * 0.5, 8000.0), minY, 0);
+            int guard = 0;
+            while (used.Any(u => Math.Abs(u.X - candidate.X) < step && Math.Abs(u.Y - candidate.Y) < step)
+                   && guard++ < 64)
+                candidate = new Point3d(candidate.X, candidate.Y - step, 0);
+
+            place = candidate;
             return true;
         }
 
@@ -1011,6 +1315,30 @@ namespace CarsonCore
                 ["description"] = pointsDesc,
             };
             return o;
+        }
+
+        private static JsonObject PropsWith2Arrays((string N, string D) arr1, (string N, string D) arr2,
+            params (string N, string T, string D)[] rest)
+        {
+            JsonObject o = Props(rest);
+            foreach ((string n, string desc) in new[] { arr1, arr2 })
+                o[n] = new JsonObject
+                {
+                    ["type"] = "array",
+                    ["items"] = new JsonObject { ["type"] = "number" },
+                    ["description"] = desc,
+                };
+            return o;
+        }
+
+        private static List<double> NumList(JsonObject o, string key)
+        {
+            var list = new List<double>();
+            if (o[key] is JsonArray arr)
+                foreach (JsonNode? n in arr)
+                    if (n != null)
+                        list.Add(Val(n));
+            return list;
         }
 
         private static List<Point3d> Pts(JsonObject o, string key)

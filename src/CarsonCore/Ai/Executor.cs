@@ -36,6 +36,12 @@ namespace CarsonCore
         internal static async Task<string> RunTurnAsync(JsonArray history, string systemPrompt,
             string contextBlock, ResolvedIntent? intent, Action<JsonObject> onEvent)
         {
+            // Self-heal first: an interrupted earlier turn (dropped stream, crash) may have left
+            // tool_use blocks without their tool_result replies — the API 400s on EVERY later
+            // message until they are answered. Patch synthetic error results in so the chat
+            // recovers instead of staying bricked.
+            RepairDanglingToolUses(history);
+
             // GUARDRAIL — lisp-editorial handoff: never force-draw what the resolver says is an
             // editorial edit. No tools this turn; the model explains instead.
             bool lispHandoff = intent != null
@@ -70,9 +76,13 @@ namespace CarsonCore
                 if (content.Count > 0)
                     history.Add(new JsonObject { ["role"] = "assistant", ["content"] = content });
 
+                // Execute whenever tool_use blocks EXIST — not only when stop == "tool_use". A
+                // max_tokens truncation or a dropped stream can return completed tool_use blocks
+                // under a different stop reason, and the API requires every one of them to be
+                // answered by a tool_result in the next message; skipping them bricks the history.
                 List<JsonObject> uses = content.OfType<JsonObject>()
                     .Where(b => b["type"]?.GetValue<string>() == "tool_use").ToList();
-                if (stop != "tool_use" || uses.Count == 0)
+                if (uses.Count == 0)
                     break;
 
                 bool anyMutating = uses.Any(u => ToolRegistry.IsMutating(Name(u)));
@@ -88,11 +98,19 @@ namespace CarsonCore
                     string result;
                     if (clarifyFirst && ToolRegistry.IsMutating(name))
                         result = "error: blocked — the target is still ambiguous: " + intent!.ClarifyingQuestion +
-                                 " Ask the user to choose; execute in the next turn after they answer.";
+                                 " Either ask the user to choose, or run resolve_target with the missing detail " +
+                                 "filled in — an unambiguous resolve_target unblocks execution within this turn.";
                     else
                         result = SafeExecute(name, input);
 
                     bool isErr = result.TrimStart().StartsWith("error", StringComparison.OrdinalIgnoreCase);
+
+                    // The model resolved the ambiguity itself (a resolve_target that came back
+                    // WITHOUT a clarifying question) — release the gate for the rest of the turn.
+                    if (clarifyFirst && !isErr
+                        && string.Equals(name, "resolve_target", StringComparison.OrdinalIgnoreCase)
+                        && result.IndexOf("clarifyingQuestion", StringComparison.OrdinalIgnoreCase) < 0)
+                        clarifyFirst = false;
                     if (!isErr)
                         anySucceeded = true;
                     onEvent(new JsonObject
@@ -147,6 +165,69 @@ namespace CarsonCore
         }
 
         private static string Name(JsonObject use) => use["name"]?.GetValue<string>() ?? "";
+
+        /// <summary>Walk the history and answer any tool_use block that has no tool_result in the
+        /// following user message (inserting that message when it is missing entirely) — the
+        /// wire-format invariant the API enforces. Synthetic results are error-flagged so the
+        /// model knows those calls never ran.</summary>
+        private static void RepairDanglingToolUses(JsonArray history)
+        {
+            for (int i = 0; i < history.Count; i++)
+            {
+                if (!(history[i] is JsonObject msg)
+                    || msg["role"]?.GetValue<string>() != "assistant"
+                    || !(msg["content"] is JsonArray content))
+                    continue;
+
+                List<string> ids = content.OfType<JsonObject>()
+                    .Where(b => b["type"]?.GetValue<string>() == "tool_use")
+                    .Select(b => b["id"]?.GetValue<string>() ?? "")
+                    .Where(id => id.Length > 0)
+                    .ToList();
+                if (ids.Count == 0)
+                    continue;
+
+                JsonArray? nextContent = null;
+                if (i + 1 < history.Count
+                    && history[i + 1] is JsonObject next
+                    && next["role"]?.GetValue<string>() == "user"
+                    && next["content"] is JsonArray arr)
+                    nextContent = arr;
+
+                var answered = new HashSet<string>(
+                    (nextContent?.OfType<JsonObject>() ?? Enumerable.Empty<JsonObject>())
+                    .Where(b => b["type"]?.GetValue<string>() == "tool_result")
+                    .Select(b => b["tool_use_id"]?.GetValue<string>() ?? ""));
+
+                List<string> missing = ids.Where(id => !answered.Contains(id)).ToList();
+                if (missing.Count == 0)
+                    continue;
+
+                if (nextContent != null)
+                {
+                    // tool_result blocks must lead the message.
+                    int at = 0;
+                    foreach (string id in missing)
+                        nextContent.Insert(at++, LostResult(id));
+                }
+                else
+                {
+                    var patch = new JsonArray();
+                    foreach (string id in missing)
+                        patch.Add(LostResult(id));
+                    history.Insert(i + 1, new JsonObject { ["role"] = "user", ["content"] = patch });
+                }
+            }
+        }
+
+        private static JsonObject LostResult(string id) => new JsonObject
+        {
+            ["type"] = "tool_result",
+            ["tool_use_id"] = id,
+            ["content"] = "error: the turn was interrupted before this tool could run — its result " +
+                          "was lost. Re-run the tool if the action is still needed.",
+            ["is_error"] = true,
+        };
 
         /// <summary>Run one tool on the AutoCAD main thread, converting ANY exception into an
         /// "error: …" result instead of letting it kill the turn (old repo's SafeExecuteTool).

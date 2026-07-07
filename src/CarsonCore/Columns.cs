@@ -57,16 +57,16 @@ namespace CarsonCore
                     return;
             }
 
-            // Poché fill.
-            var pq = new PromptKeywordOptions("\nPoché fill [Yes/No] <No>: ");
+            // Poché fill — structural columns read solid in plan, so Yes is the default.
+            var pq = new PromptKeywordOptions("\nPoché fill [Yes/No] <Yes>: ");
             pq.Keywords.Add("Yes");
             pq.Keywords.Add("No");
-            pq.Keywords.Default = "No";
+            pq.Keywords.Default = "Yes";
             pq.AllowNone = true;
             PromptResult pr = ed.GetKeywords(pq);
             if (pr.Status != PromptStatus.OK && pr.Status != PromptStatus.None)
                 return;
-            bool poche = pr.StringResult == "Yes";
+            bool poche = pr.Status != PromptStatus.OK || pr.StringResult == "Yes";
 
             Guid id = Guid.Empty;
             WallReactor.Suspend();
