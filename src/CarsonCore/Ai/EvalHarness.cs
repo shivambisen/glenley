@@ -168,7 +168,8 @@ namespace CarsonCore
                        && !ToolRegistry.IsMutating("read_lsp_region")
                        && ToolRegistry.IsMutating("draw_wall")
                        && ToolRegistry.IsMutating("delete_objects")
-                       && ToolRegistry.IsMutating("apply_lsp_edit");
+                       && ToolRegistry.IsMutating("apply_lsp_edit")
+                       && ToolRegistry.IsMutating("ingest_image_plan");   // attaches an underlay
                 return Expect(ok, "a tool is classified on the wrong side of the mutation gate");
             });
         }

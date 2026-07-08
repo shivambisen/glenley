@@ -127,7 +127,14 @@
       <button id="pickPt" title="Pick a point in the drawing — its coordinates are inserted here">+POINT</button>
       <button id="pickRect" title="Drag a rectangle in the drawing — its corners are inserted here">+RECT</button>
       <button id="pickSel" title="Attach the current selection (kind, handle, centre of each entity)">+SELECTION</button>
-      <span class="tip">attach drawing coordinates</span>
+      <button id="pickImg" title="Attach an image (a floor-plan photo/scan — or just paste one into the input)">+IMAGE</button>
+      <span class="tip">attach coordinates or an image</span>
+    </div>
+    <input type="file" id="imgFile" accept=".png,.jpg,.jpeg,.webp,.gif" style="display:none">
+    <div id="imgChip" style="display:none; margin-bottom:6px; font-size:11px; color:#9c9;">
+      <span id="imgChipName"></span>
+      <button id="imgChipX" title="Remove the attached image"
+              style="margin-left:6px; background:none; border:1px solid #555; color:#c99; cursor:pointer;">×</button>
     </div>
     <textarea id="input" placeholder="Ask about the drawing…  (Enter to send, Shift+Enter for a new line)"></textarea>
     <div class="hint"><span id="session"></span><span id="ctx"></span></div>
@@ -242,14 +249,70 @@
 
   function send() {
     var text = input.value.trim();
-    if (!text || busy) return;
+    if ((!text && !pendingImage) || busy) return;
     input.value = '';
     hidePlan();
-    addUser(text);
+    addUser((pendingImage ? '🖼 ' + pendingImage.name + '\n' : '') + text);
     beginAssistant();
     setBusy(true);
-    post({ type: 'chat', text: text });
+    var msg = { type: 'chat', text: text };
+    if (pendingImage) {
+      msg.image = { media: pendingImage.media, data: pendingImage.data, name: pendingImage.name };
+      clearImage();
+    }
+    post(msg);
   }
+
+  // ---- image attach: +IMAGE button, or paste an image straight into the input ----
+  var pendingImage = null;   // {media, data(base64), name}
+  var imgChip = document.getElementById('imgChip');
+  var imgChipName = document.getElementById('imgChipName');
+  var imgFile = document.getElementById('imgFile');
+
+  function clearImage() {
+    pendingImage = null;
+    imgChip.style.display = 'none';
+    imgFile.value = '';
+  }
+
+  function takeImage(blob, name) {
+    if (!blob || blob.type.indexOf('image/') !== 0) return;
+    if (blob.size > 3800000) {   // Anthropic caps images ~5 MB base64 — refuse early, clearly
+      imgChip.style.display = 'block';
+      imgChipName.textContent = 'image too large (' + Math.round(blob.size / 1e6) + ' MB) — downscale to under 3.8 MB';
+      pendingImage = null;
+      return;
+    }
+    var r = new FileReader();
+    r.onload = function () {
+      var dataUrl = String(r.result);
+      pendingImage = {
+        media: blob.type,
+        data: dataUrl.substring(dataUrl.indexOf(',') + 1),
+        name: name || ('pasted.' + blob.type.split('/')[1]),
+      };
+      imgChip.style.display = 'block';
+      imgChipName.textContent = '🖼 ' + pendingImage.name + ' attached — sends with your next message';
+      input.focus();
+    };
+    r.readAsDataURL(blob);
+  }
+
+  document.getElementById('pickImg').addEventListener('click', function () { imgFile.click(); });
+  imgFile.addEventListener('change', function () {
+    if (imgFile.files && imgFile.files[0]) takeImage(imgFile.files[0], imgFile.files[0].name);
+  });
+  document.getElementById('imgChipX').addEventListener('click', clearImage);
+  input.addEventListener('paste', function (e) {
+    var items = (e.clipboardData || {}).items || [];
+    for (var i = 0; i < items.length; i++) {
+      if (items[i].type && items[i].type.indexOf('image/') === 0) {
+        takeImage(items[i].getAsFile(), null);
+        e.preventDefault();
+        return;
+      }
+    }
+  });
 
   // ---- events from C# ----
   window.onBridge = function (evt) {

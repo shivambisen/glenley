@@ -328,6 +328,21 @@ namespace CarsonCore
                           ("diff", "string", "One or more SEARCH/REPLACE blocks against the region's current source."),
                           ("confirm", "boolean", "Must be true, and only after the user approved the shown diff.")),
                     "block_id", "diff", "confirm"),
+
+                Def("ingest_image_plan",
+                    "Interpret a floor-plan IMAGE and stage it as ingest candidates (Stage 23 pipeline): attaches " +
+                    "the image as an underlay at (base_x, base_y), vectorizes it with AI vision, calibrates the " +
+                    "scale, rescales the underlay to true millimetres and shows ghost candidates + a listing. " +
+                    "Uses the image the user most recently ATTACHED IN CHAT unless 'path' names a file. Scale is " +
+                    "MANDATORY: pass mm_per_px when the user gave a known distance (real mm of a span ÷ its pixel " +
+                    "length); otherwise the longest printed dimension read from the image is used; with neither, " +
+                    "the call fails — ask the user for a known distance. NOTHING is built: the user reviews with " +
+                    "CCINGESTREVIEW and builds with CCINGESTBUILD — always tell them that.",
+                    Props(("path", "string", "Optional image file path; omit to use the image attached in chat."),
+                          ("base_x", "number", "Underlay base point X (host mm); default 0."),
+                          ("base_y", "number", "Underlay base point Y (host mm); default 0."),
+                          ("mm_per_px", "number", "Millimetres per image pixel, when known. Omit to use a " +
+                                                  "printed dimension the vision pass read."))),
             };
         }
 
@@ -365,6 +380,11 @@ namespace CarsonCore
                 case "read_lsp_script": return ReadLspScript(a);
                 case "read_lsp_region": return ReadLspRegion(a);
                 case "apply_lsp_edit": return ApplyLspEdit(a);
+                case "ingest_image_plan":
+                    return ImageCommands.RunPipeline(
+                        a.ContainsKey("path") ? Str(a, "path") : AgentPalette.LastChatImagePath,
+                        new Point3d(Num(a, "base_x", 0), Num(a, "base_y", 0), 0),
+                        a.ContainsKey("mm_per_px") ? Num(a, "mm_per_px", 0) : (double?)null);
                 default:
                     return $"error: '{name}' is not a registered Carson tool — only the deterministic CC command " +
                            "tools may be called (no free drawing, no raw entities).";

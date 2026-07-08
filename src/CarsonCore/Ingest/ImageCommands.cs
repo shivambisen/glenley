@@ -128,6 +128,74 @@ namespace CarsonCore
                             "until you accept.");
         }
 
+        /// <summary>The whole image pipeline, non-interactive — the executor's ingest_image_plan
+        /// tool runs this on the image the user attached in chat. Scale is MANDATORY: an explicit
+        /// mm-per-pixel wins; else the longest printed dimension the vision pass read; else the
+        /// call fails with instructions (never guess a scale). Returns the candidate listing.</summary>
+        internal static string RunPipeline(string path, Point3d basePt, double? mmPerPxOverride)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path))
+                return "error: no image to ingest — the user must attach one in the chat (+IMAGE " +
+                       "or paste), or pass path to an image file";
+
+            ObjectId imgId = AttachImage(path, basePt, out double wPx, out double hPx);
+            if (imgId.IsNull)
+                return "error: the image could not be attached as an underlay (unsupported or " +
+                       "unreadable file)";
+            double s0 = 10000.0 / Math.Max(wPx, hPx);
+            SetImageScale(imgId, basePt, wPx, hPx, s0);
+
+            ImagePlan.PlanData data;
+            try { data = ImagePlan.Parse(CallVision(path)); }
+            catch (System.Exception ex)
+            {
+                return "error: vision read failed — nothing was interpreted; the underlay stays " +
+                       "attached. " + ex.Message;
+            }
+
+            double mmPerPx;
+            if (mmPerPxOverride is double given && given > 0)
+            {
+                mmPerPx = given;
+            }
+            else
+            {
+                ImagePlan.AiDim best = data.Dims
+                    .OrderByDescending(d => Math.Sqrt((d.X2 - d.X1) * (d.X2 - d.X1)
+                                                      + (d.Y2 - d.Y1) * (d.Y2 - d.Y1)))
+                    .FirstOrDefault(d => d.ValueMm > 0);
+                double span = best == null ? 0
+                    : Math.Sqrt((best.X2 - best.X1) * (best.X2 - best.X1)
+                                + (best.Y2 - best.Y1) * (best.Y2 - best.Y1));
+                if (best == null || span < 1)
+                    return "error: scale is mandatory and unknown — no printed dimension was " +
+                           "readable in the image. Ask the user for a known real distance and " +
+                           "pass mm_per_px (real mm of a span ÷ its pixel length), or have them " +
+                           "run CCFROMIMAGE and calibrate by picking two points.";
+                mmPerPx = best.ValueMm / span;
+            }
+
+            SetImageScale(imgId, basePt, wPx, hPx, mmPerPx);
+            Txn.Run((tr, db) => CalibrationStore.Save(tr, db,
+                new Calibration { Factor = 1.0, Method = $"image underlay ({mmPerPx:0.###} mm/px)",
+                                  At = DateTime.Now }));
+
+            var map = new ImagePlan.PxMap(basePt, mmPerPx, hPx);
+            CandidateModel m = IngestClassifier.Classify(ImagePlan.ToShapes(data, map),
+                new Calibration { Factor = 1.0, Method = "image" },
+                new IIngestRule[] { new SingleLineNetworkRule(ExtDefaultMm, IntDefaultMm),
+                                    new ImagePointsRule(data, map) });
+            m.SourceDesc = $"chat image '{Path.GetFileName(path)}' ({wPx:0}x{hPx:0} px @ " +
+                           $"{mmPerPx:0.###} mm/px)";
+            if (data.Dims.Count == 0)
+                m.Notes.Add("SCALE WARNING: no printed dimensions were read — the scale rests on " +
+                            "the given mm_per_px alone; measure a known span before building");
+            IngestSession.Current = m;
+            IngestOverlay.Show(m);
+            return m.Listing() + "\nGhosts overlay the underlay at true mm. NOTHING was built — " +
+                   "the user reviews with CCINGESTREVIEW and builds with CCINGESTBUILD.";
+        }
+
         // ---- calibration (mandatory) ----
 
         /// <summary>mm-per-pixel from two picked points + a typed real distance, or from the

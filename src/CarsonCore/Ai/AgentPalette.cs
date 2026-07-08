@@ -76,6 +76,12 @@ Working rules:
 - The user can attach real coordinates with the +POINT / +RECT / +SELECTION buttons — pasted
   text like '(3049,3185)', 'rectangle (x1,y1) to (x2,y2)' or 'selected N entity(ies): kind
   handle H @(x,y)' is authoritative; use those exact numbers/handles instead of re-deriving.
+- IMAGES: the user can attach an image (+IMAGE or paste). You SEE it — describe/answer freely.
+  If it is a floor plan they want BUILT, call ingest_image_plan (it vectorizes the attached
+  image, attaches it as an underlay and stages candidates; scale is MANDATORY — pass mm_per_px
+  when known, else it uses a printed dimension the vision pass read, else it fails and you must
+  ask the user for a known distance). NOTHING is built by that tool — the user reviews with
+  CCINGESTREVIEW and builds with CCINGESTBUILD; say so when you use it.
 - HATCHING: hatch_area with a point inside a ROOM fills the room's stored boundary (any floor,
   any zoom) and takes an optional color (e.g. yellow); for a non-room region pass explicit
   corners. 'Hatch all rooms' = one hatch_area call per room centre.
@@ -200,7 +206,8 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
                         PushStatus();
                         break;
                     case "chat":
-                        StartTurn(msg?["text"]?.GetValue<string>() ?? string.Empty);
+                        StartTurn(msg?["text"]?.GetValue<string>() ?? string.Empty,
+                                  msg?["image"] as JsonObject);
                         break;
                     case "apply":
                         ApplyPending();
@@ -228,9 +235,39 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
             }
         }
 
-        private static void StartTurn(string text)
+        /// <summary>The image most recently attached in chat, saved to a temp file so tools
+        /// (ingest_image_plan) can consume it — the model itself only SEES the pixels.</summary>
+        internal static string LastChatImagePath { get; private set; } = "";
+
+        private static void StartTurn(string text, JsonObject? image = null)
         {
             text = (text ?? string.Empty).Trim();
+
+            // An attached image becomes a vision content block; the model reads the pixels
+            // directly. It is also stashed as a file so ingest_image_plan can vectorize it.
+            JsonObject? imageBlock = null;
+            if (image?["data"]?.GetValue<string>() is { Length: > 0 } data)
+            {
+                string media = image["media"]?.GetValue<string>() is { Length: > 0 } m2 ? m2 : "image/png";
+                imageBlock = new JsonObject
+                {
+                    ["type"] = "image",
+                    ["source"] = new JsonObject
+                    { ["type"] = "base64", ["media_type"] = media, ["data"] = data },
+                };
+                try
+                {
+                    string ext = media.EndsWith("webp") ? ".webp" : media.EndsWith("gif") ? ".gif"
+                        : media.EndsWith("jpeg") ? ".jpg" : ".png";
+                    string path = Path.Combine(Path.GetTempPath(), "carson-chat-image" + ext);
+                    File.WriteAllBytes(path, Convert.FromBase64String(data));
+                    LastChatImagePath = path;
+                }
+                catch { /* the model still sees the image; only the ingest tool loses access */ }
+                if (text.Length == 0)
+                    text = "(the user attached this image — describe what you see and ask what " +
+                           "they want done with it)";
+            }
             if (text.Length == 0)
                 return;
             if (busy)
@@ -299,7 +336,13 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
             try { systemPrompt += ProjectRules.SystemBlock(); }
             catch { }
 
-            history.Add(new JsonObject { ["role"] = "user", ["content"] = text });
+            history.Add(new JsonObject
+            {
+                ["role"] = "user",
+                ["content"] = imageBlock == null
+                    ? (JsonNode)text
+                    : new JsonArray { imageBlock, new JsonObject { ["type"] = "text", ["text"] = text } },
+            });
             int userIdx = history.Count - 1;
 
             _ = Task.Run(async () =>
