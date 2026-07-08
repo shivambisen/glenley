@@ -80,6 +80,8 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCTRACETEST` | Draw the built-in **single-line 2BHK sample** (13 centerlines with 3 arced + 1 bare door gap, 4 true dimensions, 5 room labels) and trace it — the Stage-22 acceptance loop. |
 | `CCFROMIMAGE` | **Raster plan → CC via AI vision** (Stage 23): pick a photo/scan (png/jpg/webp/gif) → attached as an underlay → **mandatory calibration** (two picked points + a real distance, or the longest **AI-read printed dimension**) rescales the underlay to true millimetres → the vision LLM vectorizes walls/openings/columns/labels/dimensions in pixels → mapped to real mm and structured by the Stage-22 network rule — ghosts overlay the image so the fit is visible, printed dimensions are **verified against the calibrated spans** (scale sanity check), then the usual review → build. Nothing is built until you accept. |
 | `CCIMAGETEST` | Run the identical image pipeline on a **canned vision response** (two-room plan, thickness read off the image, an AI door confirming a bridged gap, one true printed dimension) — no API key, no photo. |
+| `CCADOPT` | **Adopt a non-Carson DWG as CC objects** (Stage 24): scan the active drawing (`All`/`Selection`) or a side-loaded `File` — double-line walls recover from parallel-line pairs at their **measured** widths, single lines via the Stage-22 path, columns/swings/blocks/labels via the shared classifier; collinear runs **merge into one wall** through junctions and across door gaps, EXT/INT comes from **loop adjacency**, enclosed loops become named rooms, dimensions verify the recovered geometry, source layers map to standards. Already-built objects are skipped — **re-running is idempotent**. Review/build via `CCINGESTREVIEW` / `CCINGESTBUILD`; unknown geometry is flagged, never dropped. |
+| `CCADOPTTEST` | Draw the built-in **vanilla 2BHK** (every wall as two plain face lines, swings, labels, true dims, a column square, a `MYSTERY-01` block) and adopt it — the Stage-24 acceptance loop. |
 | `CCFIND` / `CCFINDCLEAR` | **Target finder dry-run** (Stage 16B): a natural-language request → a `ResolvedIntent` with REAL counts + locations, **no changes made**. "add a column at every junction and corner of the ground floor" → loads `2bhk-L0.dwg`, runs the **wall-graph analysis** (corners / T-junctions / X-crossings / endpoints from the same centerline masters the healer unions) and reports "6 corners + 4 T-junctions = 10 candidate points", each carried in `targetPoints`, highlighted with **transient** markers (never in the DWG — `CCFINDCLEAR` erases). Rooms ("the kitchen on L1") and named objects resolve too; a singular "the staircase" matching several **asks which** (ranked active-floor first); a nonexistent target reports not-found. Prints the intent JSON (files, handles, points, proposed tool-call/lisp path, confidence) — the exact contract the executor stage consumes. The chat palette runs the same resolver on action-like messages and presents the dry-run. |
 
 ## Doors & windows (procedural types + swap)
@@ -588,6 +590,46 @@ real mm. Without a key/photo: `CCIMAGETEST` runs the same pipeline on the canned
 (5 walls, 2 named rooms, a confirmed door + a window, a column, a bed, `dimensions: 1/1 …
 match`). Headless: `.\eval\run-eval.ps1` → `HEADLESS EVAL: GREEN`.
 
+The chat palette can also take an image directly (**+IMAGE** button or paste): the model sees
+it, and `ingest_image_plan` runs this same pipeline on the attached image from natural language
+("import this plan") — scale still mandatory, nothing built until the user reviews.
+
+## Adopt an existing DWG (Stage 24)
+
+The last modality: a "dumb" DWG — arbitrary lines/blocks/hatches/text on arbitrary layers, drawn
+in vanilla CAD — reverse-engineered into CC smart objects so it becomes sectionable, furnishable
+and AI-editable. Same pipeline, no new principles: faithful reconstruction, everything reviewed,
+unrecognized content flagged and kept.
+
+- **Recovery is the shared classifier** (`CCADOPT`, All/Selection/File): double-line walls from
+  parallel-line pairs at a consistent offset (their **measured** width, name-independent),
+  single-line walls via the Stage-22 fallback, columns from filled squares/circles, doors from
+  swing arcs, windows/furniture from blocks by keyword, room names from labels — plus
+  `CCCALIBRATE` when the source units are unknown.
+- **Structure is a post-pass** (`Ingest/Adopt.cs` `AdoptPlanRule`, running AFTER the core rules
+  over the recovered centerlines, on the same `CenterlineNet` machinery Stage 22 uses):
+  collinear same-role/width runs **merge into one wall** through T-junctions and across opening
+  gaps (a door then hosts mid-wall, not at a stump end); EXT/INT is decided by **loop
+  adjacency** (outside↔room = exterior), beating any layer-name guess; enclosed loops become
+  rooms — upgrading the label-seeded candidates with a real half-width-inset boundary; a gap
+  that agrees with a swing-arc opening **confirms and recentres** it (the chord is dropped so
+  the build doesn't hinge-shift an already-centred door); dimensions verify the recovered
+  geometry; and the dry-run reports the **source-layer → LayerStandards map**.
+- **Idempotent re-runs** (`AdoptDedupe`): candidates matching already-built CC objects (walls by
+  centerline+width, openings/columns/furniture by position, rooms by containment) are rejected
+  with a note — adopting the same drawing twice builds nothing the second time, and the source
+  geometry is never deleted either way.
+- The refactor that pays twice: Stage 22's graph internals (split/snap, gap bridging, planar
+  faces, chains, loop inset, dimension verification) moved to `Ingest/CenterlineNet.cs`,
+  shared verbatim by the single-line reader and the adopter.
+
+Test: `CCADOPTTEST` → 9 merged walls (4 EXT @230 + 5 INT @115, measured), 4 doors (2 confirmed
+by swings), 5 rooms named from the labels, the column recovered, `MYSTERY-01` flagged
+unclassified, `dimensions: 4/4 … match`, a layer-map note → `CCINGESTREVIEW` → `CCINGESTBUILD`
+→ clean healed junctions. Run `CCADOPT` again: every candidate reports *already adopted —
+skipped* and the build plan is empty. Headless: `.\eval\run-eval.ps1` → `PASS 44/44` →
+`HEADLESS EVAL: GREEN`.
+
 ## Reactive walls
 
 The **centerline polyline is the editable master** (on the `CENTERLINE` layer, carrying
@@ -661,7 +703,10 @@ carson_2/
    │  ├─ SingleLine.cs         # Stage 22 — centerline network -> walls/rooms/openings + dim verify
    │  ├─ SingleLineCommands.cs # Stage 22 — CCTRACE / CCFROMSINGLELINE / CCTRACETEST
    │  ├─ ImagePlan.cs          # Stage 23 — vision JSON parse + px->mm map + AI point candidates
-   │  └─ ImageCommands.cs      # Stage 23 — CCFROMIMAGE (underlay + calibrate + vision) / CCIMAGETEST
+   │  ├─ ImageCommands.cs      # Stage 23 — CCFROMIMAGE (underlay + calibrate + vision) / CCIMAGETEST
+   │  ├─ CenterlineNet.cs      # Stage 22/24 — shared graph: split/snap, gap bridging, faces, chains
+   │  ├─ Adopt.cs              # Stage 24 — AdoptPlanRule (merge/re-role/rooms) + dedupe + sample
+   │  └─ AdoptCommands.cs      # Stage 24 — CCADOPT / CCADOPTTEST
    └─ Ai/                      # Stage 14 — the AI shell (ai-controller.md §1/§9)
       ├─ LlmAuth.cs            # provider toggle (subscription/API), OAuth token refresh
       ├─ LlmClient.cs          # streamed /v1/messages + prompt caching + token accounting
@@ -723,5 +768,6 @@ The compiled DLL lands in `src\CarsonCore\bin\x64\Release\CarsonCore.dll` and is
 
 ## Not yet implemented
 
-The last ingestion modality over the Stage-21 foundation: adopting an existing non-Carson DWG
-(arbitrary lines/blocks/layers) as CC smart objects (Stage 24).
+The stage maps in `ai-controller.md` (§1–§10, Stages 13–20) and `plan-ingestion.md` (Stages
+21–24) are complete. What a plan brings — CC-native drawing, a single-line sketch, a photo, or
+a vanilla DWG — Carson can now read, stage, confirm and build.

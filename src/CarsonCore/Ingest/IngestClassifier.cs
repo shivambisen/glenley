@@ -64,16 +64,20 @@ namespace CarsonCore
         };
 
         /// <summary>Classify source shapes into a candidate model. Modality rules (if any) run
-        /// first, then the shared core, then the AI-assist hook on whatever is left; the remainder
-        /// is kept in <see cref="CandidateModel.Unclassified"/>.</summary>
+        /// first, then the shared core, then <paramref name="postRules"/> (rules that ANALYZE the
+        /// core's candidates — the Stage-24 adopter derives rooms/roles from the recovered
+        /// walls), then the AI-assist hook on whatever is left; the remainder is kept in
+        /// <see cref="CandidateModel.Unclassified"/>.</summary>
         public static CandidateModel Classify(List<SourceShape> shapes, Calibration cal,
-                                              IEnumerable<IIngestRule> modalityRules = null)
+                                              IEnumerable<IIngestRule> modalityRules = null,
+                                              IEnumerable<IIngestRule> postRules = null)
         {
             var model = new CandidateModel { Cal = cal ?? new Calibration() };
             var ctx = new ClassifyContext { Shapes = shapes ?? new List<SourceShape>(), Model = model };
 
             foreach (IIngestRule rule in (modalityRules ?? Enumerable.Empty<IIngestRule>())
-                         .Concat(DefaultRules()))
+                         .Concat(DefaultRules())
+                         .Concat(postRules ?? Enumerable.Empty<IIngestRule>()))
             {
                 try { rule.Run(ctx); }
                 catch { /* one broken heuristic must not sink the run — its shapes stay unclassified */ }

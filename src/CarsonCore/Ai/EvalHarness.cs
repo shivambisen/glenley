@@ -49,16 +49,18 @@ namespace CarsonCore
             IngestPureCases(r);
             TracePureCases(r);
             ImagePureCases(r);
+            AdoptPureCases(r);
             bool synthetic = ModelCases(r);
             if (synthetic)
             {
-                IngestBuildCases(r);     // both build at far offsets in the same throwaway drawing
+                IngestBuildCases(r);     // all build at far offsets in the same throwaway drawing
                 TraceBuildCase(r);
+                AdoptBuildCase(r);
             }
             else
             {
                 r.Skip++;
-                r.Lines.Add("SKIP  ingest/trace build cases — need the synthetic (blank-drawing) model");
+                r.Lines.Add("SKIP  ingest/trace/adopt build cases — need the synthetic (blank-drawing) model");
             }
             return r;
         }
@@ -463,7 +465,54 @@ namespace CarsonCore
                                     new ImagePointsRule(data, map) });
         }
 
-        // ---- group 5: resolver evals against a synthetic model (blank drawing only) ----
+        // ---- group 5: the Stage-24 DWG adopter, pure part (the vanilla double-line 2BHK) ----
+
+        private static void AdoptPureCases(Result r)
+        {
+            Case(r, "adopt: double-line 2BHK -> merged walls at measured widths, EXT/INT by loops", () =>
+            {
+                CandidateModel m = AdoptCommands.Adopt(AdoptSample.Shapes(Point3d.Origin),
+                                                       new Calibration());
+                List<Candidate> walls = m.Items.Where(c => c.Kind == CandidateKind.Wall).ToList();
+                int ext = walls.Count(w => w.Role == "EXT-WALLS" && Math.Abs(w.Width - 230) < 5);
+                int inn = walls.Count(w => w.Role == "INT-WALLS" && Math.Abs(w.Width - 115) < 5);
+                return Expect(walls.Count == 9 && ext == 4 && inn == 5,
+                    $"walls={walls.Count} ext230={ext} int115={inn} " +
+                    $"[{string.Join(" | ", walls.Select(w => $"{w.Role}:{w.Width:0}"))}]");
+            });
+
+            Case(r, "adopt: rooms named from labels, doors at the face gaps, column recovered", () =>
+            {
+                CandidateModel m = AdoptCommands.Adopt(AdoptSample.Shapes(Point3d.Origin),
+                                                       new Calibration());
+                List<Candidate> rooms = m.Items.Where(c => c.Kind == CandidateKind.Room).ToList();
+                List<Candidate> doors = m.Items.Where(c => c.Kind == CandidateKind.Opening
+                                                           && c.Family == "door").ToList();
+                var wantNames = new[] { "LIVING", "KITCHEN", "BED ROOM", "MASTER BED", "TOILET" };
+                bool named = wantNames.All(nm =>
+                    rooms.Any(c => c.Name == nm && c.Path.Count >= 3));
+                string notes = string.Join(" ", m.Notes);
+                return Expect(rooms.Count == 5 && named && doors.Count == 4
+                              && m.Items.Count(c => c.Kind == CandidateKind.Column) == 1
+                              && notes.Contains("4/4") && notes.Contains("match")
+                              && notes.Contains("layer map") && notes.Contains("A-WALL"),
+                    $"rooms=[{string.Join(",", rooms.Select(c => c.Name))}] doors={doors.Count} " +
+                    $"notes='{Trunc(notes)}'");
+            });
+
+            Case(r, "adopt: the unknown block is flagged for review, never dropped", () =>
+            {
+                CandidateModel m = AdoptCommands.Adopt(AdoptSample.Shapes(Point3d.Origin),
+                                                       new Calibration());
+                return Expect(m.Unclassified.Count == 1
+                              && m.Unclassified[0].Text == "MYSTERY-01"
+                              && m.Listing().Contains("unclassified — review"),
+                    $"unclassified={m.Unclassified.Count} " +
+                    $"[{string.Join(",", m.Unclassified.Select(s => s.Text))}]");
+            });
+        }
+
+        // ---- group 6: resolver evals against a synthetic model (blank drawing only) ----
 
         private static bool ModelCases(Result r)
         {
@@ -552,7 +601,7 @@ namespace CarsonCore
             return true;
         }
 
-        // ---- group 6: the Stage-21 acceptance loop, headless — feed a hand-built candidate
+        // ---- group 7: the Stage-21 acceptance loop, headless — feed a hand-built candidate
         // model through accept -> build -> verify, at a far offset from the synthetic model ----
 
         private static void IngestBuildCases(Result r)
@@ -628,7 +677,7 @@ namespace CarsonCore
             });
         }
 
-        // ---- group 7: the Stage-22 acceptance — the single-line 2BHK, traced + built ----
+        // ---- group 8: the Stage-22 acceptance — the single-line 2BHK, traced + built ----
 
         private static void TraceBuildCase(Result r)
         {
@@ -677,6 +726,54 @@ namespace CarsonCore
                 });
                 return Expect(wallsOk && doorsOk && roomsOk && report.Contains("built and verified"),
                     $"walls={wallsOk} doors={doorsOk} rooms={roomsOk} report: {Trunc(report)}");
+            });
+        }
+
+        // ---- group 9: the Stage-24 acceptance — adopt the vanilla 2BHK, build, re-run ----
+
+        private static void AdoptBuildCase(Result r)
+        {
+            var basePt = new Point3d(60000, 0, 0);
+
+            Case(r, "adopt 2BHK: accept -> build -> CC walls/rooms/doors/column with clean junctions", () =>
+            {
+                CandidateModel m = AdoptCommands.Adopt(AdoptSample.Shapes(basePt), new Calibration());
+                Txn.Run((tr, db) => AdoptDedupe.Run(tr, db, m));   // nothing built yet — no dups
+                foreach (Candidate c in m.Items.Where(c => c.Status == CandidateStatus.Pending))
+                    c.Status = CandidateStatus.Accepted;
+                string report = IngestBuilder.Build(m, takeCheckpoint: false);
+
+                bool wallsOk = Txn.Run((tr, db) =>
+                    m.Items.Where(c => c.Kind == CandidateKind.Wall)
+                           .All(c => c.BuiltId != Guid.Empty
+                                     && WallBuilder.GetMaster(tr, db, c.BuiltId) != null));
+                bool roomsOk = Txn.Run((tr, db) =>
+                {
+                    List<RoomRecord> all = RoomStore.LoadAll(tr, db);
+                    return m.Items.Where(c => c.Kind == CandidateKind.Room)
+                                  .All(c => all.Any(x => x.Id == c.BuiltId && x.Name == c.Name));
+                });
+                bool doorsOk = m.Items.Where(c => c.Kind == CandidateKind.Opening)
+                                      .All(c => c.BuiltId != Guid.Empty);
+                bool colOk = m.Items.Where(c => c.Kind == CandidateKind.Column)
+                                    .All(c => c.BuiltId != Guid.Empty);
+                return Expect(wallsOk && roomsOk && doorsOk && colOk
+                              && report.Contains("built and verified")
+                              && report.Contains("unclassified"),   // the mystery block stays flagged
+                    $"walls={wallsOk} rooms={roomsOk} doors={doorsOk} col={colOk} " +
+                    $"report: {Trunc(report)}");
+            });
+
+            Case(r, "adopt 2BHK: re-running is idempotent (everything matches, nothing to build)", () =>
+            {
+                CandidateModel again = AdoptCommands.Adopt(AdoptSample.Shapes(basePt), new Calibration());
+                Txn.Run((tr, db) => AdoptDedupe.Run(tr, db, again));
+                foreach (Candidate c in again.Items.Where(c => c.Status == CandidateStatus.Pending))
+                    c.Status = CandidateStatus.Accepted;   // even bulk-accepting builds nothing new
+                List<Candidate> plan = IngestBuilder.Plan(again);
+                string notes = string.Join(" ", again.Notes);
+                return Expect(plan.Count == 0 && notes.Contains("idempotent"),
+                    $"plan={plan.Count} (should be 0) notes='{Trunc(notes)}'");
             });
         }
 
