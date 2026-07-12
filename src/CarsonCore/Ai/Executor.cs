@@ -69,7 +69,7 @@ namespace CarsonCore
 
             // GUARDRAIL — ambiguity: while the intent still has a clarifying question, mutating
             // tools are refused (the model is told to ask the user and wait for the next turn).
-            bool clarifyFirst = intent != null && intent.ClarifyingQuestion.Length > 0;
+            bool clarifyFirst = ClarifyGates(intent);
 
             int selfTests = 0;
             bool checkpointed = false;   // one restore point per turn, before its first mutation
@@ -100,6 +100,11 @@ namespace CarsonCore
                     break;
 
                 bool anyMutating = uses.Any(u => ToolRegistry.IsMutating(Name(u)));
+                // Staging tools mutate (an underlay may attach) but their SUCCESS often changes
+                // no drawing count (a re-run reuses the underlay) — exempt them from the
+                // "unchanged = unfulfilled" self-test, which cried wolf on a good re-staging.
+                bool selfTestable = uses.Any(u => ToolRegistry.IsMutating(Name(u))
+                                                  && !ToolRegistry.StagesOnly(Name(u)));
 
                 // 19e: checkpoint BEFORE the turn's first mutation — floor-file snapshots + host
                 // state, so the palette's RESTORE (or CCRESTORE) undoes this AI change as a unit.
@@ -166,7 +171,7 @@ namespace CarsonCore
                 if (anyMutating && !clarifyFirst)
                 {
                     string after = Metrics();
-                    if (after == before && selfTests < MaxSelfTestRounds)
+                    if (after == before && selfTestable && selfTests < MaxSelfTestRounds)
                     {
                         selfTests++;
                         onEvent(new JsonObject
@@ -199,6 +204,16 @@ namespace CarsonCore
 
             return turn;
         }
+
+        /// <summary>Whether the pre-resolved intent's clarifying question blocks mutating tools
+        /// this turn. Only an AMBIGUOUS ACTION gates — a QUERY that came back "not found" is an
+        /// ANSWER, not an ambiguity: the user's message merely mentioned an object type, and
+        /// vetoing every mutating tool over it locked whole turns out of add_door/add_window in
+        /// the field ("doors are located in the image" parsed as a door query → 0 doors → every
+        /// placement blocked).</summary>
+        internal static bool ClarifyGates(ResolvedIntent? intent)
+            => intent != null && intent.ClarifyingQuestion.Length > 0
+               && !string.Equals(intent.Action, "query", StringComparison.OrdinalIgnoreCase);
 
         private static string Name(JsonObject use) => use["name"]?.GetValue<string>() ?? "";
 
@@ -267,29 +282,37 @@ namespace CarsonCore
 
         /// <summary>Run one tool on the AutoCAD main thread, converting ANY exception into an
         /// "error: …" result instead of letting it kill the turn (old repo's SafeExecuteTool).
-        /// The agent reads the error and recovers; the user never sees a dead chat.</summary>
+        /// The agent reads the error and recovers; the user never sees a dead chat.
+        /// Tools flagged OffMainThread (a minutes-long remote step inside) run right here on the
+        /// executor's background thread — they hop to the main thread themselves for each
+        /// db-touching phase, so AutoCAD never freezes for the remote wait and the invoke's
+        /// completion timeout cannot fire mid-tool.</summary>
         private static string SafeExecute(string name, JsonObject input)
         {
             try
             {
-                return MainThread.Invoke(() =>
-                {
-                    try
-                    {
-                        return ToolRegistry.Execute(name, input);
-                    }
-                    catch (Exception ex)
-                    {
-                        Exception inner = ex.InnerException ?? ex;
-                        return $"error: the '{name}' tool crashed with {inner.GetType().Name}: {inner.Message} — " +
-                               "do not retry it unchanged; try different arguments or another tool, or tell the " +
-                               "user plainly what failed.";
-                    }
-                });
+                if (ToolRegistry.OffMainThread(name))
+                    return ExecuteGuarded(name, input);
+                return MainThread.Invoke(() => ExecuteGuarded(name, input));
             }
             catch (Exception ex)
             {
                 return "error: main-thread execution failed: " + ex.Message;
+            }
+        }
+
+        private static string ExecuteGuarded(string name, JsonObject input)
+        {
+            try
+            {
+                return ToolRegistry.Execute(name, input);
+            }
+            catch (Exception ex)
+            {
+                Exception inner = ex.InnerException ?? ex;
+                return $"error: the '{name}' tool crashed with {inner.GetType().Name}: {inner.Message} — " +
+                       "do not retry it unchanged; try different arguments or another tool, or tell the " +
+                       "user plainly what failed.";
             }
         }
 

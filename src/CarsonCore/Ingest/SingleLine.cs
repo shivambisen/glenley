@@ -94,10 +94,11 @@ namespace CarsonCore
                 if (poly.Count < 3)
                     continue;
 
+                List<SourceShape> inside = texts
+                    .Where(t => RoomGeometry.Contains(poly, t.Anchor)).ToList();
                 SourceShape label =
-                    texts.FirstOrDefault(t => RoomGeometry.Contains(poly, t.Anchor)
-                                              && RoomTextRule.Match(t.Text) != null)
-                    ?? texts.FirstOrDefault(t => RoomGeometry.Contains(poly, t.Anchor));
+                    inside.FirstOrDefault(t => RoomTextRule.Match(t.Text) != null)
+                    ?? inside.FirstOrDefault();
 
                 List<Point3d> inset = CenterlineNet.InsetLoop(poly, halfW, 1200.0 / f);
                 Candidate c = ctx.Model.Add(CandidateKind.Room);
@@ -108,6 +109,21 @@ namespace CarsonCore
                 c.Confidence = label != null ? 0.8 : 0.6;
                 c.Note = "enclosed centerline loop" +
                          (label != null ? $", named by the '{c.Name}' label" : ", unnamed");
+                if (inside.Count > 1)
+                {
+                    // Several room labels in ONE loop means the trace is missing the wall(s)
+                    // that separate them — the loop has swallowed its neighbours (field case:
+                    // the stair hall merged into a giant "Bed Room" that walled off the
+                    // circulation). Flag it loudly instead of silently naming by the first.
+                    string others = string.Join("', '", inside.Where(t => t != label)
+                        .Take(3).Select(t => (t.Text ?? "").Trim()));
+                    c.Confidence = Math.Min(c.Confidence, 0.5);
+                    c.Note += $" — HOLDS {inside.Count} LABELS ('{c.Name}' + '{others}'): a " +
+                              "dividing wall is probably missing from the trace; fix before building";
+                    ctx.Model.Notes.Add($"MERGED LOOP: room '{c.Name}' contains {inside.Count} " +
+                                        $"labels ('{c.Name}', '{others}') — a dividing wall is " +
+                                        "probably missing; review before building");
+                }
                 foreach (string src in face.EdgeIdx.Select(ei => net.Edges[ei].Src).Distinct())
                     c.SourceIds.Add(src);
                 if (label != null)
@@ -128,10 +144,14 @@ namespace CarsonCore
             // ---- bridged gaps → opening candidates (symbol nearby confirms the type) ----
             foreach (int be in bridges)
             {
-                Point3d a = net.Nodes[net.Edges[be].A], b = net.Nodes[net.Edges[be].B];
+                CenterlineNet.Edge bridge = net.Edges[be];
+                Point3d a = net.Nodes[bridge.A], b = net.Nodes[bridge.B];
+                string role = bridge.Chain >= 0 && bridge.Chain < chainCands.Count
+                    ? chainCands[bridge.Chain].Role
+                    : CenterlineNet.RoleOf(net, bridge);
                 CenterlineNet.GapOpening(ctx,
                     new Point3d((a.X + b.X) / 2, (a.Y + b.Y) / 2, 0),
-                    a.DistanceTo(b), net.Edges[be].Src);
+                    a.DistanceTo(b), bridge.Src, role);
             }
 
             // The fed lines ARE the plan — all consumed (each survives inside some candidate).

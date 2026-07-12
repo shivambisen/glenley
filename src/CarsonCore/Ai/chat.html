@@ -2,142 +2,292 @@
 <html>
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Carson AI</title>
 <style>
-  /* Monochrome, minimal — matches AutoCAD's dark palette chrome. */
+  /* Carson "Pixel" — IBM Plex Mono + Silkscreen, warm palette, hard edges, pixel drop-shadows.
+     Fonts load from Google Fonts when the WebView has network; otherwise the monospace fallback
+     carries the look (the aesthetic lives in the hard corners + pixel shadows, not the typeface). */
+  @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Silkscreen:wght@400;700&display=swap');
+
+  :root {
+    --bg:#1d1c1a; --panel:#1c1b19; --ink:#e8e5db; --muted:#9a9992; --faint:#6f6e66; --faint2:#56554e;
+    --border:#3a3833; --card-bg:#232220; --card-border:#403e39; --chip-bg:#26251f;
+    --accent:#9caf8e; --ok-border:#5c7c53; --reject:#e08a8a; --reject-border:#a05a5a; --err:#d99b9b;
+    --send-bg:#e8e5db; --send-ink:#1d1c1a; --send-off:#3a3833; --scroll:#4a4842;
+  }
+  body.light {
+    --bg:#f4f2ec; --panel:#ece9e2; --ink:#1d1c1a; --muted:#6b6a63; --faint:#9a9992; --faint2:#b4b2a7;
+    --border:#c9c7bf; --card-bg:#ffffff; --card-border:#d8d6d2; --chip-bg:#f6f5f1;
+    --accent:#5c7c53; --ok-border:#5c7c53; --reject:#a05a5a; --reject-border:#c98a8a; --err:#a05a5a;
+    --send-bg:#1d1c1a; --send-ink:#f4f2ec; --send-off:#d8d6d2; --scroll:#c9c7bf;
+  }
+
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body { height: 100%; }
   body {
-    background: #1b1b1b; color: #d4d4d4;
-    font: 13px/1.5 "Segoe UI", system-ui, sans-serif;
+    background: var(--bg); color: var(--ink);
+    font: 13.5px/1.5 "IBM Plex Mono", "SF Mono", Consolas, monospace;
     display: flex; flex-direction: column;
+    overflow-x: hidden;   /* a dockable palette is narrow — never let anything scroll sideways */
+    transition: background .2s, color .2s;
   }
+  .pixel { font-family: "Silkscreen", "IBM Plex Mono", Consolas, monospace; letter-spacing: 1px; }
+
+  @keyframes blink { 50% { opacity: 0; } }
+  @keyframes eyeblink { 0%,92%,100% { opacity: 1; } 96% { opacity: 0; } }
+  @keyframes hop { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-3px); } }
+  @keyframes drift { from { transform: translateY(0); } to { transform: translateY(-620px); } }
+
+  /* pixel-head brand mark (from the Carson bundle thumbnail) — themes with the palette */
+  .mk-head rect { fill: var(--ink); }
+  .mk-eye rect { fill: var(--bg); }
+
+  /* ---- header ---- */
   header {
-    display: flex; align-items: center; gap: 8px;
-    padding: 8px 10px; border-bottom: 1px solid #333;
-    -webkit-user-select: none; user-select: none;
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 12px 14px; border-bottom: 1px solid var(--border);
+    -webkit-user-select: none; user-select: none; flex-shrink: 0;
   }
-  header .brand { font-weight: 600; letter-spacing: 2px; color: #eee; }
-  header .model { color: #777; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
-  header button {
-    background: none; border: 1px solid #444; color: #aaa;
-    font: 11px "Consolas", monospace; padding: 2px 8px; cursor: pointer;
+  header .brand { display: flex; align-items: center; gap: 8px; }
+  header .brand .wordmark { font-size: 12px; color: var(--ink); }
+  header .model { flex: 1; min-width: 0; color: var(--faint); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* the control chips take their own right-aligned row, wrapping when the palette is narrow */
+  header .actions { flex: 1 1 100%; display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
+
+  .icon-btn {
+    width: 26px; height: 26px; border: 1px solid var(--card-border); background: none;
+    color: var(--muted); display: flex; align-items: center; justify-content: center;
+    cursor: pointer; padding: 0;
   }
-  header button:hover { border-color: #888; color: #eee; }
-  header button.on { border-color: #ccc; color: #fff; }
+  .icon-btn:hover { border-color: var(--ink); color: var(--ink); }
+  .chip {
+    background: var(--card-bg); border: 1px solid var(--card-border); color: var(--muted);
+    font: 400 8px/1 "Silkscreen", Consolas, monospace; letter-spacing: .6px;
+    padding: 6px 8px; cursor: pointer;
+  }
+  .chip:hover { border-color: var(--ink); color: var(--ink); box-shadow: 2px 2px 0 var(--border); }
+  .chip.on { border-color: var(--ink); color: var(--ink); }
+
+  /* Developer-only chrome (provider/log/restore/clear chips, token badges): hidden for the
+     drafting user, shown by the DEV toggle. The session-cost / context readouts are gone from
+     the footer entirely (the LOG panel still records everything). */
+  body:not(.dev) .devonly { display: none !important; }
+  #session, #ctx { display: none; }
+
+  body.light .icon-sun, .icon-moon { display: inline-flex; }
+  body.light .icon-moon, .icon-sun { display: none; }
+
+  /* ---- warning + verify log ---- */
   #warn {
-    display: none; padding: 6px 10px; border-bottom: 1px solid #333;
-    color: #999; font-size: 11px; white-space: pre-wrap;
+    display: none; padding: 8px 14px; border-bottom: 1px solid var(--border);
+    color: var(--reject); font-size: 11px; white-space: pre-wrap; background: var(--panel);
   }
   #vlog {
-    display: none; max-height: 38%; overflow-y: auto;
-    border-bottom: 1px solid #333; background: #161616;
-    font: 10px/1.6 "Consolas", monospace; color: #8a8a8a;
-    padding: 6px 10px; white-space: pre-wrap; word-wrap: break-word;
+    display: none; max-height: 34%; overflow-y: auto;
+    border-bottom: 1px solid var(--border); background: var(--panel);
+    font: 11px/1.7 "IBM Plex Mono", Consolas, monospace; color: var(--muted);
+    padding: 8px 14px; white-space: pre-wrap; word-wrap: break-word;
   }
-  #vlog .bad { color: #b98; }
-  #vlog .note { color: #9a8; }
-  .msg.note .bubble {
-    border-left: 2px solid #575; padding-left: 8px;
-    color: #9a8; white-space: pre-wrap; font-size: 11px;
-  }
-  #log { flex: 1; overflow-y: auto; padding: 10px; }
-  .msg { margin-bottom: 12px; max-width: 100%; }
-  .msg.user { text-align: right; }
+  #vlog .bad { color: var(--reject); }
+  #vlog .note { color: var(--accent); }
+
+  /* ---- message log ---- */
+  #log { flex: 1; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; }
+  .msg { margin-bottom: 16px; max-width: 100%; }
+  .msg.user { display: flex; justify-content: flex-end; }
   .msg.user .bubble {
-    display: inline-block; text-align: left;
-    border: 1px solid #3c3c3c; background: #242424;
-    padding: 6px 10px; max-width: 92%;
-    white-space: pre-wrap; word-wrap: break-word;
+    text-align: left; border: 1px solid var(--card-border); background: var(--chip-bg);
+    box-shadow: 3px 3px 0 var(--border); padding: 10px 14px; max-width: 84%;
+    font-size: 14px; line-height: 1.45; white-space: pre-wrap; word-wrap: break-word;
   }
-  .msg.ai .bubble { white-space: pre-wrap; word-wrap: break-word; color: #d4d4d4; }
+  .msg.ai .bubble {
+    white-space: pre-wrap; word-wrap: break-word; color: var(--ink);
+    font-size: 14px; line-height: 1.55;
+  }
   .msg.err .bubble {
-    border-left: 2px solid #777; padding-left: 8px;
-    color: #999; white-space: pre-wrap; font-size: 12px;
+    border-left: 2px solid var(--reject-border); padding-left: 9px;
+    color: var(--err); white-space: pre-wrap; font-size: 12.5px;
   }
-  .badges { margin-top: 4px; font: 10px "Consolas", monospace; color: #666; }
-  .badges span { border: 1px solid #333; padding: 0 5px; margin-right: 4px; }
-  .badges span.hit { border-color: #666; color: #aaa; }
-  .msg.tool { margin-bottom: 6px; }
+  .msg.note .bubble {
+    border-left: 2px solid var(--ok-border); padding-left: 9px;
+    color: var(--accent); white-space: pre-wrap; font-size: 12.5px;
+  }
+  .badges { margin-top: 8px; display: flex; gap: 6px; flex-wrap: wrap; }
+  .badges span {
+    border: 1px solid var(--card-border); color: var(--faint);
+    font: 10px "IBM Plex Mono", Consolas, monospace; padding: 2px 7px;
+  }
+  .badges span.hit { border-color: var(--accent); color: var(--accent); }
+  .msg.tool { margin-bottom: 8px; }
   .toolchip {
-    display: inline-block; font: 10px "Consolas", monospace; color: #8a8a8a;
-    border: 1px solid #333; border-left: 2px solid #4a6; padding: 2px 8px;
-    max-width: 96%; white-space: pre-wrap; word-wrap: break-word;
+    display: inline-block; font: 11px "IBM Plex Mono", Consolas, monospace; color: var(--accent);
+    background: var(--panel); border: 1px solid var(--border); border-left: 2px solid var(--accent);
+    padding: 5px 10px; max-width: 96%; white-space: pre-wrap; word-wrap: break-word;
   }
-  .toolchip.bad { border-left-color: #a55; color: #b98; }
-  .cursor::after { content: "▌"; animation: blink 1s step-start infinite; color: #888; }
-  @keyframes blink { 50% { opacity: 0; } }
+  .toolchip.bad { border-left-color: var(--reject-border); color: var(--reject); }
+  .cursor::after { content: "▌"; animation: blink 1s step-start infinite; color: var(--faint); }
+
+  /* ---- empty state ---- */
+  #empty {
+    flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 22px; text-align: center; position: relative; overflow: hidden;
+  }
+  #empty .field { position: absolute; inset: 0; pointer-events: none; color: var(--ink); }
+  #empty .px {
+    position: absolute; bottom: -30px; background: currentColor;
+    animation: drift linear infinite; image-rendering: pixelated;
+  }
+  #empty .headline { font-size: 18px; font-weight: 700; color: var(--ink); position: relative; }
+  #empty .sugs { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; max-width: 320px; position: relative; }
+  #empty .sug {
+    background: var(--chip-bg); border: 1px solid var(--card-border); box-shadow: 3px 3px 0 var(--border);
+    padding: 11px 14px; font-size: 13px; color: var(--ink); cursor: pointer; text-align: left;
+    font-family: "IBM Plex Mono", Consolas, monospace;
+  }
+  #empty .sug:hover { border-color: var(--ink); }
+
+  /* ---- thinking mascot ---- */
+  #thinking {
+    display: none; align-items: center; gap: 10px; padding: 6px 18px 10px; flex-shrink: 0;
+  }
+  #thinking .cat { animation: hop 1.15s ease-in-out infinite; }
+  #thinking .cat .mk-eye { animation: eyeblink 2.6s step-end infinite; }
+  #thinking .label { font-size: 12px; color: var(--muted); }
+
+  /* ---- plan / apply-reject ---- */
   #plan {
     display: none; align-items: center; gap: 8px;
-    padding: 8px 10px; border-top: 1px solid #333; background: #202020;
+    padding: 10px 16px; border-top: 1px solid var(--border); background: var(--panel); flex-shrink: 0;
   }
-  #plan .lbl {
-    flex: 1; color: #aaa; font-size: 11px;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
+  /* min-width:0 lets a nowrap+ellipsis flex item shrink below its text — without it the label's
+     min-content forces the whole palette wider than a narrow dock (everything then clips). */
+  #plan .lbl { flex: 1; min-width: 0; color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #plan button {
-    background: none; font: 11px "Consolas", monospace; padding: 3px 12px; cursor: pointer;
+    background: var(--card-bg); font: 400 9px/1 "Silkscreen", Consolas, monospace; letter-spacing: .5px;
+    padding: 7px 13px; cursor: pointer;
   }
-  #plan #applyBtn { border: 1px solid #4a6; color: #9c8; }
-  #plan #applyBtn:hover { border-color: #6c8; color: #cfa; }
-  #plan #rejectBtn { border: 1px solid #a55; color: #b98; }
-  #plan #rejectBtn:hover { border-color: #c77; color: #dba; }
-  footer { border-top: 1px solid #333; padding: 8px 10px; }
-  .picks { display: flex; gap: 6px; margin-bottom: 6px; }
-  .picks button {
-    background: none; border: 1px solid #444; color: #9a9a9a;
-    font: 10px "Consolas", monospace; padding: 2px 8px; cursor: pointer;
+  #plan #applyBtn { border: 1px solid var(--ok-border); color: var(--accent); }
+  #plan #applyBtn:hover { box-shadow: 2px 2px 0 var(--border); }
+  #plan #rejectBtn { border: 1px solid var(--reject-border); color: var(--reject); }
+  #plan #rejectBtn:hover { box-shadow: 2px 2px 0 var(--border); }
+
+  /* ---- composer ---- */
+  footer { padding: 12px 16px 14px; flex-shrink: 0; }
+  .composer {
+    background: var(--card-bg); border: 1px solid var(--card-border); box-shadow: 4px 4px 0 var(--border);
+    padding: 11px 13px 9px; display: flex; flex-direction: column; gap: 8px;
   }
-  .picks button:hover { border-color: #888; color: #eee; }
-  .picks .tip { color: #555; font-size: 10px; align-self: center; }
+  #imgChip {
+    display: none; align-items: center; gap: 8px; align-self: flex-start; max-width: 100%;
+    background: var(--panel); border: 1px solid var(--card-border); padding: 6px 8px; font-size: 11px; color: var(--accent);
+  }
+  #imgChipX { background: none; border: none; color: var(--faint2); font-size: 16px; line-height: 1; cursor: pointer; padding: 0 2px; }
+  #imgChipX:hover { color: var(--reject); }
   #input {
-    width: 100%; background: #232323; color: #ddd;
-    border: 1px solid #3c3c3c; resize: none; outline: none;
-    font: 13px/1.4 "Segoe UI", system-ui, sans-serif;
-    padding: 6px 8px; min-height: 54px; max-height: 160px;
+    width: 100%; border: none; outline: none; resize: none; background: transparent;
+    font: 13.5px/1.5 "IBM Plex Mono", Consolas, monospace; color: var(--ink);
+    min-height: 22px; max-height: 120px;
   }
-  #input:focus { border-color: #666; }
+  #input::placeholder { color: var(--faint); }
   #input:disabled { opacity: .5; }
-  footer .hint { color: #555; font-size: 10px; margin-top: 4px;
-    display: flex; justify-content: space-between; }
-  ::-webkit-scrollbar { width: 8px; }
-  ::-webkit-scrollbar-thumb { background: #3a3a3a; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .picks { display: flex; gap: 6px; flex-wrap: wrap; }
+  .pick {
+    width: 28px; height: 28px; border: 1px solid var(--card-border); background: none;
+    color: var(--muted); display: flex; align-items: center; justify-content: center; cursor: pointer; padding: 0;
+  }
+  .pick:hover { border-color: var(--ink); color: var(--ink); }
+  #sendBtn {
+    width: 32px; height: 32px; border: none; background: var(--send-bg);
+    display: flex; align-items: center; justify-content: center; cursor: pointer; flex-shrink: 0;
+  }
+  #sendBtn:disabled { background: var(--send-off); cursor: default; }
+  #sendBtn svg path { stroke: var(--send-ink); }
+  #sendBtn:disabled svg path { stroke: var(--faint); }
+  .hint { display: flex; justify-content: space-between; gap: 6px; margin-top: 8px; padding: 0 3px; flex-wrap: wrap; }
+  .hint span { font-size: 10.5px; color: var(--faint); }
+  .hint .disclaim { flex: 1; text-align: center; }
+
+  .carson-scroll::-webkit-scrollbar, #log::-webkit-scrollbar { width: 7px; }
+  .carson-scroll::-webkit-scrollbar-thumb, #log::-webkit-scrollbar-thumb { background: var(--scroll); }
   ::-webkit-scrollbar-track { background: transparent; }
 </style>
 </head>
 <body>
   <header>
-    <span class="brand">CARSON</span>
+    <span class="brand">
+      <svg class="mark" width="22" height="22" viewBox="0 0 120 120" aria-hidden="true">
+        <g class="mk-head"><rect x="34" y="30" width="8" height="8"/><rect x="78" y="30" width="8" height="8"/><rect x="34" y="38" width="52" height="8"/><rect x="26" y="46" width="68" height="24"/><rect x="34" y="70" width="52" height="8"/></g>
+        <g class="mk-eye"><rect x="38" y="52" width="10" height="10"/><rect x="72" y="52" width="10" height="10"/></g>
+      </svg>
+      <span class="wordmark pixel">CARSON</span>
+    </span>
     <span class="model" id="model"></span>
-    <button id="prov" title="Toggle provider: Claude subscription / billed API key">SUB</button>
-    <button id="vlogBtn" title="Command / verify log for this session">LOG</button>
-    <button id="restoreBtn" title="Restore the checkpoint taken before the last AI change">RESTORE</button>
-    <button id="reset" title="Clear the conversation">CLEAR</button>
+    <span class="actions">
+      <button class="icon-btn" id="theme" title="Toggle light / dark">
+        <svg class="icon-moon" width="13" height="13" viewBox="0 0 24 24" fill="none"><path d="M21 12.5A8.5 8.5 0 1 1 11.5 3 7 7 0 0 0 21 12.5z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"></path></svg>
+        <svg class="icon-sun" width="13" height="13" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="4.5" stroke="currentColor" stroke-width="1.6"></circle><path d="M12 2v2.5M12 19.5V22M4.2 4.2l1.8 1.8M18 18l1.8 1.8M2 12h2.5M19.5 12H22M4.2 19.8 6 18M18 6l1.8-1.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"></path></svg>
+      </button>
+      <button class="chip devonly" id="prov" title="Toggle provider: Claude subscription / billed API key">SUB</button>
+      <button class="chip devonly" id="vlogBtn" title="Command / verify log for this session">LOG</button>
+      <button class="chip devonly" id="restoreBtn" title="Restore the checkpoint taken before the last AI change">RESTORE</button>
+      <button class="chip devonly" id="reset" title="Clear the conversation">CLEAR</button>
+      <button class="chip" id="devBtn" title="Show developer controls (provider, log, restore, clear, token badges)">DEV</button>
+    </span>
   </header>
+
   <div id="warn"></div>
-  <div id="vlog"></div>
-  <div id="log"></div>
+  <div id="vlog" class="carson-scroll"></div>
+
+  <div id="log" class="carson-scroll">
+    <div id="empty">
+      <div class="field" id="pxfield"></div>
+      <div class="headline pixel">What can I help with?</div>
+      <div class="sugs">
+        <button class="sug" data-q="What layers are in this drawing?">What layers are in this drawing?</button>
+        <button class="sug" data-q="Run an audit for errors">Run an audit for errors</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="thinking">
+    <svg class="mark cat" width="26" height="26" viewBox="0 0 120 120" aria-hidden="true">
+      <g class="mk-head"><rect x="34" y="30" width="8" height="8"/><rect x="78" y="30" width="8" height="8"/><rect x="34" y="38" width="52" height="8"/><rect x="26" y="46" width="68" height="24"/><rect x="34" y="70" width="52" height="8"/></g>
+      <g class="mk-eye"><rect x="38" y="52" width="10" height="10"/><rect x="72" y="52" width="10" height="10"/></g>
+    </svg>
+    <span class="label" id="thinkingLabel">thinking…</span>
+  </div>
+
   <div id="plan">
     <span class="lbl" id="planLabel"></span>
     <button id="applyBtn" title="Run the previewed change">APPLY</button>
     <button id="rejectBtn" title="Discard — nothing is drawn or changed">REJECT</button>
   </div>
+
   <footer>
-    <div class="picks">
-      <button id="pickPt" title="Pick a point in the drawing — its coordinates are inserted here">+POINT</button>
-      <button id="pickRect" title="Drag a rectangle in the drawing — its corners are inserted here">+RECT</button>
-      <button id="pickSel" title="Attach the current selection (kind, handle, centre of each entity)">+SELECTION</button>
-      <button id="pickImg" title="Attach an image (a floor-plan photo/scan — or just paste one into the input)">+IMAGE</button>
-      <span class="tip">attach coordinates or an image</span>
+    <div class="composer">
+      <div id="imgChip">
+        <span id="imgChipName"></span>
+        <button id="imgChipX" title="Remove the attached image">×</button>
+      </div>
+      <input type="file" id="imgFile" accept=".png,.jpg,.jpeg,.webp,.gif" style="display:none">
+      <textarea id="input" placeholder="Ask about the drawing…  (Enter to send, Shift+Enter for a new line)"></textarea>
+      <div class="row">
+        <div class="picks">
+          <button class="pick" id="pickImg" title="Attach an image (a floor-plan photo/scan — or just paste one into the input)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none"><rect x="3" y="4" width="18" height="16" rx="2.5" stroke="currentColor" stroke-width="1.5"></rect><circle cx="8.5" cy="9.5" r="1.6" stroke="currentColor" stroke-width="1.3"></circle><path d="M4 17l5-4 4 3 3-2.5 4 3.5" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"></path></svg></button>
+          <button class="pick" id="pickPt" title="Pick a point in the drawing — its coordinates are inserted here"><svg width="14" height="14" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="3.2" stroke="currentColor" stroke-width="1.5"></circle><path d="M12 3v4M12 17v4M3 12h4M17 12h4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"></path></svg></button>
+          <button class="pick" id="pickRect" title="Drag a rectangle in the drawing — its corners are inserted here"><svg width="14" height="14" viewBox="0 0 24 24" fill="none"><rect x="4" y="6" width="16" height="12" rx="1.5" stroke="currentColor" stroke-width="1.5" stroke-dasharray="3 2.5"></rect></svg></button>
+          <button class="pick" id="pickSel" title="Attach the current selection (kind, handle, centre of each entity)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M6 4l12 8-5 1.2 2.6 5.2-2 1-2.6-5.3L7 18V4z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"></path></svg></button>
+        </div>
+        <button id="sendBtn" title="Send (Enter)"><svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M12 19V5M12 5l-6 6M12 5l6 6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path></svg></button>
+      </div>
     </div>
-    <input type="file" id="imgFile" accept=".png,.jpg,.jpeg,.webp,.gif" style="display:none">
-    <div id="imgChip" style="display:none; margin-bottom:6px; font-size:11px; color:#9c9;">
-      <span id="imgChipName"></span>
-      <button id="imgChipX" title="Remove the attached image"
-              style="margin-left:6px; background:none; border:1px solid #555; color:#c99; cursor:pointer;">×</button>
+    <div class="hint">
+      <span id="session"></span>
+      <span class="disclaim">AI can make mistakes. Please double-check responses.</span>
+      <span id="ctx"></span>
     </div>
-    <textarea id="input" placeholder="Ask about the drawing…  (Enter to send, Shift+Enter for a new line)"></textarea>
-    <div class="hint"><span id="session"></span><span id="ctx"></span></div>
   </footer>
 
 <script>
@@ -158,6 +308,15 @@
   var vlogEl = document.getElementById('vlog');
   var vlogBtn = document.getElementById('vlogBtn');
   var restoreBtn = document.getElementById('restoreBtn');
+  var themeBtn = document.getElementById('theme');
+  var devBtn = document.getElementById('devBtn');
+  devBtn.addEventListener('click', function () {
+    var on = document.body.classList.toggle('dev');
+    devBtn.classList.toggle('on', on);
+  });
+  var sendBtn = document.getElementById('sendBtn');
+  var emptyEl = document.getElementById('empty');
+  var thinkingEl = document.getElementById('thinking');
 
   var provider = 'subscription';
   var busy = false;
@@ -177,17 +336,25 @@
 
   function scroll() { log.scrollTop = log.scrollHeight; }
 
+  // The empty state hides the moment any message exists; it returns on reset.
+  function refreshEmpty() { emptyEl.style.display = log.querySelector('.msg') ? 'none' : 'flex'; }
+
+  function showThinking() { thinkingEl.style.display = busy ? 'flex' : 'none'; }
+  function hideThinking() { thinkingEl.style.display = 'none'; }
+
   function addUser(text) {
     var m = el('div', 'msg user', log);
     el('div', 'bubble', m).textContent = text;
+    refreshEmpty();
     scroll();
   }
 
   function beginAssistant() {
     var m = el('div', 'msg ai', log);
-    var b = el('div', 'bubble cursor', m);
+    var b = el('div', 'bubble', m);   // cursor is added once text starts streaming
     current = { root: m, bubble: b, text: '' };
     usage = null;
+    refreshEmpty();
     scroll();
   }
 
@@ -195,7 +362,7 @@
     if (!current) return;
     current.bubble.classList.remove('cursor');
     if (usage) {
-      var bd = el('div', 'badges', current.root);
+      var bd = el('div', 'badges devonly', current.root);
       var cacheCls = usage.cache === 'HIT' ? 'hit' : '';
       bd.innerHTML =
         '<span class="' + cacheCls + '">cache ' + (usage.cache || 'MISS').toLowerCase() + '</span>' +
@@ -212,6 +379,7 @@
     var m = el('div', 'msg err', log);
     el('div', 'bubble', m).textContent = text;
     setBusy(false);
+    refreshEmpty();
     scroll();
   }
 
@@ -223,7 +391,8 @@
   function setBusy(b) {
     busy = b;
     input.disabled = b;
-    if (!b) input.focus();
+    sendBtn.disabled = b;
+    if (!b) { hideThinking(); input.focus(); }
   }
 
   function hidePlan() { planEl.style.display = 'none'; planLabel.textContent = ''; }
@@ -244,6 +413,7 @@
   function addNote(text) {
     var m = el('div', 'msg note', log);
     el('div', 'bubble', m).textContent = text;
+    refreshEmpty();
     scroll();
   }
 
@@ -255,6 +425,7 @@
     addUser((pendingImage ? '🖼 ' + pendingImage.name + '\n' : '') + text);
     beginAssistant();
     setBusy(true);
+    showThinking();
     var msg = { type: 'chat', text: text };
     if (pendingImage) {
       msg.image = { media: pendingImage.media, data: pendingImage.data, name: pendingImage.name };
@@ -278,7 +449,7 @@
   function takeImage(blob, name) {
     if (!blob || blob.type.indexOf('image/') !== 0) return;
     if (blob.size > 3800000) {   // Anthropic caps images ~5 MB base64 — refuse early, clearly
-      imgChip.style.display = 'block';
+      imgChip.style.display = 'flex';
       imgChipName.textContent = 'image too large (' + Math.round(blob.size / 1e6) + ' MB) — downscale to under 3.8 MB';
       pendingImage = null;
       return;
@@ -291,7 +462,7 @@
         data: dataUrl.substring(dataUrl.indexOf(',') + 1),
         name: name || ('pasted.' + blob.type.split('/')[1]),
       };
-      imgChip.style.display = 'block';
+      imgChip.style.display = 'flex';
       imgChipName.textContent = '🖼 ' + pendingImage.name + ' attached — sends with your next message';
       input.focus();
     };
@@ -330,9 +501,11 @@
         }
         break;
       case 'text':
+        hideThinking();
         if (!current) beginAssistant();
         current.text += evt.content;
         current.bubble.textContent = current.text;
+        current.bubble.classList.add('cursor');
         scroll();
         break;
       case 'tool':
@@ -347,6 +520,8 @@
         var tc = el('div', 'toolchip' + (evt.ok ? '' : ' bad'), tm);
         tc.textContent = (evt.ok ? '✓ ' : '✗ ') + evt.name + (evt.summary ? ' — ' + evt.summary : '');
         logLine(evt.ok ? '' : 'bad', (evt.ok ? '✓ ' : '✗ ') + evt.name + (evt.summary ? ' — ' + evt.summary : ''));
+        refreshEmpty();
+        showThinking();   // the executor keeps working toward its next step
         scroll();
         break;
       case 'note':
@@ -360,11 +535,13 @@
         if (evt.context_pct != null) ctxEl.textContent = 'context ' + evt.context_pct.toFixed(1) + '%';
         break;
       case 'done':
+        hideThinking();
         finishAssistant();
         setBusy(false);
         break;
       case 'plan':
         // 19d: the turn ended in a proposal — offer Apply/Reject.
+        hideThinking();
         planLabel.textContent = evt.label || 'proposed change';
         planEl.style.display = 'flex';
         scroll();
@@ -378,13 +555,17 @@
         input.focus();
         break;
       case 'error':
+        hideThinking();
         addError(evt.error || 'error');
         logLine('bad', '✗ ' + (evt.error || 'error'));
         break;
       case 'reset_done':
         log.innerHTML = '';
+        log.appendChild(emptyEl);   // keep the empty state node for reuse
+        refreshEmpty();
         sessionEl.textContent = '';
         ctxEl.textContent = '';
+        hideThinking();
         hidePlan();
         break;
     }
@@ -394,16 +575,19 @@
   input.addEventListener('keydown', function (e) {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
   });
+  sendBtn.addEventListener('click', send);
   provBtn.addEventListener('click', function () {
     post({ type: 'provider', value: provider === 'api' ? 'subscription' : 'api' });
   });
   resetBtn.addEventListener('click', function () { post({ type: 'reset' }); });
+  themeBtn.addEventListener('click', function () { document.body.classList.toggle('light'); });
   applyBtn.addEventListener('click', function () {
     if (busy) return;
     hidePlan();
     addUser('▶ apply');
     beginAssistant();
     setBusy(true);
+    showThinking();
     post({ type: 'apply' });
   });
   rejectBtn.addEventListener('click', function () {
@@ -424,6 +608,35 @@
   document.getElementById('pickRect').addEventListener('click', function () { post({ type: 'pickrect' }); });
   document.getElementById('pickSel').addEventListener('click', function () { post({ type: 'picksel' }); });
 
+  // suggestion chips fill the box and send straight away
+  var sugs = document.querySelectorAll('#empty .sug');
+  for (var i = 0; i < sugs.length; i++) {
+    sugs[i].addEventListener('click', function () {
+      if (busy) return;
+      input.value = this.getAttribute('data-q') || '';
+      send();
+    });
+  }
+
+  // floating pixel particles behind the empty state (pure decoration)
+  (function seedPixels() {
+    var field = document.getElementById('pxfield');
+    var specs = [
+      [8, 8, 0.10, 13, -2], [19, 5, 0.07, 17, -9], [31, 10, 0.06, 21, -5],
+      [43, 6, 0.11, 15, -12], [55, 8, 0.08, 19, -7], [66, 4, 0.12, 12, -3],
+      [76, 9, 0.06, 23, -15], [87, 6, 0.10, 16, -10], [50, 12, 0.05, 26, -18]
+    ];
+    for (var j = 0; j < specs.length; j++) {
+      var s = specs[j];
+      var d = document.createElement('div');
+      d.className = 'px';
+      d.style.cssText = 'left:' + s[0] + '%;width:' + s[1] + 'px;height:' + s[1] +
+        'px;opacity:' + s[2] + ';animation-duration:' + s[3] + 's;animation-delay:' + s[4] + 's;';
+      field.appendChild(d);
+    }
+  })();
+
+  refreshEmpty();
   post({ type: 'ready' });
   input.focus();
 })();

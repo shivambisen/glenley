@@ -23,7 +23,9 @@ namespace CarsonCore
     /// executor works on the project structure transparently.
     ///
     /// Execution context: <see cref="Executor"/> calls <see cref="Execute"/> on the AutoCAD main
-    /// thread (MainThread.Invoke) and converts any exception into an "error: …" result.
+    /// thread (MainThread.Invoke) and converts any exception into an "error: …" result — except
+    /// tools flagged <see cref="OffMainThread"/>, which run on the executor's background thread
+    /// and hop to the main thread themselves per db phase (their remote step takes minutes).
     /// </summary>
     internal static class ToolRegistry
     {
@@ -32,9 +34,36 @@ namespace CarsonCore
         private static readonly HashSet<string> NonMutating = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "read_drawing", "resolve_target", "update_views", "read_lsp_script", "read_lsp_region",
+            // Session-only: they edit the STAGED candidate model + its ghost overlay, never the
+            // drawing database — only ingest_build materializes anything.
+            "ingest_review", "ingest_stage",
         };
 
         internal static bool IsMutating(string name) => !NonMutating.Contains(name);
+
+        /// <summary>Mutating tools whose SUCCESS legitimately may change nothing countable in the
+        /// drawing: they stage candidates for review (a re-run even reuses its underlay). The
+        /// executor's self-test ("drawing unchanged = request unfulfilled") would cry wolf on
+        /// them — in the field it flagged a perfectly good re-staging pass as a failure.</summary>
+        private static readonly HashSet<string> StagingTools = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "ingest_image_plan",
+        };
+
+        internal static bool StagesOnly(string name) => StagingTools.Contains(name);
+
+        /// <summary>Tools with a LONG REMOTE step (an LLM call measured in minutes) that manage
+        /// their own main-thread hops for the db-touching phases. The executor runs these on its
+        /// background thread instead of inside one blanket MainThread.Invoke — a minutes-long job
+        /// on the main thread freezes AutoCAD, exceeds the invoke's completion wait, and the
+        /// abandoned job then starves every later invoke (field failure: three ingest_image_plan
+        /// calls in a row died with "MainThread.Invoke timed out").</summary>
+        private static readonly HashSet<string> OffMain = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "ingest_image_plan",
+        };
+
+        internal static bool OffMainThread(string name) => OffMain.Contains(name);
 
         // ---- definitions (Anthropic tool schema) ----
 
@@ -226,7 +255,12 @@ namespace CarsonCore
                 Def("draw_stair",
                     "Draw a staircase along a corner path (the footprint edge, start to end, a corner point at each " +
                     "turn). Riser/tread solve from the floor height (2R+T rule); landings at turns; plan block + " +
-                    "record + schedules update. The section system reads the same record.",
+                    "record + schedules update. The section system reads the same record. For a FOLDED (180° " +
+                    "switchback / dog-leg) stair pass the WALK path: flight-1 start -> turn corner -> corner shifted " +
+                    "sideways by >= one stair width (the landing) -> back ALONGSIDE flight 1 to the end; the fold is " +
+                    "auto-detected, the corners are then read as the walk centerline, and a return flight closer " +
+                    "than one width is refused (the flights would overlap). The result reports the profile " +
+                    "(Flight -> Landing -> Flight) — check it matches the intended shape.",
                     PropsWithPoints("corners", "Corner points [[x,y],…] of the footprint edge, at least two.",
                         ("floor_height", "number", "Floor-to-floor height H in mm; default from Config."),
                         ("width", "number", "Stair width in mm; default 1000."),
@@ -329,20 +363,68 @@ namespace CarsonCore
                           ("confirm", "boolean", "Must be true, and only after the user approved the shown diff.")),
                     "block_id", "diff", "confirm"),
 
+                Def("ingest_review",
+                    "Review the STAGED ingest candidates (the ghost overlay from ingest_image_plan / CCINGEST / " +
+                    "CCTRACE / CCADOPT): list them, accept/reject one by its label, bulk-accept, or fix a " +
+                    "candidate's width/name/type. Use action=list first — every candidate shows as label + " +
+                    "description + confidence + notes. A MERGED LOOP note means a dividing wall is missing: " +
+                    "reject that room, ingest_stage the missing wall and the corrected rooms, then build. " +
+                    "Session-only — nothing touches the drawing until ingest_build.",
+                    Props(("action", "string", "list | accept | reject | accept_all | fix"),
+                          ("label", "string", "Candidate label from the listing (W3, O7, R16, C2, F5) — " +
+                                              "required except for list / accept_all."),
+                          ("width_mm", "number", "fix: new wall thickness / opening width / column size, REAL mm."),
+                          ("name", "string", "fix: room name."),
+                          ("room_type", "string", "fix: room type key (bedroom, kitchen, toilet …)."),
+                          ("family", "string", "fix: opening family — door or window.")),
+                    "action"),
+
+                Def("ingest_stage",
+                    "ADD a candidate the trace missed to the staged ingest session (it ghosts like the rest): a " +
+                    "WALL (e.g. the dividing wall of a MERGED LOOP), a ROOM with explicit corners, or an OPENING. " +
+                    "Coordinates in drawing units (host mm); widths in REAL mm. Staged as ACCEPTED with a note — " +
+                    "the user still confirms the whole set before ingest_build.",
+                    PropsWithPoints("points", "Wall centerline or room boundary [[x,y],…] (wall ≥2 points, room ≥3).",
+                        ("kind", "string", "wall | room | opening"),
+                        ("width_mm", "number", "Wall thickness or opening width, REAL mm (defaults: wall by " +
+                                               "role, opening 900)."),
+                        ("role", "string", "Wall role: EXT-WALLS or INT-WALLS; default INT-WALLS."),
+                        ("name", "string", "Room name."),
+                        ("room_type", "string", "Room type key (bedroom, kitchen …)."),
+                        ("family", "string", "Opening family: door (default) or window."),
+                        ("x", "number", "Opening centre X (host mm)."),
+                        ("y", "number", "Opening centre Y (host mm).")),
+                    "kind"),
+
+                Def("ingest_build",
+                    "MATERIALIZE the accepted ingest candidates as real CC objects (walls + heal, openings, " +
+                    "rooms, columns, furniture, then a verify pass that re-reads the drawing) — the tool form of " +
+                    "CCINGESTBUILD. Gated: call ONLY after showing the user what will be built and getting their " +
+                    "explicit go-ahead in chat, then pass confirm=true. The turn's checkpoint covers the change " +
+                    "(RESTORE undoes it).",
+                    Props(("confirm", "boolean", "Must be true, and only after the user approved building.")),
+                    "confirm"),
+
                 Def("ingest_image_plan",
                     "Interpret a floor-plan IMAGE and stage it as ingest candidates (Stage 23 pipeline): attaches " +
                     "the image as an underlay at (base_x, base_y), vectorizes it with AI vision, calibrates the " +
                     "scale, rescales the underlay to true millimetres and shows ghost candidates + a listing. " +
-                    "Uses the image the user most recently ATTACHED IN CHAT unless 'path' names a file. Scale is " +
-                    "MANDATORY: pass mm_per_px when the user gave a known distance (real mm of a span ÷ its pixel " +
-                    "length); otherwise the longest printed dimension read from the image is used; with neither, " +
+                    "Uses the image the user most recently ATTACHED IN CHAT unless 'path' names a file. The tool " +
+                    "parses printed dimensions ITSELF (feet-and-inches like 27'-0\" included) and takes the MEDIAN " +
+                    "of every dimension as the scale, then RESHAPES the wobbly hand-drawn geometry onto a " +
+                    "rectilinear grid so the built spans equal the PRINTED dimensions (the printed numbers win over " +
+                    "the traced pixels) — so you do NOT need to convert feet yourself. Scale is MANDATORY: pass " +
+                    "mm_per_px only when the user gave a known distance and the drawing has no printed dimensions " +
+                    "(real mm of a span ÷ its pixel length); otherwise the printed dimensions set it; with neither, " +
                     "the call fails — ask the user for a known distance. NOTHING is built: the user reviews with " +
-                    "CCINGESTREVIEW and builds with CCINGESTBUILD — always tell them that.",
+                    "CCINGESTREVIEW and builds with CCINGESTBUILD — always tell them that, and surface any " +
+                    "DIMENSION CONFLICT notes so they can fix a mislabelled dimension before building.",
                     Props(("path", "string", "Optional image file path; omit to use the image attached in chat."),
                           ("base_x", "number", "Underlay base point X (host mm); default 0."),
                           ("base_y", "number", "Underlay base point Y (host mm); default 0."),
-                          ("mm_per_px", "number", "Millimetres per image pixel, when known. Omit to use a " +
-                                                  "printed dimension the vision pass read."))),
+                          ("mm_per_px", "number", "Millimetres per image pixel — pass ONLY when the plan has no " +
+                                                  "printed dimensions but the user gave a known distance. Omit " +
+                                                  "when the drawing is dimensioned; the printed dimensions win."))),
             };
         }
 
@@ -385,6 +467,9 @@ namespace CarsonCore
                         a.ContainsKey("path") ? Str(a, "path") : AgentPalette.LastChatImagePath,
                         new Point3d(Num(a, "base_x", 0), Num(a, "base_y", 0), 0),
                         a.ContainsKey("mm_per_px") ? Num(a, "mm_per_px", 0) : (double?)null);
+                case "ingest_review": return IngestReview(a);
+                case "ingest_stage": return IngestStage(a);
+                case "ingest_build": return IngestBuild(a);
                 default:
                     return $"error: '{name}' is not a registered Carson tool — only the deterministic CC command " +
                            "tools may be called (no free drawing, no raw entities).";
@@ -1312,9 +1397,12 @@ namespace CarsonCore
 
             // Explicit corners beat tracing: deterministic, view-independent, and the only way in
             // when the wall network genuinely doesn't close. The seed/routing point becomes the
-            // polygon's centroid so the record and the floor routing stay consistent.
+            // polygon's centroid so the record and the floor routing stay consistent. Explicit
+            // corners are ALREADY the room's true shape, so they are used verbatim — only a traced
+            // boundary (which dents into door leaves) is rectified at openings below.
             List<Point3d> boundary = Pts(a, "corners");
-            if (boundary.Count >= 3)
+            bool traced = boundary.Count < 3;
+            if (!traced)
             {
                 pt = RoomGeometry.Centroid(boundary);
             }
@@ -1350,7 +1438,7 @@ namespace CarsonCore
                 List<Point3d> fileB = boundary.Select(p => p - hit.Offset).ToList();
                 bool ok = ProjectEdit.EditFloor(hit.AbsPath, (t, d) =>
                 {
-                    rec.Boundary = RoomBuilder.RectifyAtOpenings(t, d, fileB);
+                    rec.Boundary = traced ? RoomBuilder.RectifyAtOpenings(t, d, fileB) : fileB;
                     rec.TagLoc = RoomGeometry.Centroid(rec.Boundary);
                     rec.Doors = RoomBuilder.FindBoundaryDoors(t, d, rec.Boundary);
                     RoomStore.Save(t, d, rec);
@@ -1364,7 +1452,7 @@ namespace CarsonCore
 
             Txn.Run((tr, db) =>
             {
-                rec.Boundary = RoomBuilder.RectifyAtOpenings(tr, db, boundary);
+                rec.Boundary = traced ? RoomBuilder.RectifyAtOpenings(tr, db, boundary) : boundary;
                 rec.TagLoc = RoomGeometry.Centroid(rec.Boundary);
                 rec.Doors = RoomBuilder.FindBoundaryDoors(tr, db, rec.Boundary);
                 RoomStore.Save(tr, db, rec);
@@ -1902,6 +1990,144 @@ namespace CarsonCore
             };
             return o;
         }
+
+        // ---- staged-ingest tools: the review loop the agent runs on the candidate session.
+        // Session-only except ingest_build — the drawing database is never touched before it. ----
+
+        private static string IngestReview(JsonObject a)
+        {
+            CandidateModel m = IngestSession.Current;
+            if (m == null)
+                return "error: no ingest session — stage one first (ingest_image_plan, or the user " +
+                       "runs CCINGEST/CCTRACE/CCADOPT)";
+            string action = Str(a, "action", "list").ToLowerInvariant();
+
+            if (action == "list")
+                return m.Listing();
+
+            if (action == "accept_all")
+            {
+                int n = 0;
+                foreach (Candidate p in m.Items)
+                    if (p.Status == CandidateStatus.Pending) { p.Status = CandidateStatus.Accepted; n++; }
+                IngestOverlay.Show(m);
+                return $"{n} pending candidate(s) accepted — " + IngestTail(m);
+            }
+
+            string label = Str(a, "label");
+            Candidate c = m.Find(label);
+            if (c == null)
+                return $"error: no staged candidate '{label}' — use the labels from ingest_review " +
+                       "action=list (W=wall, O=opening, R=room, C=column, F=furniture + number)";
+
+            switch (action)
+            {
+                case "accept":
+                    c.Status = CandidateStatus.Accepted;
+                    break;
+                case "reject":
+                    c.Status = CandidateStatus.Rejected;
+                    break;
+                case "fix":
+                    var changes = new List<string>();
+                    double wmm = Num(a, "width_mm", 0);
+                    if (wmm > 0)
+                    {
+                        double src = m.Cal.FromMm(wmm);
+                        if (c.Kind == CandidateKind.Column) c.SizeA = c.SizeB = src;
+                        else c.Width = src;
+                        changes.Add($"width {wmm:0} mm");
+                    }
+                    string nm = Str(a, "name");
+                    if (nm.Length > 0 && c.Kind == CandidateKind.Room) { c.Name = nm; changes.Add($"name '{nm}'"); }
+                    string rt = Str(a, "room_type");
+                    if (rt.Length > 0 && c.Kind == CandidateKind.Room) { c.RoomType = rt; changes.Add($"type {rt}"); }
+                    string fam = Str(a, "family").ToLowerInvariant();
+                    if (fam.Length > 0 && c.Kind == CandidateKind.Opening)
+                    {
+                        if (fam != "door" && fam != "window")
+                            return "error: family must be door or window";
+                        c.Family = fam;
+                        changes.Add(fam);
+                    }
+                    if (changes.Count == 0)
+                        return "error: fix needs width_mm, name, room_type or family — pass what to change";
+                    c.Note = (c.Note + " · fixed by the assistant: " + string.Join(", ", changes)).TrimStart(' ', '·');
+                    break;
+                default:
+                    return "error: action must be list, accept, reject, accept_all or fix";
+            }
+            IngestOverlay.Show(m);
+            return $"{c.Label} [{c.Status}] {c.Describe(m.Cal.Factor)}\n" + IngestTail(m);
+        }
+
+        private static string IngestStage(JsonObject a)
+        {
+            CandidateModel m = IngestSession.Current;
+            if (m == null)
+                return "error: no ingest session to stage into — run ingest_image_plan (or the user " +
+                       "runs CCINGEST/CCTRACE/CCADOPT) first";
+            string kind = Str(a, "kind").ToLowerInvariant();
+            List<Point3d> pts = Pts(a, "points");
+            Candidate c;
+            switch (kind)
+            {
+                case "wall":
+                    if (pts.Count < 2)
+                        return "error: a wall needs points:[[x,y],[x,y],…] — its centerline in host mm";
+                    c = m.Add(CandidateKind.Wall);
+                    c.Path = pts;
+                    c.Role = Str(a, "role", "INT-WALLS").ToUpperInvariant() == "EXT-WALLS" ? "EXT-WALLS" : "INT-WALLS";
+                    c.Width = m.Cal.FromMm(Num(a, "width_mm", c.Role == "EXT-WALLS" ? 230 : 115));
+                    break;
+                case "room":
+                    if (pts.Count < 3)
+                        return "error: a room needs points:[[x,y],…] — its boundary polygon (≥3 corners, host mm)";
+                    c = m.Add(CandidateKind.Room);
+                    c.Path = pts;
+                    c.Center = RoomGeometry.Centroid(pts);
+                    c.Name = Str(a, "name");
+                    c.RoomType = Str(a, "room_type");
+                    break;
+                case "opening":
+                    if (!a.ContainsKey("x") || !a.ContainsKey("y"))
+                        return "error: an opening needs x/y — its centre on the host wall (host mm)";
+                    c = m.Add(CandidateKind.Opening);
+                    c.Center = new Point3d(Num(a, "x", 0), Num(a, "y", 0), 0);
+                    c.Family = Str(a, "family", "door").ToLowerInvariant() == "window" ? "window" : "door";
+                    c.Width = m.Cal.FromMm(Num(a, "width_mm", 900));
+                    break;
+                default:
+                    return "error: kind must be wall, room or opening";
+            }
+            c.Confidence = 1.0;
+            c.Status = CandidateStatus.Accepted;
+            c.Note = "staged by the assistant from the chat";
+            IngestOverlay.Show(m);
+            return $"staged {c.Label} [{c.Status}] {c.Describe(m.Cal.Factor)}\n" + IngestTail(m);
+        }
+
+        private static string IngestBuild(JsonObject a)
+        {
+            CandidateModel m = IngestSession.Current;
+            if (m == null)
+                return "error: no ingest session — nothing to build";
+            if (!Bool(a, "confirm", false))
+                return "error: confirmation required — show the user the staged set (ingest_review " +
+                       "action=list), get their explicit go-ahead, then call again with confirm=true";
+            int n = IngestBuilder.Plan(m).Count;
+            if (n == 0)
+                return "error: no ACCEPTED candidates to build — accept them first (ingest_review " +
+                       "action=accept / accept_all)";
+            // The executor already checkpointed this turn before its first mutating tool, so the
+            // whole AI change (staging fixes + build) restores as one unit.
+            return IngestBuilder.Build(m, takeCheckpoint: false);
+        }
+
+        private static string IngestTail(CandidateModel m)
+            => $"{m.CountOf(CandidateStatus.Accepted)} accepted · {m.CountOf(CandidateStatus.Pending)} " +
+               $"pending · {m.CountOf(CandidateStatus.Rejected)} rejected; ingest_build (confirm=true, " +
+               "after the user's explicit go-ahead) materializes the accepted set";
 
         private static JsonObject PropsWith2Arrays((string N, string D) arr1, (string N, string D) arr2,
             params (string N, string T, string D)[] rest)

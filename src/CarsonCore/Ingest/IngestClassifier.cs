@@ -255,6 +255,7 @@ namespace CarsonCore
                 c.Confidence = Math.Min(conf, 0.95);
                 c.Note = why;
                 c.SourceIds.Add(s.Id);
+                CenterlineNet.SetArcSwing(c, s);   // hinge + swing side for the build to orient the leaf
                 ctx.Consume(s);
             }
         }

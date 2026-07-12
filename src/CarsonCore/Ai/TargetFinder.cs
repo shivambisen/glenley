@@ -333,6 +333,12 @@ namespace CarsonCore
             // active floor file > the only floor.
             List<FloorTarget> floors = FloorReader.FromText(tr, hostDb, request);
             List<FloorTarget> all = FloorReader.All(tr, hostDb);
+            // A NON-PROJECT drawing (no CCLEVEL/CCFLOOR yet) has no floor list — the plan lives
+            // in the HOST drawing itself, so the host is the one searchable floor. Without this
+            // every search below runs over ZERO floors and answers "No X found in the searched
+            // floor(s)" for entities that plainly exist, which then blocks every mutating tool.
+            if (all.Count == 0)
+                all.Add(new FloorTarget { LevelName = "the host drawing" });
             if (floors.Count == 0 && System.Text.RegularExpressions.Regex.IsMatch(
                     request, @"\b(?:every|each|all)\s+(?:floor|level|storey|story|stories)s?\b",
                     System.Text.RegularExpressions.RegexOptions.IgnoreCase))
@@ -424,7 +430,8 @@ namespace CarsonCore
                 Finish(intent, report, p,
                     hits.Select(h => (h.M, Desc: $"room '{h.R.Name}' ({h.R.Type}) {h.R.AreaM2:0.0} m2",
                                       Pt: h.R.Centroid + h.M.Target.Shift, Handle: "")).ToList(),
-                    p.RoomWord.Length > 0 ? p.RoomWord + " room" : "room");
+                    p.RoomWord.Length > 0 ? p.RoomWord + " room" : "room",
+                    createNew: p.Action == "create" && p.NewType == "room");
                 return intent;
             }
 
@@ -487,7 +494,8 @@ namespace CarsonCore
                     catch { }
                 }
 
-                Finish(intent, report, p, hits, ty);
+                Finish(intent, report, p, hits, ty,
+                    createNew: p.Action == "create" && p.NewType == ty);
                 return intent;
             }
 
@@ -672,12 +680,30 @@ namespace CarsonCore
         }
 
         /// <summary>Shared tail: counts, disambiguation (0 → not found; singular×many → ask,
-        /// ranked active-floor-first), files/handles/points, path + confidence.</summary>
+        /// ranked active-floor-first), files/handles/points, path + confidence.
+        /// <paramref name="createNew"/> = the searched type IS the thing being created (not an
+        /// anchor like the room a door goes into): existing instances are context, not targets —
+        /// zero of them can never block the creation, and many never need disambiguating.</summary>
         private static void Finish(ResolvedIntent intent, StringBuilder report, Parsed p,
-                                   List<(FloorModel M, string Desc, Point3d Pt, string Handle)> hits, string what)
+                                   List<(FloorModel M, string Desc, Point3d Pt, string Handle)> hits, string what,
+                                   bool createNew = false)
         {
             if (hits.Count == 0)
             {
+                if (createNew)
+                {
+                    // Field failure this guards: "place a door" on a drawing with no doors yet
+                    // resolved to "No door found" and the clarify gate then blocked add_door —
+                    // a creation must never require an existing instance of its own type.
+                    intent.Confidence = 0.75;
+                    intent.IntendedChange = $"create a new {what}";
+                    intent.ProposedPath = ToolFor(p.NewType) != null ? "tool-call" : "lisp-editorial";
+                    report.AppendLine($"No existing {what} in the searched floor(s) — nothing blocks " +
+                                      "creating one; call the drawing tool with explicit coordinates" +
+                                      (ToolFor(p.NewType) != null ? $" ({ToolFor(p.NewType)})." : "."));
+                    intent.Report = report.ToString();
+                    return;
+                }
                 intent.Confidence = 0.2;
                 intent.ClarifyingQuestion = $"No {what} found in the searched floor(s).";
                 intent.Report = report.Append(intent.ClarifyingQuestion).ToString();
@@ -699,7 +725,7 @@ namespace CarsonCore
             }
             report.Insert(0, $"Found {hits.Count} {what}(s):\n".Replace("(s)", hits.Count == 1 ? "" : "s"));
 
-            bool ambiguous = !p.Plural && hits.Count > 1 && intent.Action != "query";
+            bool ambiguous = !p.Plural && hits.Count > 1 && intent.Action != "query" && !createNew;
             if (ambiguous)
             {
                 intent.Confidence = 0.5;
@@ -711,7 +737,9 @@ namespace CarsonCore
             {
                 intent.Confidence = 0.9;
             }
-            intent.IntendedChange = $"{intent.Action} {hits.Count} {what}(s)";
+            intent.IntendedChange = createNew
+                ? $"create a new {what} ({hits.Count} existing listed for context)"
+                : $"{intent.Action} {hits.Count} {what}(s)";
             intent.ProposedPath = ToolFor(what) != null || intent.Action == "query" ? "tool-call" : "lisp-editorial";
             intent.Report = "DRY-RUN — no changes made.\n" + report.ToString();
         }

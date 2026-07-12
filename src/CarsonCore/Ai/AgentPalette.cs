@@ -79,9 +79,13 @@ Working rules:
 - IMAGES: the user can attach an image (+IMAGE or paste). You SEE it — describe/answer freely.
   If it is a floor plan they want BUILT, call ingest_image_plan (it vectorizes the attached
   image, attaches it as an underlay and stages candidates; scale is MANDATORY — pass mm_per_px
-  when known, else it uses a printed dimension the vision pass read, else it fails and you must
-  ask the user for a known distance). NOTHING is built by that tool — the user reviews with
-  CCINGESTREVIEW and builds with CCINGESTBUILD; say so when you use it.
+  when known, else the printed dimensions set it, cross-checked against the outer-wall
+  footprint, else it fails and you must ask the user for a known distance). NOTHING is built by
+  that tool. YOU then run the review loop: ingest_review action=list; fix what the notes flag
+  (MERGED LOOP = reject the merged room, ingest_stage the missing dividing wall + the corrected
+  rooms; reject wrong low-confidence openings); show the user the final set; and only after
+  their explicit go-ahead call ingest_build confirm=true. The user can also review
+  interactively with CCINGESTREVIEW / CCINGESTBUILD.
 - HATCHING: hatch_area with a point inside a ROOM fills the room's stored boundary (any floor,
   any zoom) and takes an optional color (e.g. yellow); for a non-room region pass explicit
   corners. 'Hatch all rooms' = one hatch_area call per room centre.

@@ -86,6 +86,16 @@ namespace CarsonCore
                     }
 
                     // 3) Openings — hosted on whatever wall is nearest (including walls just built).
+                    //    Swing is resolved from the healed walls + accepted rooms so every leaf opens
+                    //    INTO a room (never into a wall or out of the building), the AI's hinge/swing
+                    //    read only disambiguating — see DoorSwing.
+                    List<IList<Point3d>> roomPolys = plan
+                        .Where(c => c.Kind == CandidateKind.Room && c.Path.Count >= 3)
+                        .Select(c => (IList<Point3d>)SPath(c.Path)).ToList();
+                    List<Point3d> wallCorners = plan
+                        .Where(c => c.Kind == CandidateKind.Wall)
+                        .SelectMany(c => c.Path).Select(S).ToList();
+
                     foreach (Candidate c in plan.Where(c => c.Kind == CandidateKind.Opening))
                     {
                         Point3d pick = S(c.Center);
@@ -96,11 +106,12 @@ namespace CarsonCore
                             continue;
                         }
 
-                        // A swing-arc candidate's anchor is the HINGE (a jamb); shift the opening
-                        // centre half a width toward the closed-leaf end so it sits between jambs.
                         double width = c.Width * f;
                         double pos = posDist;
                         WallMaster hostWall = WallBuilder.GetMaster(tr, db, host);
+
+                        // A swing-arc candidate's anchor is the HINGE (a jamb); shift the opening
+                        // centre half a width toward the closed-leaf end so it sits between jambs.
                         if (c.Path.Count == 2 && hostWall != null)
                         {
                             WallBuilder.ClosestAlong(hostWall.Centerline, S(c.Path[0]), out double t0, out _);
@@ -110,6 +121,17 @@ namespace CarsonCore
                         }
 
                         string family = c.Family.Length > 0 ? c.Family : "door";
+                        int hand = 0;
+                        if (string.Equals(family, "door", StringComparison.OrdinalIgnoreCase)
+                            && hostWall != null
+                            && WallBuilder.PointAtDist(hostWall.Centerline, pos, out Point3d oc, out Vector3d al))
+                        {
+                            var ac = new Vector3d(-al.Y, al.X, 0);
+                            Point3d? swing = c.SwingHint.HasValue ? (Point3d?)S(c.SwingHint.Value) : null;
+                            Point3d? hinge = c.HingeHint.HasValue ? (Point3d?)S(c.HingeHint.Value) : null;
+                            hand = DoorSwing.Resolve(oc, al, ac, width, swing, hinge, roomPolys, wallCorners);
+                        }
+
                         var rec = new OpeningRecord
                         {
                             Id = Guid.NewGuid(),
@@ -118,9 +140,10 @@ namespace CarsonCore
                             HostId = host,
                             PosDist = pos,
                             Width = width,
-                            Hand = 0,
+                            Hand = hand,
                         };
                         OpeningStore.Save(tr, db, rec);
+                        c.Hand = hand;
                         c.BuiltId = rec.Id;
                     }
 
@@ -129,10 +152,19 @@ namespace CarsonCore
                     WallHealer.HealAll(tr, db);
 
                     // 5) Rooms with a KNOWN boundary — straight through the Stage-9 machinery.
+                    //    The candidate boundary is already the faithful room-side loop: the reader
+                    //    bridged the centerline gaps at doors BEFORE walking the faces, so the loop
+                    //    runs STRAIGHT across every opening and its inset matches the double-line
+                    //    faces the build draws. RectifyAtOpenings repairs a VIEW-TRACED boundary
+                    //    (where the trace dents into a door leaf); run on this already-clean loop
+                    //    its per-door influence zone deletes real room corners near a door and
+                    //    bridges to the jamb — the diagonal spikes and lost floor area the user
+                    //    reported. So build the boundary as-is (only the seed-trace path below,
+                    //    which really does trace, needs rectification).
                     foreach (Candidate c in plan.Where(c => c.Kind == CandidateKind.Room
                                                             && c.Path.Count >= 3))
                     {
-                        List<Point3d> boundary = RoomBuilder.RectifyAtOpenings(tr, db, SPath(c.Path));
+                        List<Point3d> boundary = SPath(c.Path);
                         var rec = new RoomRecord
                         {
                             Id = Guid.NewGuid(),

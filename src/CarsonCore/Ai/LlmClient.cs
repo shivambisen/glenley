@@ -74,9 +74,9 @@ namespace CarsonCore
         /// reports.</summary>
         internal static async Task<(JsonArray Content, string StopReason)> ChatTurnAsync(
             JsonArray messages, string systemPrompt, string? contextBlock, Action<JsonObject> onEvent,
-            JsonArray? tools = null)
+            JsonArray? tools = null, int maxTokens = MaxTokens)
         {
-            string payload = BuildBody(messages, systemPrompt, contextBlock, tools).ToJsonString();
+            string payload = BuildBody(messages, systemPrompt, contextBlock, tools, maxTokens).ToJsonString();
 
             // Proactively exchange the refresh token if the subscription access token is (nearly)
             // expired, so we don't even send a request that's destined to 401.
@@ -128,6 +128,7 @@ namespace CarsonCore
             var contentBlocks = new JsonArray();
             var pending = new Dictionary<int, PendingContentBlock>();
             string stopReason = string.Empty;
+            string? streamError = null;
 
             while (await reader.ReadLineAsync() is { } line)
             {
@@ -136,7 +137,8 @@ namespace CarsonCore
                 string data = line.Substring(6);
                 if (string.IsNullOrWhiteSpace(data))
                     continue;
-                ReadSseData(data, pending, contentBlocks, onEvent, usage, v => stopReason = v);
+                ReadSseData(data, pending, contentBlocks, onEvent, usage, v => stopReason = v,
+                            e => streamError = e);
             }
 
             // A dropped stream can leave blocks without their content_block_stop — flush them.
@@ -146,6 +148,13 @@ namespace CarsonCore
                 if (block != null)
                     contentBlocks.Add(block);
             }
+
+            // An in-stream error event (overload, mid-stream abort) that produced NO content must
+            // SURFACE, not return as an empty reply — in the field the discarded error read as
+            // "the vision reply was empty" with the real cause invisible. Partial content still
+            // returns (the palette already showed the error via onEvent and the turn continues).
+            if (contentBlocks.Count == 0 && streamError != null)
+                throw new InvalidOperationException("Anthropic stream error: " + streamError);
 
             return (contentBlocks, stopReason);
         }
@@ -162,7 +171,7 @@ namespace CarsonCore
         }
 
         private static JsonObject BuildBody(JsonArray messages, string systemPrompt, string? contextBlock,
-            JsonArray? tools = null)
+            JsonArray? tools = null, int maxTokens = MaxTokens)
         {
             JsonArray msgs = messages.DeepClone() as JsonArray ?? new JsonArray();
             MarkMessagesForCaching(msgs);
@@ -184,7 +193,7 @@ namespace CarsonCore
             var body = new JsonObject
             {
                 ["model"] = Model,
-                ["max_tokens"] = MaxTokens,
+                ["max_tokens"] = Math.Max(1, maxTokens),
                 ["stream"] = true,
                 ["system"] = system,
                 ["messages"] = msgs
@@ -242,7 +251,8 @@ namespace CarsonCore
             JsonArray contentBlocks,
             Action<JsonObject> onEvent,
             UsageTracker usage,
-            Action<string> setStopReason)
+            Action<string> setStopReason,
+            Action<string> setStreamError)
         {
             JsonObject? item;
             try { item = JsonNode.Parse(data) as JsonObject; }
@@ -306,6 +316,7 @@ namespace CarsonCore
             {
                 string msg = (item["error"] as JsonObject)?["message"]?.GetValue<string>() ?? "stream error";
                 onEvent(new JsonObject { ["type"] = "error", ["error"] = msg });
+                setStreamError(msg);
             }
         }
 

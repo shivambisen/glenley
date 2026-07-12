@@ -48,11 +48,16 @@ namespace CarsonCore
         }
 
         /// <summary>
-        /// Straighten the traced boundary across door/window openings. TraceBoundary follows whatever
-        /// linework closes the loop — at an opening that is the door leaf/arc, which dents the room
-        /// shape (the diagonal kink at every door). For each opening on this boundary the detour
-        /// vertices are replaced by the straight ROOM-SIDE face segment across the opening, so the
-        /// boundary reads as the room's true shape and its area excludes no floor.
+        /// Straighten a VIEW-TRACED boundary across door/window openings. TraceBoundary follows
+        /// whatever linework closes the loop — at an opening that is the door leaf/arc, which dents
+        /// the room shape (the diagonal kink at every door). For each opening on this boundary the
+        /// detour vertices are replaced by the straight ROOM-SIDE face segment across the opening,
+        /// so the boundary reads as the room's true shape and its area excludes no floor.
+        ///
+        /// Call this ONLY on a boundary that was traced (CCROOM / TraceBoundary). A boundary that is
+        /// already the room's true shape — explicit corners, or an ingest inset loop whose door gaps
+        /// were bridged before the face walk — must be used verbatim: the per-door influence zone
+        /// here would delete a real corner near a door and bridge to the jamb, spiking the boundary.
         /// </summary>
         public static List<Point3d> RectifyAtOpenings(Transaction tr, Database db, List<Point3d> boundary)
         {

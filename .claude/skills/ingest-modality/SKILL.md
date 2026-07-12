@@ -59,8 +59,12 @@ drawing itself to real mm and uses factor 1.
   one `WallHealer.HealAll` → rooms → furniture. Openings from swing arcs carry the chord in
   `Path` so the build shifts the centre half a width off the hinge; gap openings have the gap
   centre already.
-- Rooms WITH a boundary build headlessly (Stage-9 records + `RectifyAtOpenings`); seed-only
-  rooms need the interactive trace and get a teach-the-fix `BuildError` headless.
+- Rooms WITH a boundary build headlessly from that boundary VERBATIM — it is already the
+  faithful room-side loop (door gaps were bridged before the face walk, so it runs straight
+  across openings). Do NOT run `RectifyAtOpenings` on it: that repairs a *view-traced* dent and
+  would eat a real corner near a door (diagonal spike, lost area). Only the seed-only rooms,
+  which really do trace (interactive), get rectified — headless they get a teach-the-fix
+  `BuildError`.
 - The verify pass re-reads everything it claims (masters/records by id) — keep that when
   adding kinds; pending candidates are skipped and reported, rejected ones never reach `Plan`.
 

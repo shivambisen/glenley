@@ -24,15 +24,161 @@ namespace CarsonCore
     /// </summary>
     public static class StairPath
     {
-        /// <summary>Centerline from the clicked corner path (offset inward by half width).</summary>
+        /// <summary>Centerline from the clicked corner path (offset inward by half width).
+        /// A FOLDED path (a 180° switchback: up, across the landing, back down) is the exception:
+        /// its corners are read as the WALK CENTERLINE directly, because an edge-offset of a fold
+        /// is geometrically impossible — offsetting inward collapses the two anti-parallel flights
+        /// onto (or across) each other, and the reversal makes the miter offsets explode into
+        /// crossing stringers and stacked treads.</summary>
         public static List<Point3d> Centerline(IList<Point3d> corners, double width, int side)
         {
-            var c = new List<Point3d>();
-            if (corners == null || corners.Count < 2)
-                return c;
-            Point3d[] off = WallBuilder.VertexOffsets(corners, side * width / 2.0);
-            c.AddRange(off);
-            return c;
+            List<Point3d> pts = Dedupe(corners);
+            if (pts.Count < 2)
+                return pts;
+            if (IsFolded(pts))
+                return pts;
+            Point3d[] off = WallBuilder.VertexOffsets(pts, side * width / 2.0);
+            return new List<Point3d>(off);
+        }
+
+        /// <summary>Coincident consecutive vertices produce zero-length segments whose offsets
+        /// are undefined — drop them before any geometry runs.</summary>
+        private static List<Point3d> Dedupe(IList<Point3d> corners)
+        {
+            var pts = new List<Point3d>();
+            if (corners == null)
+                return pts;
+            foreach (Point3d p in corners)
+                if (pts.Count == 0 || pts[pts.Count - 1].DistanceTo(p) > 1.0)
+                    pts.Add(p);
+            return pts;
+        }
+
+        /// <summary>True when any two segments of the path run ANTI-PARALLEL (a switchback /
+        /// dog-leg return) — the shape whose corners must be treated as the walk centerline.</summary>
+        public static bool IsFolded(IList<Point3d> corners)
+        {
+            List<Point3d> pts = Dedupe(corners);
+            for (int i = 0; i + 1 < pts.Count; i++)
+                for (int j = i + 1; j + 1 < pts.Count; j++)
+                {
+                    Vector3d di = (pts[i + 1] - pts[i]).GetNormal();
+                    Vector3d dj = (pts[j + 1] - pts[j]).GetNormal();
+                    if (di.DotProduct(dj) < -0.7)
+                        return true;
+                }
+            return false;
+        }
+
+        /// <summary>Sanity-check a stair corner path BEFORE anything is drawn (pure; null = OK,
+        /// else the refusal message — the caller returns it as the tool error). The one shape the
+        /// renderer cannot express: a folded path whose return flight runs closer than one stair
+        /// width to the flight it folds back over — the two bodies would physically overlap and
+        /// the plan degenerates into treads drawn across each other.</summary>
+        public static string ValidatePath(IList<Point3d> corners, double width)
+        {
+            List<Point3d> pts = Dedupe(corners);
+            if (pts.Count < 2)
+                return "need at least two distinct corner points";
+            if (!IsFolded(pts))
+                return null;
+
+            for (int i = 0; i + 1 < pts.Count; i++)
+                for (int j = i + 1; j + 1 < pts.Count; j++)
+                {
+                    Vector3d di = (pts[i + 1] - pts[i]).GetNormal();
+                    Vector3d dj = (pts[j + 1] - pts[j]).GetNormal();
+                    if (di.DotProduct(dj) >= -0.7)
+                        continue;
+
+                    // Side-by-side only when their projections onto the shared axis overlap;
+                    // then the lateral separation must fit both half-widths.
+                    double i0 = 0, i1 = (pts[i + 1] - pts[i]).DotProduct(di);
+                    double j0 = (pts[j] - pts[i]).DotProduct(di), j1 = (pts[j + 1] - pts[i]).DotProduct(di);
+                    double lo = Math.Max(Math.Min(i0, i1), Math.Min(j0, j1));
+                    double hi = Math.Min(Math.Max(i0, i1), Math.Max(j0, j1));
+                    if (hi - lo <= 1.0)
+                        continue;
+
+                    var perp = new Vector3d(-di.Y, di.X, 0);
+                    double sep = Math.Abs((pts[j] - pts[i]).DotProduct(perp));
+                    if (sep < width - 0.5)
+                        return $"the folded flights overlap: the return flight runs {sep:0} mm from " +
+                               $"the flight it folds over, but each flight is {width:0} mm wide — " +
+                               $"keep the two runs at least {width:0} mm apart (centerline to " +
+                               "centerline, i.e. make the landing shift that long), or reduce width";
+                }
+            return null;
+        }
+
+        /// <summary>THE tread walk — the single source of where the plan's treads sit along the
+        /// centerline. <see cref="TreadPositions"/>, the flight counters and the projected section
+        /// all read this one list, so plan and section can never disagree. Default: a tread every
+        /// <paramref name="going"/> from the path start, skipped inside the landing zones (width/2
+        /// around each interior vertex). A FOLDED (switchback) path with two flight legs is
+        /// BALANCED instead: half the treads on each leg, packed AGAINST THE TURN — the physical
+        /// stair walks up to the landing and folds back, so a stairwell longer than the stair
+        /// keeps its slack at the entry end. (The greedy walk filled the first leg with every
+        /// tread that physically fit and starved the return flight — the field transcript burned
+        /// five draw/delete rounds hand-shrinking the legs to force an even split.)</summary>
+        private static List<(double D, int Seg)> TreadWalk(IList<Point3d> cl, double going,
+                                                           double width, int maxTreads)
+        {
+            var list = new List<(double, int)>();
+            if (cl == null || cl.Count < 2 || going <= 0)
+                return list;
+            double half = width / 2.0;
+            double[] vd = CumulativeVertexDist(cl);
+            double total = vd[vd.Length - 1];
+
+            if (IsFolded(cl))
+            {
+                bool[] along = SegmentsAlongAxis(cl);
+                double flightGate = Math.Max(going * 1.5, 300.0);
+                var legs = new List<int>();
+                for (int s = 0; s + 1 < vd.Length; s++)
+                    if (along[s] && vd[s + 1] - vd[s] > flightGate)
+                        legs.Add(s);
+                if (legs.Count == 2)
+                {
+                    int n1 = (maxTreads + 1) / 2;
+                    AddLegAnchored(list, vd, legs[0], n1, going, half, anchorEnd: true);
+                    AddLegAnchored(list, vd, legs[1], maxTreads - n1, going, half, anchorEnd: false);
+                    return list;
+                }
+            }
+
+            for (int i = 1; i <= 100000 && list.Count < maxTreads; i++)
+            {
+                double d = i * going;
+                if (d > total + 1e-6)
+                    break;
+                if (InLanding(d, vd, half))
+                    continue;
+                list.Add((d, SegmentOf(d, vd)));
+            }
+            return list;
+        }
+
+        /// <summary>Place up to <paramref name="want"/> treads on one flight leg, packed against
+        /// its landing end (<paramref name="anchorEnd"/>: the leg ENDS at the turn vs STARTS
+        /// there). Treads that would fall off the leg's far end are dropped, so the caller's
+        /// placed/wanted report stays honest when the leg is genuinely too short.</summary>
+        private static void AddLegAnchored(List<(double D, int Seg)> list, double[] vd, int seg,
+                                           int want, double going, double half, bool anchorEnd)
+        {
+            double s0 = vd[seg], s1 = vd[seg + 1];
+            bool turnAtEnd = seg + 1 < vd.Length - 1;    // interior vertex (the landing) that side?
+            bool turnAtStart = seg > 0;
+            for (int k = 0; k < want; k++)
+            {
+                double d = anchorEnd
+                    ? (s1 - (turnAtEnd ? half : 0)) - (want - 1 - k) * going
+                    : (s0 + (turnAtStart ? half : 0)) + k * going;
+                if (d < s0 + going * 0.4 - 1e-6 || d > s1 - going * 0.4 + 1e-6)
+                    continue;
+                list.Add((d, seg));
+            }
         }
 
         /// <summary>Tread centre points + travel directions along a centerline, skipping landings.</summary>
@@ -42,21 +188,9 @@ namespace CarsonCore
             var list = new List<(Point3d, Vector3d)>();
             if (centerline == null || centerline.Count < 2 || going <= 0)
                 return list;
-
-            double landingHalf = width / 2.0;
-            double[] vertexDist = CumulativeVertexDist(centerline);
-            double total = vertexDist[vertexDist.Length - 1];
-
-            for (int i = 1; i <= 10000 && list.Count < maxTreads; i++)
-            {
-                double d = i * going;
-                if (d > total + 1e-6)
-                    break;
-                if (InLanding(d, vertexDist, landingHalf))
-                    continue;
+            foreach ((double d, int _) in TreadWalk(centerline, going, width, maxTreads))
                 if (WallBuilder.PointAtDist(centerline, d, out Point3d c, out Vector3d dir))
                     list.Add((c, dir));
-            }
             return list;
         }
 
@@ -71,24 +205,13 @@ namespace CarsonCore
             var counts = new List<int>();
             if (centerline == null || centerline.Count < 2 || going <= 0)
                 return counts;
-
-            double landingHalf = width / 2.0;
-            double[] vertexDist = CumulativeVertexDist(centerline);
-            double total = vertexDist[vertexDist.Length - 1];
             bool[] parallel = SegmentsAlongAxis(centerline);
-
-            bool prevSkip = true;   // as if before the first flight, so the first tread opens a flight
-            int placed = 0;
-            for (int i = 1; i <= 100000 && placed < maxTreads; i++)
+            int prevSeg = -1;
+            foreach ((double _, int seg) in TreadWalk(centerline, going, width, maxTreads))
             {
-                double d = i * going;
-                if (d > total + 1e-6)
-                    break;
-                int seg = SegmentOf(d, vertexDist);
-                if (InLanding(d, vertexDist, landingHalf) || !parallel[seg]) { prevSkip = true; continue; }
-                if (prevSkip) { counts.Add(0); prevSkip = false; }  // new flight starts
+                if (!parallel[seg]) { prevSeg = -1; continue; }   // a connector tread is no flight member
+                if (seg != prevSeg) { counts.Add(0); prevSeg = seg; }
                 counts[counts.Count - 1]++;
-                placed++;
             }
             return counts;
         }
@@ -104,21 +227,11 @@ namespace CarsonCore
         {
             if (centerline == null || centerline.Count < 2 || going <= 0)
                 return 0;
-            double landingHalf = width / 2.0;
-            double[] vertexDist = CumulativeVertexDist(centerline);
-            double total = vertexDist[vertexDist.Length - 1];
             bool[] parallel = SegmentsAlongAxis(centerline);
             int count = 0;
-            for (int i = 1; i <= 100000 && count < maxTreads; i++)
-            {
-                double d = i * going;
-                if (d > total + 1e-6)
-                    break;
-                if (InLanding(d, vertexDist, landingHalf))
-                    continue;
-                if (!parallel[SegmentOf(d, vertexDist)])
+            foreach ((double _, int seg) in TreadWalk(centerline, going, width, maxTreads))
+                if (!parallel[seg])
                     count++;   // a tread on the perpendicular connecting run
-            }
             return count;
         }
 
@@ -183,11 +296,14 @@ namespace CarsonCore
             Point3d[] left = WallBuilder.VertexOffsets(centerline, half);
             Point3d[] right = WallBuilder.VertexOffsets(centerline, -half);
 
-            // Stringers (both edges) + end caps.
+            // Stringers (both edges) + end caps. A tight fold's INNER stringer can collapse a
+            // segment to a point (both flights' inner edges meet at the turn) — skip those.
             for (int i = 0; i < n - 1; i++)
             {
-                segs.Add(new StairSeg(left[i], left[i + 1]));
-                segs.Add(new StairSeg(right[i], right[i + 1]));
+                if (left[i].DistanceTo(left[i + 1]) > 0.5)
+                    segs.Add(new StairSeg(left[i], left[i + 1]));
+                if (right[i].DistanceTo(right[i + 1]) > 0.5)
+                    segs.Add(new StairSeg(right[i], right[i + 1]));
             }
             segs.Add(new StairSeg(left[0], right[0]));
             segs.Add(new StairSeg(left[n - 1], right[n - 1]));
@@ -823,15 +939,9 @@ namespace CarsonCore
                 return p;
             }
 
-            // 1) COUNT — the plan walk: ordered treads with the segment each sits on.
-            var treads = new List<(double d, int seg)>();
-            for (int i = 1; treads.Count < maxTreads; i++)
-            {
-                double d = i * going;
-                if (d > total + 1e-6) break;
-                if (InLanding(d, vd, half)) continue;
-                treads.Add((d, SegmentOf(d, vd)));
-            }
+            // 1) COUNT — the SAME tread walk the plan draws (balanced on a folded path), so the
+            // section's flights carry exactly the plan's step counts.
+            List<(double d, int seg)> treads = TreadWalk(cl, going, width, maxTreads);
             // Consecutive treads on the SAME segment = one flight, in path order.
             var flights = new List<(int seg, double d0, double d1, int t)>();
             foreach ((double d, int seg) tr in treads)

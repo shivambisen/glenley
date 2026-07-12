@@ -127,6 +127,13 @@ namespace CarsonCore
             if (h <= 0) h = Config.FloorToFloorHeight;
             if (w <= 0) w = 1000.0;
 
+            // A geometrically impossible path (a switchback whose return flight overlaps the one
+            // it folds over) is refused up front with the fix, never drawn as garbage.
+            string pathErr = StairPath.ValidatePath(corners, w);
+            if (pathErr != null)
+                return "error: " + pathErr;
+            bool folded = StairPath.IsFolded(corners);
+
             // side 0 = AUTO: like interactive CCSTAIR, the body extends AWAY from the wall nearest
             // the start corner — the corner path is the wall-side edge, so a blind default of 1 put
             // half the stair inside (or beyond) the wall whenever the path ran the other way round.
@@ -158,9 +165,23 @@ namespace CarsonCore
             InsertStairPlan(tr, db, btrId, rec, Layer);
             Schedules.Refresh(tr, db);
 
+            // Flights/landings from the DEVELOPED PROFILE, not the raw corner count — a folded
+            // path's landing connector is not a flight, and the profile echo lets the caller
+            // verify the built shape (e.g. "Flight 8r -> Landing -> Flight 8r" = a switchback).
+            int flights = 0, landings = 0;
+            foreach (StairPath.StairRun run in rec.Profile)
+            {
+                if (run.Landing) landings++;
+                else flights++;
+            }
             string msg = $"stair created: {sol.Risers} risers R={sol.Riser:0.#} T={sol.Going:0.#}, " +
-                         $"{placed}/{sol.Treads} treads placed, {corners.Count - 1} flight(s), width {w:0}, " +
-                         $"side {side}" + (wallSide != 0 ? " (body away from the nearest wall)" : "");
+                         $"{placed}/{sol.Treads} treads placed, {flights} flight(s)" +
+                         (landings > 0 ? $" + {landings} landing(s)" : "") + $", width {w:0}" +
+                         (folded
+                             ? " — FOLDED switchback: the corners were read as the walk centerline " +
+                               "(start -> landing turn -> landing turn -> end), flights side by side"
+                             : $", side {side}" + (wallSide != 0 ? " (body away from the nearest wall)" : ""));
+            msg += " — profile: " + DescribeProfile(rec.Profile);
             if (placed < sol.Treads)
                 msg += $" — WARNING only {placed}/{sol.Treads} treads fit; extend the corner path so all steps land";
             return msg;

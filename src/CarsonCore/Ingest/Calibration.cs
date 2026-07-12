@@ -39,12 +39,20 @@ namespace CarsonCore
         }
 
         /// <summary>Parse a real-world distance with an optional unit suffix into millimetres:
-        /// "3000", "3000mm", "350cm", "3.5m", "12ft", "12'", "10in", "10\"". Bare numbers are mm.</summary>
+        /// "3000", "3000mm", "350cm", "3.5m", "12ft", "12'", "10in", "10\"", and the
+        /// feet-and-inches architectural forms "27'-0\"", "5'-4\"", "12'6\"", "15'-9\"".
+        /// Bare numbers are mm.</summary>
         public static bool TryParseDistance(string text, out double mm)
         {
             mm = 0;
             if (string.IsNullOrWhiteSpace(text))
                 return false;
+
+            // Feet-and-inches first: a foot/inch marker is unambiguous, and hand-drawn/OCR'd plans
+            // dimension in feet — the tool must parse this itself, never lean on the LLM's arithmetic.
+            if (TryParseFeetInches(text, out mm))
+                return true;
+
             Match m = Regex.Match(text.Trim(),
                 @"^([0-9]*\.?[0-9]+)\s*(mm|cm|m|ft|in|'|"")?$", RegexOptions.IgnoreCase);
             if (!m.Success)
@@ -61,6 +69,37 @@ namespace CarsonCore
                 default: mm = v; break;   // mm or bare number
             }
             return true;
+        }
+
+        /// <summary>Parse an imperial feet-and-inches string into millimetres — "27'-0\"", "5'-4\"",
+        /// "12'6\"", "8'", "6\"", tolerating unicode primes/quotes (’ ′ ” ″) and the word forms
+        /// (ft, feet, in, inch). Returns false for anything without a foot/inch marker (a bare number
+        /// is metric mm and belongs to <see cref="TryParseDistance"/>). Inches ≥ 12 is malformed.</summary>
+        public static bool TryParseFeetInches(string text, out double mm)
+        {
+            mm = 0;
+            if (string.IsNullOrWhiteSpace(text))
+                return false;
+            string t = text.Trim()
+                .Replace('’', '\'').Replace('′', '\'')   // ’ ′ → '
+                .Replace('”', '"').Replace('″', '"');    // ” ″ → "
+            t = Regex.Replace(t, @"\b(feet|foot|ft)\b\.?", "'", RegexOptions.IgnoreCase);
+            t = Regex.Replace(t, @"\b(inches|inch|in)\b\.?", "\"", RegexOptions.IgnoreCase);
+            if (t.IndexOf('\'') < 0 && t.IndexOf('"') < 0)
+                return false;   // no imperial marker — not a feet-inches string
+
+            Match m = Regex.Match(t,
+                "^\\s*(?:([0-9]+(?:\\.[0-9]+)?)\\s*')?\\s*[-–\\s]?\\s*(?:([0-9]+(?:\\.[0-9]+)?)\\s*\")?\\s*$");
+            if (!m.Success || (!m.Groups[1].Success && !m.Groups[2].Success))
+                return false;
+            double feet = m.Groups[1].Success
+                ? double.Parse(m.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture) : 0;
+            double inch = m.Groups[2].Success
+                ? double.Parse(m.Groups[2].Value, NumberStyles.Float, CultureInfo.InvariantCulture) : 0;
+            if (inch >= 12.0)
+                return false;   // inches must be a remainder < 12 — reject a mis-parse
+            mm = feet * 304.8 + inch * 25.4;
+            return mm > 1e-9;
         }
     }
 

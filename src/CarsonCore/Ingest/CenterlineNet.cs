@@ -423,9 +423,11 @@ namespace CarsonCore
         // ================= openings at bridged gaps =================
 
         /// <summary>An opening candidate at a bridged gap. A door-swing arc close by (matching
-        /// radius) or a window-ish block confirms the family; a bare gap defaults by width and is
-        /// flagged to confirm in the review.</summary>
-        internal static Candidate GapOpening(ClassifyContext ctx, Point3d mid, double gap, string srcId)
+        /// radius) or a window-ish block confirms the family; a bare gap defaults by ROLE + width
+        /// (a gap in an exterior wall with no swing is a window, not a door) and is flagged to
+        /// confirm in the review. <paramref name="role"/> is the host chain's EXT/INT role.</summary>
+        internal static Candidate GapOpening(ClassifyContext ctx, Point3d mid, double gap, string srcId,
+                                             string role = "")
         {
             double gapMm = ctx.Mm(gap);
             double near = ctx.Src(1500);
@@ -445,6 +447,7 @@ namespace CarsonCore
                 c.Confidence = 0.8;
                 c.Note = $"gap in the centerline + a matching swing arc ({gapMm:0} mm)";
                 c.SourceIds.Add(arc.Id);
+                SetArcSwing(c, arc);
                 ctx.Consume(arc);
                 return c;
             }
@@ -463,10 +466,32 @@ namespace CarsonCore
                 return c;
             }
 
-            c.Family = gapMm <= 1100 ? "door" : "window";
-            c.Confidence = 0.55;
-            c.Note = $"bare {gapMm:0} mm gap in the centerline — confirm the type in review";
+            if (role == "EXT-WALLS")
+            {
+                // A bare gap in an EXTERIOR wall with no swing arc is almost always a window — a
+                // front door would carry a visible swing. Default to window; still confirmable.
+                c.Family = "window";
+                c.Confidence = 0.5;
+                c.Note = $"bare {gapMm:0} mm gap in an exterior wall — likely a window; confirm in review";
+            }
+            else
+            {
+                c.Family = gapMm <= 1100 ? "door" : "window";
+                c.Confidence = 0.55;
+                c.Note = $"bare {gapMm:0} mm gap in the centerline — confirm the type in review";
+            }
             return c;
+        }
+
+        /// <summary>Carry a swing arc's read onto a door candidate: the arc centre is the HINGE and
+        /// its chord midpoint sits on the side the leaf opens toward — enough for DoorSwing to
+        /// orient the leaf to match the drawing.</summary>
+        internal static void SetArcSwing(Candidate c, SourceShape arc)
+        {
+            c.HingeHint = arc.Center;
+            if (arc.Pts.Count >= 2)
+                c.SwingHint = new Point3d((arc.Pts[0].X + arc.Pts[1].X) / 2,
+                                          (arc.Pts[0].Y + arc.Pts[1].Y) / 2, 0);
         }
 
         // ================= dimensions =================
@@ -521,11 +546,16 @@ namespace CarsonCore
                 if (dim.Pts.Count < 2)
                     continue;
                 linear++;
-                int na = NearestNode(net, dim.Pts[0], 300.0 / f);
-                int nb = NearestNode(net, dim.Pts[1], 300.0 / f);
-                if (na < 0 || nb < 0)
+                // A dimension line sits OFFSET from the wall on its extension lines (and hand-drawn/
+                // AI endpoints wobble), so match the span end to the nearest wall node with a tolerance
+                // that scales with the span — otherwise every real-world dimension reads "spans nothing".
+                double snap = Math.Max(800.0 / f, dim.Measurement * 0.1);
+                int na = NearestNode(net, dim.Pts[0], snap);
+                int nb = NearestNode(net, dim.Pts[1], snap);
+                if (na < 0 || nb < 0 || na == nb)
                 {
-                    problems.Add($"a {mm:0} mm dimension spans nothing in the wall network");
+                    problems.Add($"a {mm:0} mm dimension's endpoints don't line up with any wall — " +
+                                 "check that wall's trace");
                     continue;
                 }
                 double drawn = net.Nodes[na].DistanceTo(net.Nodes[nb]);
