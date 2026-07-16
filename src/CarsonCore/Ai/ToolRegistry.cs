@@ -96,6 +96,23 @@ namespace CarsonCore
                         ("hatch", "boolean", "Poché the wall faces; default false.")),
                     "points"),
 
+                Def("edit_wall",
+                    "Move, extend, shorten or reshape an EXISTING wall by replacing its centerline outright — " +
+                    "the deterministic alternative to the LISP-editorial path for 'shift/extend/shorten this " +
+                    "wall'. Pass at:[[x,y]] (one point on or near the wall's CURRENT centerline — from " +
+                    "resolve_target or read_drawing) to identify which wall, and points:[[x,y],…] for its NEW " +
+                    "centerline (same convention as draw_wall: the whole centerline, not a delta/offset). " +
+                    "Openings already hosted on the wall stay at the same distance-along and re-home onto the " +
+                    "new geometry automatically; the wall (and any room whose boundary depends on it) heals/" +
+                    "re-traces once afterward. Points over a floor xref route the edit into that floor's file. " +
+                    "Never fall back to reading/editing the canonical .lsp for a plain wall move — this tool " +
+                    "IS the direct engine path.",
+                    AddPointsProp(
+                        PropsWithPoints("points", "The wall's NEW centerline [[x,y],[x,y],…], at least two points.",
+                            ("width", "number", "Optional: also change the wall's width in mm.")),
+                        "at", "One point on/near the wall's CURRENT centerline, identifying which wall to edit."),
+                    "at", "points"),
+
                 Def("create_column_layout",
                     "Place one or many structural columns, one at each [x,y] point (e.g. the corner/junction points " +
                     "from resolve_target). Columns get XData, land on the COLS layer and the walls heal around them " +
@@ -437,6 +454,7 @@ namespace CarsonCore
                 case "read_drawing": return ReadDrawing(a);
                 case "resolve_target": return ResolveTarget(a);
                 case "draw_wall": return DrawWall(a);
+                case "edit_wall": return EditWall(a);
                 case "create_column_layout": return CreateColumnLayout(a);
                 case "delete_columns": return DeleteColumns(a);
                 case "delete_objects": return DeleteObjects(a);
@@ -540,6 +558,116 @@ namespace CarsonCore
             WallHealer.Heal();
             WallReactor.Start();
             return $"wall drawn: {pts.Count} points, width {width:0.#}, {role}";
+        }
+
+        /// <summary>Move/extend/shorten/reshape an EXISTING wall by replacing its centerline
+        /// outright — the deterministic path that used to force every wall edit through the
+        /// LISP-editorial round-trip (read_lsp_script/read_lsp_region/apply_lsp_edit) even for a
+        /// plain "shift this wall 1m" request.</summary>
+        private static string EditWall(JsonObject a)
+        {
+            List<Point3d> at = Pts(a, "at");
+            if (at.Count == 0)
+                return "error: pass at:[[x,y]] — one point on/near the wall's CURRENT centerline " +
+                       "(from resolve_target or read_drawing)";
+            List<Point3d> newPts = Pts(a, "points");
+            if (newPts.Count < 2)
+                return "error: need at least two [x,y] points for the wall's NEW centerline";
+            double newWidth = Num(a, "width", 0);
+            Point3d pick = at[0];
+
+            // Stage 13 routing — the wall may live in a floor xref; edit it in that floor's FILE.
+            ProjectEdit.FloorHit? hitOrNull = null;
+            Txn.Run((tr, db) => hitOrNull = ProjectEdit.HitTest(tr, db, pick));
+            if (hitOrNull != null)
+            {
+                ProjectEdit.FloorHit hit = hitOrNull;
+                Point3d filePick = pick - hit.Offset;
+                List<Point3d> filePts = newPts.Select(p => p - hit.Offset).ToList();
+                string? error = null;
+                bool ok = ProjectEdit.EditFloor(hit.AbsPath, (t, d) =>
+                {
+                    error = SetWallCenterline(t, d, filePick, filePts, newWidth);
+                    if (error == null)
+                        WallHealer.HealAll(t, d);
+                });
+                if (!ok)
+                    return $"error: wall edit in {hit.File} failed";
+                return error ?? $"wall centerline updated in {hit.File} ({newPts.Count} points); " +
+                                 "the xref reloads automatically";
+            }
+
+            string? hostError = null;
+            WallReactor.Suspend();
+            try { Txn.Run((tr, db) => hostError = SetWallCenterline(tr, db, pick, newPts, newWidth)); }
+            finally { WallReactor.Resume(); }
+            if (hostError != null)
+                return hostError;
+            WallHealer.Heal();
+            WallReactor.Start();
+            return $"wall centerline updated: {newPts.Count} points" +
+                   (newWidth > 1.0 ? $", width {newWidth:0.#}" : "");
+        }
+
+        /// <summary>Find the wall nearest <paramref name="pick"/> and replace its centerline
+        /// (and optionally its width) in place — same XData GUID, so hosted openings and any
+        /// room boundary traced from this wall re-home/re-trace on the next heal instead of
+        /// orphaning. Returns null on success, an "error: …" string otherwise.</summary>
+        private static string? SetWallCenterline(Transaction tr, Database db, Point3d pick,
+            List<Point3d> newPts, double newWidth)
+        {
+            ObjectId? axisId = FindWallAxisId(tr, db, pick);
+            if (axisId == null)
+                return "error: no wall found near that point — pass at:[[x,y]] closer to the wall's " +
+                       "centerline (use resolve_target or read_drawing to get its exact coordinates)";
+
+            var pl = (Polyline)tr.GetObject(axisId.Value, OpenMode.ForWrite);
+            if (!WallXData.ReadAxis(pl, out Guid id, out string role, out double width, out bool fill))
+                return "error: the found entity isn't a valid wall axis";
+
+            while (pl.NumberOfVertices > newPts.Count)
+                pl.RemoveVertexAt(pl.NumberOfVertices - 1);
+            for (int i = 0; i < newPts.Count; i++)
+            {
+                var p2 = new Point2d(newPts[i].X, newPts[i].Y);
+                if (i < pl.NumberOfVertices)
+                    pl.SetPointAt(i, p2);
+                else
+                    pl.AddVertexAt(i, p2, 0, 0, 0);
+            }
+            if (newWidth > 1.0)
+                width = newWidth;
+            pl.XData = WallXData.AxisXData(id, role, width, fill);
+            return null;
+        }
+
+        /// <summary>Nearest wall axis to a pick point, within a tolerance scaled to the wall's own
+        /// width (mirrors OpeningData.FindHostWall's tolerance so "on the wall" means the same
+        /// thing everywhere).</summary>
+        private static ObjectId? FindWallAxisId(Transaction tr, Database db, Point3d pick)
+        {
+            ObjectId? best = null;
+            double bestDist = double.MaxValue;
+            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+            var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+            foreach (ObjectId oid in ms)
+            {
+                if (!(tr.GetObject(oid, OpenMode.ForRead) is Entity ent) || WallXData.Marker(ent) != WallXData.AxisMarker)
+                    continue;
+                if (!WallXData.ReadAxis(ent, out _, out _, out double width, out _))
+                    continue;
+                List<Point3d> centerline = WallXData.ReadCenterline(ent);
+                if (centerline.Count < 2)
+                    continue;
+                WallBuilder.ClosestAlong(centerline, pick, out _, out double perp);
+                double tol = Math.Max(width * 0.5 + 150.0, 600.0);
+                if (perp <= tol && perp < bestDist)
+                {
+                    bestDist = perp;
+                    best = oid;
+                }
+            }
+            return best;
         }
 
         private static string CreateColumnLayout(JsonObject a)
@@ -739,6 +867,17 @@ namespace CarsonCore
         /// hit takes its whole region (same CARSON_LSP stamp) with it; a stair takes its record +
         /// schedules; a column takes its poché.</summary>
         private static int EraseObjectsNear(Transaction tr, Database db, List<Point3d> pts, double tol,
+            string kind, List<string> what)
+        {
+            // A-AREA (room boundaries) is locked (see LayerStandards.Standard) so a deliberate
+            // delete_objects here — the one legitimate erase path outside RoomBuilder.Draw's own
+            // regen — needs it unlocked for its duration.
+            LayerStandards.SetLocked(tr, db, RoomBuilder.BoundaryLayer, false);
+            try { return EraseObjectsNearCore(tr, db, pts, tol, kind, what); }
+            finally { LayerStandards.SetLocked(tr, db, RoomBuilder.BoundaryLayer, true); }
+        }
+
+        private static int EraseObjectsNearCore(Transaction tr, Database db, List<Point3d> pts, double tol,
             string kind, List<string> what)
         {
             var kinds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -1410,7 +1549,7 @@ namespace CarsonCore
             {
                 // Trace the enclosing wall loop (outside any transaction — same as CCROOM).
                 // TraceBoundary only sees what is on screen, so retry zoomed to the point.
-                boundary = ZoomedRetry(pt, () => RoomBuilder.Detect(ed, pt),
+                boundary = RoomBuilder.ZoomedRetry(pt, () => RoomBuilder.Detect(ed, pt),
                                         b => b != null && b.Count >= 3);
                 if (boundary == null || boundary.Count < 3)
                     return "error: no enclosed wall loop found around that point — the walls may not " +
@@ -1762,7 +1901,7 @@ namespace CarsonCore
             // 3) Fallback — trace like CCHATCH. TraceBoundary only sees what is ON SCREEN, so if
             //    the first attempt finds nothing the view is briefly zoomed to the point and restored.
             Editor ed = AcadApp.DocumentManager.MdiActiveDocument.Editor;
-            DBObjectCollection? bounds = ZoomedRetry(pt, () =>
+            DBObjectCollection? bounds = RoomBuilder.ZoomedRetry(pt, () =>
             {
                 try { return ed.TraceBoundary(pt, false); }
                 catch { return null; }
@@ -1779,38 +1918,6 @@ namespace CarsonCore
             return traced > 0
                 ? $"hatched with {pattern}{colorNote} at scale {scale:0.#} on {Hatching.Layer}"
                 : "error: boundary traced but the hatch could not be built";
-        }
-
-        /// <summary>Run <paramref name="attempt"/>; if the result fails <paramref name="ok"/>, zoom
-        /// the view to a window around <paramref name="pt"/>, retry, and RESTORE the user's view.
-        /// Editor boundary tracing (TraceBoundary — hatch_area, create_room) only detects entities
-        /// visible on screen, which made those tools fail whenever the user happened to be zoomed
-        /// elsewhere.</summary>
-        private static T ZoomedRetry<T>(Point3d pt, Func<T> attempt, Func<T, bool> ok)
-        {
-            T result = attempt();
-            if (ok(result))
-                return result;
-            Editor ed = AcadApp.DocumentManager.MdiActiveDocument.Editor;
-            ViewTableRecord? saved = null;
-            try
-            {
-                saved = ed.GetCurrentView();
-                var v = (ViewTableRecord)saved.Clone();
-                double aspect = saved.Width > 1e-6 && saved.Height > 1e-6 ? saved.Width / saved.Height : 1.5;
-                v.CenterPoint = new Point2d(pt.X, pt.Y);
-                v.Height = 30000.0;
-                v.Width = 30000.0 * aspect;
-                ed.SetCurrentView(v);
-                result = attempt();
-            }
-            catch { }
-            finally
-            {
-                if (saved != null)
-                    try { ed.SetCurrentView(saved); } catch { }
-            }
-            return result;
         }
 
         private static string PlaceComponent(JsonObject a)
@@ -1977,6 +2084,14 @@ namespace CarsonCore
             params (string N, string T, string D)[] rest)
         {
             JsonObject o = Props(rest);
+            return AddPointsProp(o, pointsName, pointsDesc);
+        }
+
+        /// <summary>Add a second (or third…) [[x,y],…] points-array property to an existing schema —
+        /// for tools like edit_wall that need one point array to IDENTIFY a target and another to
+        /// give its new geometry.</summary>
+        private static JsonObject AddPointsProp(JsonObject o, string pointsName, string pointsDesc)
+        {
             o[pointsName] = new JsonObject
             {
                 ["type"] = "array",

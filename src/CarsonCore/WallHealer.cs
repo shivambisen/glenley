@@ -86,6 +86,30 @@ namespace CarsonCore
             var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
             var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
 
+            // EXT-WALLS/INT-WALLS are locked (see LayerStandards.Standard) so a user grip-edit of
+            // the derived face can never be silently reverted by the next heal — this regen is the
+            // one legitimate writer, so it unlocks for its own duration and always relocks, even if
+            // it throws partway through.
+            SetFaceLayersLocked(tr, db, false);
+            try
+            {
+                HealBody(tr, db, ms, scope);
+            }
+            finally
+            {
+                SetFaceLayersLocked(tr, db, true);
+            }
+        }
+
+        private static void SetFaceLayersLocked(Transaction tr, Database db, bool locked)
+        {
+            LayerStandards.SetLocked(tr, db, "EXT-WALLS", locked);
+            LayerStandards.SetLocked(tr, db, "INT-WALLS", locked);
+        }
+
+        private static void HealBody(Transaction tr, Database db, BlockTableRecord ms, Func<Point3d, bool> scope)
+        {
+
             var extMasters = new List<Axis>();
             var intMasters = new List<Axis>();
             var byId = new Dictionary<Guid, Axis>();

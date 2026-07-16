@@ -55,6 +55,10 @@ Working rules:
   matches, when a plural covers all matches, or when the user supplied explicit
   coordinates/handles. NEVER fabricate geometry and NEVER pick a target by guesswork.
 - The 'Drawing state after this step' / SELF-TEST lines are your verification — report from them.
+- Moving, extending, shortening or reshaping an EXISTING wall is edit_wall (at=[[x,y]] a point on
+  its current centerline, points=[[x,y],...] its new centerline) — NOT the LISP-editorial path.
+  Openings hosted on it re-home and any room traced from it re-traces automatically on the heal.
+  Never read/edit the canonical .lsp for a plain wall move.
 - LISP-EDITORIAL fallback (when NO tool expresses the change, e.g. nudging one line of a stair):
   read_lsp_script / read_lsp_region locate the object's region in the floor's canonical .lsp
   (entmake dialect: LINE/LWPOLYLINE/CIRCLE/ARC/TEXT; FILE coordinates — host = file + xref shift).
@@ -202,6 +206,10 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
                         break;
                     case "provider":
                         LlmAuth.SetProvider(msg?["value"]?.GetValue<string>() == "api" ? "api" : "subscription");
+                        PushStatus();
+                        break;
+                    case "mode":
+                        LlmClient.SetMode(msg?["value"]?.GetValue<string>() == "thinking" ? "thinking" : "quick");
                         PushStatus();
                         break;
                     case "reset":
@@ -618,6 +626,7 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
                 ["type"] = "status",
                 ["provider"] = LlmAuth.ProviderName,
                 ["model"] = LlmClient.Model,
+                ["mode"] = LlmClient.Mode,
                 ["credentials_ok"] = ok,
                 ["credentials_error"] = ok ? string.Empty : err,
             });

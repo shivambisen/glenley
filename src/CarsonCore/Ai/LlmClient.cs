@@ -64,6 +64,34 @@ namespace CarsonCore
             }
         }
 
+        /// <summary>Palette speed toggle — "quick" (thinking off, low effort: fast tool-call turns
+        /// for routine drafting) or "thinking" (adaptive thinking, high effort: deeper reasoning
+        /// for ambiguous/complex requests). env CARSON_LLM_MODE, else HKCU\Software\CarsonCore\LlmMode,
+        /// else "quick" (most palette turns are routine draw/edit calls, not hard reasoning).</summary>
+        internal static string Mode
+        {
+            get
+            {
+                string? v = Environment.GetEnvironmentVariable("CARSON_LLM_MODE");
+                if (!string.IsNullOrWhiteSpace(v)) return v!;
+                try { v = Registry.CurrentUser.OpenSubKey(@"Software\CarsonCore")?.GetValue("LlmMode") as string; }
+                catch { v = null; }
+                return string.Equals(v, "thinking", StringComparison.OrdinalIgnoreCase) ? "thinking" : "quick";
+            }
+        }
+
+        /// <summary>Persist the palette's quick/thinking toggle.</summary>
+        internal static void SetMode(string mode)
+        {
+            string v = string.Equals(mode, "thinking", StringComparison.OrdinalIgnoreCase) ? "thinking" : "quick";
+            try
+            {
+                using RegistryKey key = Registry.CurrentUser.CreateSubKey(@"Software\CarsonCore");
+                key.SetValue("LlmMode", v);
+            }
+            catch { /* registry unavailable — falls back to the in-process default next read */ }
+        }
+
         /// <summary>One assistant turn: POSTs the conversation, streams the reply. Every stream
         /// event is pushed to <paramref name="onEvent"/>: {type:"text", content} deltas,
         /// {type:"token_usage", …} accounting (with the cache breakdown for the badges). Returns
@@ -198,6 +226,15 @@ namespace CarsonCore
                 ["system"] = system,
                 ["messages"] = msgs
             };
+
+            // Quick/Thinking toggle (chat.html mode chip). Sonnet 5 runs adaptive thinking by
+            // default when "thinking" is omitted — fine for "Thinking" mode, but that's the wrong
+            // default for routine draw/edit turns, so "Quick" disables it explicitly and drops
+            // effort to "low" for fast, cheap tool-call turns. "Thinking" asks for the deepest
+            // reasoning Sonnet 5 offers on agentic/tool-calling work.
+            bool quick = string.Equals(Mode, "quick", StringComparison.OrdinalIgnoreCase);
+            body["thinking"] = new JsonObject { ["type"] = quick ? "disabled" : "adaptive" };
+            body["output_config"] = new JsonObject { ["effort"] = quick ? "low" : "xhigh" };
 
             // Tool definitions are static per build — a breakpoint on the LAST tool caches the
             // whole tools block (it precedes system in Anthropic's prompt order, so the system

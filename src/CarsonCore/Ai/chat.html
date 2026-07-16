@@ -68,6 +68,7 @@
   }
   .chip:hover { border-color: var(--ink); color: var(--ink); box-shadow: 2px 2px 0 var(--border); }
   .chip.on { border-color: var(--ink); color: var(--ink); }
+  select.chip { appearance: none; -webkit-appearance: none; outline: none; }
 
   /* Developer-only chrome (provider/log/restore/clear chips, token badges): hidden for the
      drafting user, shown by the DEV toggle. The session-cost / context readouts are gone from
@@ -225,6 +226,10 @@
     </span>
     <span class="model" id="model"></span>
     <span class="actions">
+      <select class="chip" id="modeSel" title="Response mode: Quick answers fast with no extended reasoning; Thinking reasons more deeply before acting on complex requests">
+        <option value="quick">QUICK</option>
+        <option value="thinking">THINKING</option>
+      </select>
       <button class="icon-btn" id="theme" title="Toggle light / dark">
         <svg class="icon-moon" width="13" height="13" viewBox="0 0 24 24" fill="none"><path d="M21 12.5A8.5 8.5 0 1 1 11.5 3 7 7 0 0 0 21 12.5z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"></path></svg>
         <svg class="icon-sun" width="13" height="13" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="4.5" stroke="currentColor" stroke-width="1.6"></circle><path d="M12 2v2.5M12 19.5V22M4.2 4.2l1.8 1.8M18 18l1.8 1.8M2 12h2.5M19.5 12H22M4.2 19.8 6 18M18 6l1.8-1.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"></path></svg>
@@ -295,6 +300,7 @@
   var log = document.getElementById('log');
   var input = document.getElementById('input');
   var provBtn = document.getElementById('prov');
+  var modeSel = document.getElementById('modeSel');
   var resetBtn = document.getElementById('reset');
   var modelEl = document.getElementById('model');
   var warnEl = document.getElementById('warn');
@@ -493,6 +499,7 @@
         provBtn.textContent = provider === 'api' ? 'API' : 'SUB';
         provBtn.classList.toggle('on', provider === 'api');
         modelEl.textContent = evt.model;
+        modeSel.value = evt.mode === 'thinking' ? 'thinking' : 'quick';
         if (!evt.credentials_ok) {
           warnEl.style.display = 'block';
           warnEl.textContent = evt.credentials_error;
@@ -578,6 +585,9 @@
   sendBtn.addEventListener('click', send);
   provBtn.addEventListener('click', function () {
     post({ type: 'provider', value: provider === 'api' ? 'subscription' : 'api' });
+  });
+  modeSel.addEventListener('change', function () {
+    post({ type: 'mode', value: modeSel.value === 'thinking' ? 'thinking' : 'quick' });
   });
   resetBtn.addEventListener('click', function () { post({ type: 'reset' }); });
   themeBtn.addEventListener('click', function () { document.body.classList.toggle('light'); });

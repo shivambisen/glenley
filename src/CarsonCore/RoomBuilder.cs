@@ -20,6 +20,39 @@ namespace CarsonCore
         /// <summary>Door-to-boundary tolerance (an opening centre sits ~½ wall off the inner face).</summary>
         private const double DoorTol = 450.0;
 
+        /// <summary>Run <paramref name="attempt"/>; if the result fails <paramref name="ok"/>, zoom the
+        /// view to a window around <paramref name="pt"/>, retry, and RESTORE the user's view.
+        /// <see cref="Detect"/> (Editor.TraceBoundary) only sees entities visible on screen — this
+        /// covers both the first trace (create_room / hatch_area) and the post-heal re-trace in
+        /// <see cref="Refresh"/>, so a wall edit made off-screen doesn't leave the room boundary
+        /// silently stale.</summary>
+        internal static T ZoomedRetry<T>(Point3d pt, Func<T> attempt, Func<T, bool> ok)
+        {
+            T result = attempt();
+            if (ok(result))
+                return result;
+            Editor ed = Application.DocumentManager.MdiActiveDocument.Editor;
+            ViewTableRecord saved = null;
+            try
+            {
+                saved = ed.GetCurrentView();
+                var v = (ViewTableRecord)saved.Clone();
+                double aspect = saved.Width > 1e-6 && saved.Height > 1e-6 ? saved.Width / saved.Height : 1.5;
+                v.CenterPoint = new Point2d(pt.X, pt.Y);
+                v.Height = 30000.0;
+                v.Width = 30000.0 * aspect;
+                ed.SetCurrentView(v);
+                result = attempt();
+            }
+            catch { }
+            finally
+            {
+                if (saved != null)
+                    try { ed.SetCurrentView(saved); } catch { }
+            }
+            return result;
+        }
+
         /// <summary>Trace the closed loop around <paramref name="seed"/>; smallest positive area wins.
         /// Must be called OUTSIDE a transaction (mirrors CCHATCH). Returns null if nothing encloses it.</summary>
         public static List<Point3d> Detect(Editor ed, Point3d seed)
@@ -149,29 +182,40 @@ namespace CarsonCore
             return ids;
         }
 
-        /// <summary>Erase + redraw the room's boundary polyline (A-AREA) and, if tagged, its label.</summary>
+        /// <summary>Erase + redraw the room's boundary polyline (A-AREA) and, if tagged, its label.
+        /// A-AREA is locked (see LayerStandards.Standard) so the boundary can never be grip-edited
+        /// out of sync with the walls it was traced from — this regen is the one legitimate writer,
+        /// so it unlocks for its own duration and always relocks, even if it throws partway.</summary>
         public static void Draw(Transaction tr, Database db, RoomRecord r)
         {
-            EraseTagged(tr, db, WallXData.RoomMarker, r.Id);
-            EraseTagged(tr, db, WallXData.RoomTagMarker, r.Id);
-            WallXData.EnsureRegApp(tr, db);
-
-            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
-            var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
-
-            if (r.Boundary.Count >= 3)
+            LayerStandards.EnsureLayer(tr, db, BoundaryLayer);
+            LayerStandards.SetLocked(tr, db, BoundaryLayer, false);
+            try
             {
-                LayerStandards.EnsureLayer(tr, db, BoundaryLayer);
-                var pl = new Polyline { Layer = BoundaryLayer, Closed = true };
-                for (int i = 0; i < r.Boundary.Count; i++)
-                    pl.AddVertexAt(i, new Point2d(r.Boundary[i].X, r.Boundary[i].Y), 0, 0, 0);
-                ms.AppendEntity(pl);
-                tr.AddNewlyCreatedDBObject(pl, true);
-                pl.XData = WallXData.IdXData(WallXData.RoomMarker, r.Id);
-            }
+                EraseTagged(tr, db, WallXData.RoomMarker, r.Id);
+                EraseTagged(tr, db, WallXData.RoomTagMarker, r.Id);
+                WallXData.EnsureRegApp(tr, db);
 
-            if (r.HasTag)
-                DrawTag(tr, db, ms, r);
+                var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+                var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+
+                if (r.Boundary.Count >= 3)
+                {
+                    var pl = new Polyline { Layer = BoundaryLayer, Closed = true };
+                    for (int i = 0; i < r.Boundary.Count; i++)
+                        pl.AddVertexAt(i, new Point2d(r.Boundary[i].X, r.Boundary[i].Y), 0, 0, 0);
+                    ms.AppendEntity(pl);
+                    tr.AddNewlyCreatedDBObject(pl, true);
+                    pl.XData = WallXData.IdXData(WallXData.RoomMarker, r.Id);
+                }
+
+                if (r.HasTag)
+                    DrawTag(tr, db, ms, r);
+            }
+            finally
+            {
+                LayerStandards.SetLocked(tr, db, BoundaryLayer, true);
+            }
         }
 
         private static void DrawTag(Transaction tr, Database db, BlockTableRecord ms, RoomRecord r)
@@ -235,10 +279,13 @@ namespace CarsonCore
             if (rooms == null || rooms.Count == 0)
                 return;
 
-            // Re-trace each room from its seed (must be outside a transaction).
+            // Re-trace each room from its seed (must be outside a transaction). Zoom-retry: a wall
+            // move that lands outside the current viewport otherwise makes TraceBoundary fail
+            // silently, leaving the room's OLD boundary redrawn as if nothing changed.
             foreach (RoomRecord r in rooms)
             {
-                List<Point3d> b = Detect(doc.Editor, r.Seed);
+                List<Point3d> b = ZoomedRetry(r.Seed, () => Detect(doc.Editor, r.Seed),
+                    res => res != null && res.Count >= 3);
                 if (b != null && b.Count >= 3)
                     r.Boundary = b;
             }

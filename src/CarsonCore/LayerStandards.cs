@@ -6,18 +6,21 @@ using Autodesk.AutoCAD.DatabaseServices;
 
 namespace CarsonCore
 {
-    /// <summary>One layer's standard definition: name, ACI color index, and linetype.</summary>
+    /// <summary>One layer's standard definition: name, ACI color index, linetype, and whether it
+    /// starts locked (derived-only geometry the user must never grip-edit directly).</summary>
     public readonly struct LayerDef
     {
         public string Name { get; }
         public short Aci { get; }
         public string Linetype { get; }
+        public bool Locked { get; }
 
-        public LayerDef(string name, short aci, string linetype)
+        public LayerDef(string name, short aci, string linetype, bool locked = false)
         {
             Name = name;
             Aci = aci;
             Linetype = linetype;
+            Locked = locked;
         }
     }
 
@@ -33,8 +36,13 @@ namespace CarsonCore
         /// <summary>The standard layer set. ACI colors are chosen to be visually distinct.</summary>
         public static readonly IReadOnlyList<LayerDef> Standard = new List<LayerDef>
         {
-            new LayerDef("EXT-WALLS", 7, Continuous),   // white/black  – exterior walls
-            new LayerDef("INT-WALLS", 8, Continuous),   // dark gray    – interior walls
+            // Locked: the double-line wall face is DERIVED (WallHealer regenerates it wholesale
+            // from the AXIS centerline on every heal). Grip-editing it directly would look like it
+            // worked, then get silently erased and redrawn from the untouched AXIS on the next
+            // heal — the user's edit vanishes and every tool keeps reporting the old geometry.
+            // Locking forces edits onto the AXIS/CENTERLINE layer, the actual editable master.
+            new LayerDef("EXT-WALLS", 7, Continuous, locked: true),   // white/black  – exterior walls
+            new LayerDef("INT-WALLS", 8, Continuous, locked: true),   // dark gray    – interior walls
             new LayerDef("A-DOOR",    4, Continuous),   // cyan         – doors
             new LayerDef("A-GLAZ",    5, Continuous),   // blue         – glazing / windows
             new LayerDef("A-SECT",    2, Continuous),   // yellow       – section markers
@@ -50,7 +58,10 @@ namespace CarsonCore
             new LayerDef("A-FLOR-FIXT", 4, Continuous), // cyan         – plumbing fixtures
             new LayerDef("A-EQPM",    5, Continuous),   // blue         – appliances / equipment
             new LayerDef("A-SITE",    3, Continuous),   // green        – car / solar (external)
-            new LayerDef("A-AREA",    30, Continuous),  // orange       – room boundaries / area
+            // Locked: same reasoning as EXT/INT-WALLS above — RoomBuilder regenerates the boundary
+            // wholesale from its wall-loop trace on every heal, and it sits close enough to the wall
+            // centerline that leaving it grippable competes for picks with the wall's real master.
+            new LayerDef("A-AREA",    30, Continuous, locked: true),  // orange – room boundaries / area
             new LayerDef("S-BEAM",    30, "HIDDEN"),    // orange dashed – beams (overhead in plan)
             new LayerDef("S-SLAB",    8,  Continuous),  // gray         – floor slabs
             new LayerDef("S-FNDN",    2,  Continuous),  // yellow       – plinth / foundation
@@ -87,7 +98,20 @@ namespace CarsonCore
             lt.UpgradeOpen();
             ObjectId id = lt.Add(ltr);
             tr.AddNewlyCreatedDBObject(ltr, true);
+            ltr.IsLocked = def.Locked;   // set after append — IsLocked can't be set pre-add
             return id;
+        }
+
+        /// <summary>Lock or unlock a layer for the duration of a programmatic derived-geometry
+        /// regen (see EXT-WALLS/INT-WALLS in <see cref="Standard"/>). No-op if the layer doesn't
+        /// exist yet — nothing to unlock before its first heal creates it.</summary>
+        public static void SetLocked(Transaction tr, Database db, string name, bool locked)
+        {
+            var lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+            if (!lt.Has(name))
+                return;
+            var ltr = (LayerTableRecord)tr.GetObject(lt[name], OpenMode.ForWrite);
+            ltr.IsLocked = locked;
         }
 
         /// <summary>Ensure every standard layer exists. Idempotent.</summary>

@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json.Nodes;
+using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.EditorInput;
 using Autodesk.AutoCAD.Geometry;
 using Autodesk.AutoCAD.Runtime;
@@ -836,6 +837,71 @@ namespace CarsonCore
                 return false;
             }
 
+            // FIELD REGRESSION — a user grip-editing the visible double-line wall FACE directly in
+            // AutoCAD used to look like it worked, then get silently erased and redrawn from the
+            // untouched AXIS centerline on the very next heal (FACE is fully derived) — every tool
+            // kept reporting the pre-edit geometry with no error at all. EXT-WALLS/INT-WALLS are
+            // now locked so that edit path is blocked outright; CENTERLINE (the true master) stays
+            // editable. HealAll unlocks/relocks around its own regen (proven by ModelCases having
+            // already run one heal above without throwing).
+            Case(r, "layers: EXT/INT-WALLS locked after heal, CENTERLINE stays editable", () =>
+            {
+                bool extLocked = false, intLocked = false, centerlineLocked = true;
+                Txn.Run((tr, db) =>
+                {
+                    var lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+                    extLocked = ((LayerTableRecord)tr.GetObject(lt["EXT-WALLS"], OpenMode.ForRead)).IsLocked;
+                    intLocked = ((LayerTableRecord)tr.GetObject(lt["INT-WALLS"], OpenMode.ForRead)).IsLocked;
+                    centerlineLocked = ((LayerTableRecord)tr.GetObject(lt["CENTERLINE"], OpenMode.ForRead)).IsLocked;
+                });
+                return Expect(extLocked && intLocked && !centerlineLocked,
+                    $"EXT-WALLS locked={extLocked} INT-WALLS locked={intLocked} CENTERLINE locked={centerlineLocked}");
+            });
+
+            // FIELD REGRESSION — the room boundary (A-AREA, "the orange area line") sat close
+            // enough to the wall centerline that it competed for grip-picks with the true editable
+            // master, AND RoomBuilder.Refresh's re-trace after a wall heal used the view-dependent
+            // Editor.TraceBoundary with no zoom-retry (unlike create_room/hatch_area), so a wall
+            // move made off-screen silently kept redrawing the room's OLD boundary. A-AREA is now
+            // locked (same reasoning as EXT/INT-WALLS above) and RoomBuilder.Draw unlocks/relocks
+            // around its own regen — proven here by drawing a room and then erasing it via
+            // delete_objects kind=room, which must still succeed despite the lock.
+            Case(r, "layers: A-AREA locked after RoomBuilder.Draw; delete_objects still erases a room", () =>
+            {
+                var rec = new RoomRecord
+                {
+                    Id = Guid.NewGuid(),
+                    Name = "Test",
+                    Seed = new Point3d(300, 3500, 0),
+                    Boundary = new List<Point3d>
+                    {
+                        new Point3d(100, 3000, 0), new Point3d(1500, 3000, 0),
+                        new Point3d(1500, 4500, 0), new Point3d(100, 4500, 0),
+                    },
+                };
+                Txn.Run((tr, db) =>
+                {
+                    RoomStore.Save(tr, db, rec);
+                    RoomBuilder.Draw(tr, db, rec);
+                });
+
+                bool areaLocked = false;
+                Txn.Run((tr, db) =>
+                {
+                    var lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+                    areaLocked = ((LayerTableRecord)tr.GetObject(lt[RoomBuilder.BoundaryLayer], OpenMode.ForRead)).IsLocked;
+                });
+
+                string del = ToolRegistry.Execute("delete_objects", new JsonObject
+                {
+                    ["points"] = new JsonArray { new JsonArray { 300.0, 3500.0 } },
+                    ["kind"] = "room",
+                });
+
+                return Expect(areaLocked && !del.StartsWith("error", StringComparison.OrdinalIgnoreCase),
+                    $"areaLocked={areaLocked} delete_result='{del}'");
+            });
+
             // FIELD REGRESSION — a NON-PROJECT drawing (fresh template, no CCLEVEL yet) has no
             // floor list; the resolver must search the HOST drawing itself. Before the fix every
             // resolve here answered "No X found in the searched floor(s)" for entities that
@@ -926,6 +992,56 @@ namespace CarsonCore
                 ResolvedIntent i = Resolve("delete all the staircases");
                 return Expect(i.TargetPoints.Count == 2 && i.ClarifyingQuestion.Length == 0,
                     $"points={i.TargetPoints.Count} q='{i.ClarifyingQuestion}'");
+            });
+
+            // FIELD REGRESSION — a wall move used to force every edit through the LISP-editorial
+            // round-trip (read_lsp_script/read_lsp_region/apply_lsp_edit) even for a plain "shift
+            // this wall" request, and in the field the model got stuck presenting a hand-written
+            // diff without ever finishing the edit. edit_wall replaces a wall's centerline
+            // outright: the opening hosted on it stays at the same distance-along and re-homes
+            // onto the new geometry (PosDist is relative to the centerline, by design — see
+            // OpeningRecord). Far offset (x=15000) — clear of the synthetic model and every
+            // ingest build case.
+            Case(r, "edit_wall: replacing a wall's centerline re-homes its hosted opening", () =>
+            {
+                Guid wallId = Guid.Empty;
+                Guid doorId = Guid.NewGuid();
+                Txn.Run((tr, db) =>
+                {
+                    wallId = WallBuilder.CreateAxis(tr, db,
+                        new List<Point3d> { new Point3d(15000, 0, 0), new Point3d(15000, 4000, 0) },
+                        150, "INT-WALLS", false);
+                    OpeningStore.Save(tr, db, new OpeningRecord
+                    {
+                        Id = doorId, Family = "door", TypeKey = "single-swing",
+                        HostId = wallId, PosDist = 2000, Width = 900, Hand = 0,
+                    });
+                });
+                WallHealer.Heal();
+
+                string result = ToolRegistry.Execute("edit_wall", new JsonObject
+                {
+                    ["at"] = new JsonArray { new JsonArray { 15000.0, 2000.0 } },
+                    ["points"] = new JsonArray
+                    {
+                        new JsonArray { 15500.0, 0.0 }, new JsonArray { 15500.0, 4000.0 },
+                    },
+                });
+
+                WallMaster? moved = null;
+                Point3d doorCenter = Point3d.Origin;
+                Txn.Run((tr, db) =>
+                {
+                    moved = WallBuilder.GetMaster(tr, db, wallId);
+                    OpeningRecord? rec = OpeningStore.LoadAll(tr, db).Find(o => o.Id == doorId);
+                    if (moved != null && rec != null)
+                        WallBuilder.PointAtDist(moved.Centerline, rec.PosDist, out doorCenter, out _);
+                });
+
+                bool wallMoved = moved != null && Math.Abs(moved.Centerline[0].X - 15500.0) < 1.0;
+                bool doorFollowed = Math.Abs(doorCenter.X - 15500.0) < 1.0;
+                return Expect(!result.StartsWith("error", StringComparison.OrdinalIgnoreCase) && wallMoved && doorFollowed,
+                    $"result='{result}' wallX={(moved != null ? moved.Centerline[0].X : -1):0} doorX={doorCenter.X:0}");
             });
 
             return true;
