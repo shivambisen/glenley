@@ -83,6 +83,7 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCADOPT` | **Adopt a non-Carson DWG as CC objects** (Stage 24): scan the active drawing (`All`/`Selection`) or a side-loaded `File` — double-line walls recover from parallel-line pairs at their **measured** widths, single lines via the Stage-22 path, columns/swings/blocks/labels via the shared classifier; collinear runs **merge into one wall** through junctions and across door gaps, EXT/INT comes from **loop adjacency**, enclosed loops become named rooms, dimensions verify the recovered geometry, source layers map to standards. Already-built objects are skipped — **re-running is idempotent**. Review/build via `CCINGESTREVIEW` / `CCINGESTBUILD`; unknown geometry is flagged, never dropped. |
 | `CCADOPTTEST` | Draw the built-in **vanilla 2BHK** (every wall as two plain face lines, swings, labels, true dims, a column square, a `MYSTERY-01` block) and adopt it — the Stage-24 acceptance loop. |
 | `CCCIRC` / `CCCIRCTEST` | **Circulation & connectivity analysis** (Stage 26): `CCCIRC` builds the deterministic room/door graph for every floor (entrance, rooms, corridors, stair as nodes; doors as edges, probed through the real wall faces) and prints the report — per-room **reachability from the entrance**, the **narrowest width** along each best route (widest-bottleneck routing), **room-through-room** detection (en-suite excepted), **dead-end corridors**, corridor/door widths vs the **KB minimums**, stair reachability per floor + the multi-storey **vertical-link** summary — every violation citing its KB rule id; failing rooms/doors ghost-highlight transiently. The AI calls the same engine as the read-only `analyze_circulation` tool. `CCCIRCTEST` runs the built-in sample plans (healthy 2BHK, blocked room, through-room, 800 mm corridor, dead end) through the engine — no drawing needed. |
+| `CCDESIGNCHECK` / `CCPLACETEST` | **Placement scoring + adjacency + clearances** (Stage 27): `CCDESIGNCHECK` runs the **adjacency check** (the KB's desired-adjacency matrix per building type vs the plan's real door/wall topology — "toilet opens into the kitchen" [ADJ-02], "kitchen not near dining" [ADJ-01]) and the **clearance/offset checks** (door swings that cannot open 90° on any hinge [CLR-02], sliver wall offsets [CLR-04], plot **setbacks** when a SITE/BOUNDARY polyline exists [CLR-01], furniture gaps from real catalog footprints [CLR-03]) over every floor, with measured mm values; failures ghost-highlight. The AI drives the same engines via the read-only `check_adjacency` / `check_clearances` / `score_placement` tools — the last one **scores candidate locations** (stair/room/column…) per aspect (reachability, centrality, fit, not-blocking-openings, grid alignment, vertical stacking) and can **auto-generate ranked candidates** from the plan's public rooms; analysis only, nothing placed. `CCPLACETEST` runs the built-in sample plans through all three engines — no drawing needed. |
 | *(palette brain icon)* / `CCBRAINKB` | **Architect Brain** (Stage 25): the brain icon in the chat palette toggles architect mode on/off (per session, off by default). On → the architect persona wraps the executor prompt and the **rules KB** loads: design questions ("is this stair wide enough?", "can the toilet open into the kitchen?") get **advisory, plan-grounded answers where every judgement cites its rule id + the measured value** (`stair width 1000 >= min 900 [STAIR-01]`). Off → plain executor/finder. `CCBRAINKB` creates/opens the editable KB override (`%LocalAppData%\CarsonCore\architect-rules.json`, seeded from the built-in rules) — **add or re-tune rules with no recompile**; a broken file falls back to the built-ins with a visible note. |
 | `CCFIND` / `CCFINDCLEAR` | **Target finder dry-run** (Stage 16B): a natural-language request → a `ResolvedIntent` with REAL counts + locations, **no changes made**. "add a column at every junction and corner of the ground floor" → loads `2bhk-L0.dwg`, runs the **wall-graph analysis** (corners / T-junctions / X-crossings / endpoints from the same centerline masters the healer unions) and reports "6 corners + 4 T-junctions = 10 candidate points", each carried in `targetPoints`, highlighted with **transient** markers (never in the DWG — `CCFINDCLEAR` erases). Rooms ("the kitchen on L1") and named objects resolve too; a singular "the staircase" matching several **asks which** (ranked active-floor first); a nonexistent target reports not-found. Prints the intent JSON (files, handles, points, proposed tool-call/lisp path, confidence) — the exact contract the executor stage consumes. The chat palette runs the same resolver on action-like messages and presents the dry-run. |
 
@@ -722,6 +723,51 @@ reachable?"* → `analyze_circulation`. Headless: the eval's `circ:` cases asser
 above plus a drawing-backed plan (walls + hosted doors + stored rooms at x≈100000) analyzed
 through the real Stage-16 reader.
 
+## Placement scoring + adjacency + clearances (Stage 27)
+
+The engines that answer *"where should the staircase go / is this a good spot?"*
+(`architect-brain.md` §2–§3) — all pure code over the Stage-16 `FloorModel`, thresholds from the
+same editable KB the persona cites:
+
+- **Placement scoring** (`PlacementEngine.Score`): each candidate location gets a per-aspect
+  breakdown with measured values — *location* (public + reachable room, via the Stage-26 graph;
+  a private bedroom scores 0 [STAIR-05]), *centrality* (distance to the doors' centre of mass),
+  *fit* (the footprint, either orientation, inside the room + wall margin), *openings* (blocking
+  a door/window is fatal [STAIR-07]), *grid alignment* (clustered column lines [STRUCT-01]) and
+  *vertical stacking* (over the other floors' stairs [STAIR-06]). Aspects the plan can't evidence
+  (no columns, no other floors) are **excluded from the total, never awarded** — a score contains
+  no invented evidence. `PlacementEngine.Candidates` **generates** ranked wall-adjacent positions
+  in reachable public rooms (Stage 28's raw material); it ranks, it never places.
+- **Adjacency check** (`AdjacencyCheck.Run`): the KB gained a machine-readable
+  **desired-adjacency matrix** per building type (`"adjacency"` in `architect-rules.json` — data,
+  editable, no recompile): `near` pairs satisfied by a shared wall or connecting door, `no-door`
+  pairs violated by a direct door (toilet → kitchen). Door topology comes from the Stage-26
+  graph, never re-derived; pairs whose room types are absent report *not applicable* instead of
+  being judged.
+- **Clearance/offset checks** (`ClearanceCheck.Run`): **door swings** — the leaf, hung from the
+  real wall face, must sweep 90° inside some room on some hinge (only a door blocked on every
+  side and hand is flagged, since a drafter can flip the hand) [CLR-02]; **sliver wall offsets**
+  under the KB minimum [CLR-04]; **plot setbacks** measured to a site polyline (closed, on a
+  SITE/BOUNDARY/PLOT layer — the reader now captures it) when one exists, never invented
+  [CLR-01]; **furniture gaps** from the real catalog footprints the reader now resolves
+  (unknown types stay 0×0 and are skipped, not guessed) [CLR-03].
+
+The brain drives all three through the read-only `check_adjacency` / `check_clearances` /
+`score_placement` tools (the persona directs design questions to them), and the user through
+`CCDESIGNCHECK`. Samples live in `PlacementSample`, shared by `CCPLACETEST` and the eval.
+
+Non-goals honoured: no chat recommendation flow, no propose-and-place (Stage 28) — every
+engine analyzes and ranks only.
+
+Test: `CCPLACETEST` → the stair scoring shows the central hall spot beating the
+bedroom-window spot with the why (the loser's breakdown reads *inside private 'Bedroom 2'
+[STAIR-05]* and *BLOCKS the 1200 mm window [STAIR-07]*); ranked auto-candidates all land in
+public rooms; the bad-kitchen plan flags *toilet opens directly into the kitchen* [ADJ-02] and
+*kitchen not near dining* [ADJ-01]; the clearance samples fire [CLR-02] (900 door in an
+800-deep store), [CLR-04] (300 mm sliver), [CLR-03] (400 mm sofa gap) and [CLR-01] (900 mm
+setback) — and the healthy 2BHK stays clean. Headless: the eval's `place:` cases assert each of
+those literally.
+
 ## Reactive walls
 
 The **centerline polyline is the editable master** (on the `CENTERLINE` layer, carrying
@@ -828,7 +874,8 @@ carson_2/
       ├─ EvalHarness.cs        # Stage 20/21 — CCEVAL suite (guardrails + resolver + ingest evals)
       ├─ ArchitectBrain.cs     # Stage 25 — brain toggle + architect persona + rules KB + CCBRAINKB
       ├─ architect-rules.json  # Stage 25 — the shipped rules KB (embedded; override via CCBRAINKB)
-      └─ Circulation.cs        # Stage 26 — room/door connectivity graph + checks + CCCIRC/CCCIRCTEST
+      ├─ Circulation.cs        # Stage 26 — room/door connectivity graph + checks + CCCIRC/CCCIRCTEST
+      └─ Placement.cs          # Stage 27 — placement scoring, adjacency + clearance checks, CCDESIGNCHECK/CCPLACETEST
     eval/
       └─ run-eval.ps1          # Stage 20 — headless accoreconsole runner (exit 0 = green)
 ```
@@ -869,7 +916,7 @@ The stage maps in `ai-controller.md` (§1–§10, Stages 13–20) and `plan-inge
 21–24) are complete. What a plan brings — CC-native drawing, a single-line sketch, a photo, or
 a vanilla DWG — Carson can now read, stage, confirm and build.
 
-Phase 6 (`architect-brain.md`) is under way: Stage 25 (brain toggle + persona + rules KB) and
-Stage 26 (circulation & connectivity analysis) are done; still to come are **placement scoring +
-adjacency + clearance checks** (Stage 27) and the **advisory loop with confirm-gated
+Phase 6 (`architect-brain.md`) is under way: Stage 25 (brain toggle + persona + rules KB),
+Stage 26 (circulation & connectivity analysis) and Stage 27 (placement scoring + adjacency +
+clearances) are done; still to come is the **advisory loop with confirm-gated
 propose-and-place** (Stage 28).

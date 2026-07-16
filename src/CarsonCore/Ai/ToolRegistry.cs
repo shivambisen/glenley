@@ -33,7 +33,8 @@ namespace CarsonCore
         /// changed-something self-test. Everything else is mutating.</summary>
         private static readonly HashSet<string> NonMutating = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "read_drawing", "resolve_target", "analyze_circulation", "update_views",
+            "read_drawing", "resolve_target", "analyze_circulation", "check_adjacency",
+            "check_clearances", "score_placement", "update_views",
             "read_lsp_script", "read_lsp_region",
             // Session-only: they edit the STAGED candidate model + its ghost overlay, never the
             // drawing database — only ingest_build materializes anything.
@@ -91,6 +92,40 @@ namespace CarsonCore
                     "and quote its numbers and rule ids in your answer.",
                     Props(("floor", "string", "Optional floor spec (index, 'ground', 'L2', a level/file name); " +
                                               "omit to analyze every floor plus the vertical stair link."))),
+
+                Def("check_adjacency",
+                    "Check the plan's room adjacencies against the KB's desired-adjacency matrix for a building " +
+                    "type (Stage 27): 'near' pairs (kitchen near dining) verified by shared walls / connecting " +
+                    "doors, 'no-door' pairs (a toilet must not open into the kitchen) verified against the real " +
+                    "door topology. READ-ONLY; returns satisfied/violated per pair with KB rule citations. Use " +
+                    "for 'is the layout sensible / can the toilet open there' questions and quote its findings.",
+                    Props(("floor", "string", "Optional floor spec; omit to check every floor."),
+                          ("building", "string", "Building type key (residential, hotel, office, …); " +
+                                                 "default residential."))),
+
+                Def("check_clearances",
+                    "Run the deterministic clearance/offset checks (Stage 27): door swings (a door that cannot " +
+                    "open 90° on any hinge/side), sliver wall offsets, plot setbacks when a site boundary " +
+                    "polyline exists (SITE/BOUNDARY layer), and furniture gaps from real catalog footprints — " +
+                    "each against the KB minimums, with measured mm values and rule citations. READ-ONLY; " +
+                    "failing spots are ghost-highlighted transiently.",
+                    Props(("floor", "string", "Optional floor spec; omit to check every floor."))),
+
+                Def("score_placement",
+                    "Score candidate locations for an element (stair, room, column, …) against the KB rules " +
+                    "(Stage 27): reachability of the containing room, centrality to the circulation core, " +
+                    "footprint fit + wall clearance, not blocking doors/windows, column-grid alignment, and " +
+                    "vertical stacking over other floors' stairs — returning a ranked list with the per-aspect " +
+                    "breakdown and measured values so you can explain WHY one spot beats another. Pass points " +
+                    "to score specific spots, or OMIT points to auto-generate ranked candidates from the plan's " +
+                    "public rooms. READ-ONLY — analysis only, nothing is placed; candidates are ghost-" +
+                    "highlighted. Quote the breakdown lines (they already cite the rules) in your answer.",
+                    PropsWithPoints("points",
+                        "Optional candidate points [[x,y],…] (host mm); omit to auto-generate candidates.",
+                        ("element", "string", "What is being placed: stair (default), room, column, …"),
+                        ("floor", "string", "Optional floor spec; default: the first/only floor."),
+                        ("width", "number", "Footprint width in mm; default 1000 (stair)."),
+                        ("depth", "number", "Footprint depth in mm; default 2000 (stair)."))),
 
                 Def("resolve_target",
                     "Run Carson's deterministic target finder on a natural-language request (e.g. 'every junction and " +
@@ -468,6 +503,13 @@ namespace CarsonCore
                 case "read_drawing": return ReadDrawing(a);
                 case "resolve_target": return ResolveTarget(a);
                 case "analyze_circulation": return CirculationRunner.Run(Str(a, "floor"));
+                case "check_adjacency": return DesignRunner.RunAdjacency(Str(a, "floor"), Str(a, "building"));
+                case "check_clearances": return DesignRunner.RunClearances(Str(a, "floor"));
+                case "score_placement":
+                    List<Point3d> cand = Pts(a, "points");
+                    return DesignRunner.RunPlacement(Str(a, "floor"),
+                        Str(a, "element", "stair"), Num(a, "width", 1000), Num(a, "depth", 2000),
+                        cand.Count > 0 ? cand : null);
                 case "draw_wall": return DrawWall(a);
                 case "edit_wall": return EditWall(a);
                 case "create_column_layout": return CreateColumnLayout(a);

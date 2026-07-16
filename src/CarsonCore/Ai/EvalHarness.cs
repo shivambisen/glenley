@@ -53,6 +53,7 @@ namespace CarsonCore
             AdoptPureCases(r);
             BrainPureCases(r);
             CirculationPureCases(r);
+            PlacementPureCases(r);
             bool synthetic = ModelCases(r);
             if (synthetic)
             {
@@ -1517,6 +1518,112 @@ namespace CarsonCore
                     "the room behind the dead end must also read unreachable [CIRC-01]");
             });
         }
+
+        // ---- Stage 27: placement scoring + adjacency + clearances (pure, shared samples) ----
+
+        private static void PlacementPureCases(Result r)
+        {
+            Case(r, "place: central hall spot outranks the bedroom-window spot, with the why", () =>
+            {
+                var a = new Autodesk.AutoCAD.Geometry.Point3d(2000, 3000, 0);   // living, central
+                var b = new Autodesk.AutoCAD.Geometry.Point3d(7700, 5300, 0);   // bedroom 2, at the window
+                List<ScoredPlacement> scored = PlacementEngine.Score(
+                    PlacementSample.WithWindows(), CircKb(), "stair", 1000, 2000,
+                    new List<Autodesk.AutoCAD.Geometry.Point3d> { a, b });
+                if (scored.Count != 2)
+                    return $"expected 2 scored candidates, got {scored.Count}";
+                ScoredPlacement top = scored[0], low = scored[1];
+                if (Math.Abs(top.At.X - 2000) > 0.5)
+                    return $"the bedroom-window spot outranked the central one ({top.Percent:0} vs {low.Percent:0})";
+                if (top.Percent <= low.Percent)
+                    return $"ranking did not separate the candidates ({top.Percent:0} vs {low.Percent:0})";
+                bool saysWindow = low.Breakdown.Any(x => x.Note.Contains("BLOCKS") && x.Note.Contains("window")
+                                                         && x.Note.Contains("STAIR-07"));
+                bool saysPrivate = low.Breakdown.Any(x => x.Note.Contains("private") && x.Note.Contains("STAIR-05"));
+                return Expect(saysWindow && saysPrivate,
+                    "the loser's breakdown must explain BOTH defects (blocks the window [STAIR-07], private room " +
+                    "[STAIR-05]); got: " + string.Join(" | ", low.Breakdown.Select(x => x.Note)));
+            });
+
+            Case(r, "place: candidate generation proposes ranked, feasible, public-room spots", () =>
+            {
+                List<ScoredPlacement> cands = PlacementEngine.Candidates(
+                    PlacementSample.WithWindows(), CircKb(), "stair", 1000, 2000);
+                if (cands.Count < 2)
+                    return $"expected at least 2 candidates, got {cands.Count}";
+                if (cands.Any(c => !c.Feasible))
+                    return "an infeasible candidate was proposed";
+                if (cands.Any(c => c.Room.Contains("Bedroom") || c.Room.Contains("Toilet")))
+                    return "a candidate landed in a private room: " + string.Join(", ", cands.Select(c => c.Room));
+                for (int i = 1; i < cands.Count; i++)
+                    if (cands[i].Percent > cands[i - 1].Percent + 0.01)
+                        return "candidates are not ranked by score";
+                return null;
+            });
+
+            Case(r, "place: adjacency — toilet opening into the kitchen flagged; kitchen far from dining", () =>
+            {
+                List<KbAdjacency> matrix = RulesKb.ParseAdjacency(RulesKb.DefaultJson());
+                if (!matrix.Any(x => x.Building == "residential"))
+                    return "the shipped KB has no residential adjacency matrix";
+                try
+                {
+                    RulesKb.ParseAdjacency("{ \"adjacency\": [ { \"building\": \"x\" } ] }");
+                    return "a malformed adjacency entry parsed instead of throwing";
+                }
+                catch (InvalidOperationException) { }
+
+                AdjacencyReport rep = AdjacencyCheck.Run(PlacementSample.BadKitchen(), "residential", matrix);
+                bool toiletKitchen = rep.Violations.Any(f => f.Kind == "no-door"
+                    && f.Rule == "ADJ-02" && Pair(f, "toilet", "kitchen"));
+                bool kitchenDining = rep.Violations.Any(f => f.Kind == "near"
+                    && f.Rule == "ADJ-01" && Pair(f, "kitchen", "dining"));
+                bool toiletLivingOk = rep.Findings.Any(f => f.Applicable && f.Ok && Pair(f, "toilet", "living"));
+                return Expect(toiletKitchen && kitchenDining && toiletLivingOk,
+                    $"toilet->kitchen violated={toiletKitchen} kitchen-dining violated={kitchenDining} " +
+                    $"toilet-living ok={toiletLivingOk}: " + rep.Summary());
+            });
+
+            Case(r, "place: healthy 2BHK adjacency — nothing violated, absent types skipped not judged", () =>
+            {
+                AdjacencyReport rep = AdjacencyCheck.Run(CirculationSample.TwoBhk(), "residential",
+                    RulesKb.ParseAdjacency(RulesKb.DefaultJson()));
+                if (rep.Violations.Any())
+                    return "violations on the healthy plan: " + rep.Summary();
+                return Expect(rep.Findings.Any(f => !f.Applicable),
+                    "pairs whose room types are absent must be reported as not-applicable, not judged");
+            });
+
+            Case(r, "place: clearances — blocked swing, sliver walls, sofa gap, tight setback; healthy plan clean", () =>
+            {
+                ClearanceReport swing = ClearanceCheck.Run(PlacementSample.SwingBlocked(), CircKb());
+                if (!swing.Violations.Any(v => v.Contains("CLR-02") && v.Contains("swing")))
+                    return "no [CLR-02] swing violation for the 900 door in the 800-deep store: "
+                           + string.Join(" | ", swing.Violations);
+
+                ClearanceReport sliver = ClearanceCheck.Run(PlacementSample.SliverWalls(), CircKb());
+                if (!sliver.Violations.Any(v => v.Contains("CLR-04") && v.Contains("300")))
+                    return "no [CLR-04] sliver violation with the measured 300 mm gap: "
+                           + string.Join(" | ", sliver.Violations);
+
+                ClearanceReport sofa = ClearanceCheck.Run(PlacementSample.FurnitureClash(), CircKb());
+                if (!sofa.Violations.Any(v => v.Contains("CLR-03") && v.Contains("400")))
+                    return "no [CLR-03] furniture-gap violation with the measured 400 mm: "
+                           + string.Join(" | ", sofa.Violations);
+
+                ClearanceReport site = ClearanceCheck.Run(PlacementSample.WithSite(), CircKb());
+                if (!site.Violations.Any(v => v.Contains("CLR-01") && v.Contains("900")))
+                    return "no [CLR-01] setback violation with the measured 900 mm: "
+                           + string.Join(" | ", site.Violations);
+
+                ClearanceReport clean = ClearanceCheck.Run(PlacementSample.WithWindows(), CircKb());
+                return Expect(clean.Violations.Count == 0,
+                    "false positives on the healthy plan: " + string.Join(" | ", clean.Violations));
+            });
+        }
+
+        private static bool Pair(AdjFinding f, string a, string b)
+            => (f.A == a && f.B == b) || (f.A == b && f.B == a);
 
         /// <summary>Stage 26, drawing-backed: build a REAL two-room plan (walls + hosted doors +
         /// stored rooms) at x≈100000 — past every existing far-offset slot (ingest 20000, trace

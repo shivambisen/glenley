@@ -133,6 +133,10 @@ namespace CarsonCore
         private static readonly HashSet<string> CorridorTypes = new HashSet<string>
             { "corridor", "lobby", "foyer", "stair-core" };
 
+        /// <summary>Whether a room type is private (bedroom/toilet family) — shared by the
+        /// through-room check and the Stage-27 placement rules.</summary>
+        internal static bool IsPrivateType(string type) => PrivateTypes.Contains(type);
+
         /// <summary>Room type used for classification: the stored type when known, else inferred
         /// from the label (ingested plans often carry only names like "Bed 1") — deterministic
         /// keyword mapping, never a guess beyond it.</summary>
@@ -614,7 +618,9 @@ namespace CarsonCore
             return m;
         }
 
-        private static Guid Wall(FloorModel m, double x1, double y1, double x2, double y2, string role)
+        // Internal (not private): PlacementSample (Stage 27) builds its variants from the same
+        // primitives, so the two stages' samples share one construction vocabulary.
+        internal static Guid Wall(FloorModel m, double x1, double y1, double x2, double y2, string role)
         {
             var w = new WallInfo
             {
@@ -625,7 +631,7 @@ namespace CarsonCore
             return w.Id;
         }
 
-        private static void Room(FloorModel m, string name, string type,
+        internal static void Room(FloorModel m, string name, string type,
             double minX, double minY, double maxX, double maxY)
         {
             var b = new List<Point3d>
@@ -640,7 +646,7 @@ namespace CarsonCore
             });
         }
 
-        private static void Door(FloorModel m, Guid wallId, double x, double y, double width)
+        internal static void Door(FloorModel m, Guid wallId, double x, double y, double width)
             => m.Openings.Add(new OpeningInfo
             {
                 Id = Guid.NewGuid(), Family = "door", TypeKey = "single-swing",

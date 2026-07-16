@@ -45,7 +45,14 @@ namespace CarsonCore
         /// <summary>Unit direction of the first flight (path start → next point) — the run.</summary>
         public Vector3d RunDir = Vector3d.XAxis;
     }
-    public sealed class ComponentInfo { public Guid Id; public string Family = ""; public string TypeKey = ""; public Point3d Position; }
+    /// <summary>A placed component with its real catalog footprint (scaled, mm) — 0×0 when the
+    /// type is unknown to the catalog, so downstream checks skip it instead of guessing a size.</summary>
+    public sealed class ComponentInfo
+    {
+        public Guid Id; public string Family = ""; public string TypeKey = ""; public Point3d Position;
+        public double W, D;           // catalog footprint × record scale (0 = unresolvable)
+        public double Rotation;       // radians
+    }
     public sealed class StructInfo { public string Kind = ""; public Guid Id; public int Level; public double W, D; public Point3d Center; public string Handle = ""; }
     /// <summary>Anything Carson-tagged the reader has no dedicated shape for — counted so no
     /// object class is ever silently invisible to the AI.</summary>
@@ -106,6 +113,9 @@ namespace CarsonCore
         public List<OtherInfo> Others = new List<OtherInfo>();      // tagged-but-unclassified, by marker
         public int PlainEntities;                                    // untagged raw geometry count
         public List<PlainLineInfo> PlainLines = new List<PlainLineInfo>();  // hand-drawn lines, with coords
+        /// <summary>The site/plot boundary when one is drawn: the largest CLOSED untagged
+        /// polyline on a SITE/BOUNDARY-named layer. Empty = no site — setback checks skip.</summary>
+        public List<Point3d> SiteBoundary = new List<Point3d>();
 
         public string FileName => Target.File.Length == 0 ? "(host drawing)" : Target.File;
 
@@ -346,6 +356,20 @@ namespace CarsonCore
                 if (marker == null)
                 {
                     m.PlainEntities++;
+                    // A closed polyline on a SITE/BOUNDARY layer is the plot boundary — the
+                    // Stage-27 setback checks need its polygon, not just endpoints.
+                    if (ent is Polyline site && site.Closed && site.NumberOfVertices >= 3)
+                    {
+                        string lay = (ent.Layer ?? "").ToUpperInvariant();
+                        if (lay.Contains("SITE") || lay.Contains("BOUNDARY") || lay.Contains("PLOT"))
+                        {
+                            var poly = new List<Point3d>();
+                            for (int i = 0; i < site.NumberOfVertices; i++)
+                                poly.Add(site.GetPoint3dAt(i));
+                            if (RoomGeometry.Area(poly) > RoomGeometry.Area(m.SiteBoundary))
+                                m.SiteBoundary = poly;
+                        }
+                    }
                     // Keep the GEOMETRY of hand-drawn lines (capped) — the user marks cut lines
                     // and references this way, and "cut along the line I drew" needs coordinates.
                     if (m.PlainLines.Count < 12)
@@ -518,7 +542,25 @@ namespace CarsonCore
             }
 
             foreach (ComponentRecord c in ComponentStore.LoadAll(t, d))
-                m.Components.Add(new ComponentInfo { Id = c.Id, Family = c.Family, TypeKey = c.TypeKey, Position = c.Position });
+            {
+                double w = 0, dep = 0;
+                try
+                {
+                    // Real catalog footprint (the same one furnishing placed it with) — an
+                    // unknown type stays 0×0 so clearance checks skip it, never invent a size.
+                    if (TypeCatalog.Get(c.Family, c.TypeKey) is IComponentType ct)
+                    {
+                        w = ct.Footprint.Width * c.Scale;
+                        dep = ct.Footprint.Depth * c.Scale;
+                    }
+                }
+                catch { }
+                m.Components.Add(new ComponentInfo
+                {
+                    Id = c.Id, Family = c.Family, TypeKey = c.TypeKey, Position = c.Position,
+                    W = w, D = dep, Rotation = c.Rotation,
+                });
+            }
         }
 
         private static Point3d Centroid(IList<Point3d> pts)

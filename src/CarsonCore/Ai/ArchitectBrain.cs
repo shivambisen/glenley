@@ -27,6 +27,20 @@ namespace CarsonCore
         public Dictionary<string, double> Values = new Dictionary<string, double>();
     }
 
+    /// <summary>One desired-adjacency entry (Stage 27): for a building type, either rooms of type
+    /// <see cref="A"/> should be NEAR rooms of type <see cref="B"/> ("near": share a wall or a
+    /// door), or <see cref="A"/> must NOT open directly into <see cref="B"/> ("no-door").
+    /// <see cref="Rule"/> is the KB rule the finding cites. Data, not code — the matrix lives in
+    /// the same editable architect-rules.json as the rules.</summary>
+    internal sealed class KbAdjacency
+    {
+        public string Building = "";
+        public string Kind = "";        // "near" | "no-door"
+        public string A = "";
+        public string B = "";
+        public string Rule = "";
+    }
+
     /// <summary>
     /// Stage 25 — the architectural rules knowledge base (architect-brain.md §2). The KB is DATA,
     /// not code: a JSON rules file, shipped as an embedded default and overridable by a per-machine
@@ -109,6 +123,61 @@ namespace CarsonCore
                 rules.Add(rule);
             }
             return rules;
+        }
+
+        /// <summary>Parse the OPTIONAL "adjacency" section of a KB document (Stage 27's desired-
+        /// adjacency matrix per building type). Absent section = empty list (older KB files stay
+        /// valid); a malformed entry throws with the required shape — fail closed, like rules.</summary>
+        internal static List<KbAdjacency> ParseAdjacency(string json)
+        {
+            const string shape = " — adjacency entries must be { \"building\": \"residential\", " +
+                "\"kind\": \"near\"|\"no-door\", \"a\": \"kitchen\", \"b\": \"dining\", \"rule\": \"ADJ-01\" } " +
+                "(rule optional).";
+            JsonNode? root;
+            try { root = JsonNode.Parse(json); }
+            catch (System.Exception ex)
+            {
+                throw new InvalidOperationException("architect rules KB is not valid JSON: " + ex.Message + shape);
+            }
+            var list = new List<KbAdjacency>();
+            if (!(root is JsonObject o) || !(o["adjacency"] is JsonArray arr))
+                return list;
+            foreach (JsonNode? n in arr)
+            {
+                if (!(n is JsonObject ao))
+                    throw new InvalidOperationException("architect rules KB: every adjacency entry must be an object" + shape);
+                var e = new KbAdjacency
+                {
+                    Building = (ao["building"]?.GetValue<string>() ?? "").Trim().ToLowerInvariant(),
+                    Kind = (ao["kind"]?.GetValue<string>() ?? "").Trim().ToLowerInvariant(),
+                    A = (ao["a"]?.GetValue<string>() ?? "").Trim().ToLowerInvariant(),
+                    B = (ao["b"]?.GetValue<string>() ?? "").Trim().ToLowerInvariant(),
+                    Rule = (ao["rule"]?.GetValue<string>() ?? "").Trim(),
+                };
+                if (e.Building.Length == 0 || e.A.Length == 0 || e.B.Length == 0
+                    || (e.Kind != "near" && e.Kind != "no-door"))
+                    throw new InvalidOperationException("architect rules KB: adjacency entry missing " +
+                        "building/a/b or kind is not near|no-door" + shape);
+                list.Add(e);
+            }
+            return list;
+        }
+
+        /// <summary>The adjacency matrix from <paramref name="overridePath"/> when present, else
+        /// the embedded default — the same override/fallback contract as the rules.</summary>
+        internal static List<KbAdjacency> LoadAdjacencyFrom(string? overridePath, out string note)
+        {
+            note = "";
+            if (overridePath != null && File.Exists(overridePath))
+            {
+                try { return ParseAdjacency(File.ReadAllText(overridePath)); }
+                catch (System.Exception ex)
+                {
+                    note = $"the KB override file ({overridePath}) failed to load its adjacency section — " +
+                           $"built-in defaults in use: {ex.Message}";
+                }
+            }
+            return ParseAdjacency(DefaultJson());
         }
 
         /// <summary>Load the KB from <paramref name="overridePath"/> when it exists, else the
@@ -206,11 +275,15 @@ architect: evaluate design questions ('where should the staircase go?', 'is this
 - CITED: every design judgement names the KB rule(s) it applied as [ID] plus the measured value it
   was checked against, e.g. 'stair width 1000 >= min 900 [STAIR-01] — OK'. A question no KB rule
   covers gets an answer that SAYS the KB has no rule for it, with any general guidance clearly
-  labelled as such. For reachability, path-width, dead-end and circulation questions call the
-  analyze_circulation tool — it builds the deterministic room/door graph and returns measured
-  findings already citing their rules; quote ITS numbers instead of estimating from coordinates.
-  Where no engine measures the thing yet (placement scoring arrives in a later stage), state what
-  you measured and what still needs analysis rather than guessing a verdict.";
+  labelled as such. MEASURE, don't estimate — the deterministic analysis tools return findings
+  that already cite their rules; quote THEIR numbers: analyze_circulation for reachability /
+  path widths / dead ends; check_adjacency for room-relationship questions (kitchen near dining,
+  toilet opening into a kitchen); check_clearances for door swings, wall slivers, setbacks and
+  furniture gaps; score_placement for 'where should X go / is this a good spot' — it ranks
+  candidate locations with a per-aspect breakdown (and can generate candidates itself). These
+  tools ANALYZE only; proposing and building still follow the normal confirm-gated flow. Where
+  no engine measures the thing, state what you measured and what still needs analysis rather
+  than guessing a verdict.";
 
         /// <summary>The palette calls this every turn: OFF returns the base prompt byte-identical
         /// (plain executor); ON wraps it in the persona + KB.</summary>

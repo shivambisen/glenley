@@ -148,5 +148,14 @@
       "category": "structural",
       "text": "Align walls to the column grid where possible, and carry heavy masonry walls on beams or walls below — never on unsupported slab mid-span."
     }
+  ],
+  "adjacency": [
+    { "building": "residential", "kind": "near", "a": "kitchen", "b": "dining", "rule": "ADJ-01" },
+    { "building": "residential", "kind": "no-door", "a": "toilet", "b": "kitchen", "rule": "ADJ-02" },
+    { "building": "residential", "kind": "no-door", "a": "toilet", "b": "dining", "rule": "ADJ-02" },
+    { "building": "residential", "kind": "no-door", "a": "toilet", "b": "living", "rule": "ADJ-02" },
+    { "building": "hotel", "kind": "near", "a": "restaurant", "b": "lobby", "rule": "ADJ-01" },
+    { "building": "office", "kind": "near", "a": "reception", "b": "lobby", "rule": "ADJ-01" },
+    { "building": "office", "kind": "no-door", "a": "toilet", "b": "pantry", "rule": "ADJ-02" }
   ]
 }
