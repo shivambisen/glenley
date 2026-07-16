@@ -19,7 +19,7 @@
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
     <Company>Carson</Company>
     <Product>Carson Core</Product>
-    <Version>0.24.10</Version>
+    <Version>0.25.0</Version>
 
     <!-- Installed AutoCAD whose managed API we compile against. -->
     <AcadDir>C:\Program Files\Autodesk\AutoCAD 2024\</AcadDir>
@@ -49,9 +49,12 @@
     <PackageReference Include="System.Text.Json" Version="10.0.7" />
   </ItemGroup>
 
-  <!-- The chat page ships inside the DLL (NavigateToString) — no loose files to deploy. -->
+  <!-- The chat page ships inside the DLL (NavigateToString) — no loose files to deploy.
+       The Stage-25 architect rules KB ships the same way (its editable override lives in
+       LocalAppData, seeded by CCBRAINKB). -->
   <ItemGroup>
     <EmbeddedResource Include="Ai\chat.html" />
+    <EmbeddedResource Include="Ai\architect-rules.json" />
   </ItemGroup>
 
   <!-- AutoCAD managed API. Copy Local = false: these live in the AutoCAD process already. -->

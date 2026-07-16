@@ -61,6 +61,7 @@
     cursor: pointer; padding: 0;
   }
   .icon-btn:hover { border-color: var(--ink); color: var(--ink); }
+  .icon-btn.on { border-color: var(--accent); color: var(--accent); }
   .chip {
     background: var(--card-bg); border: 1px solid var(--card-border); color: var(--muted);
     font: 400 8px/1 "Silkscreen", Consolas, monospace; letter-spacing: .6px;
@@ -226,6 +227,12 @@
     </span>
     <span class="model" id="model"></span>
     <span class="actions">
+      <button class="icon-btn" id="brainBtn" title="Architect Brain: answer design questions as an architect — advisory, grounded in the real plan, every judgement citing a rule from the rules KB (CCBRAINKB to view/extend). Off = plain executor.">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
+          <path d="M12 3.5c-1 -1.2-2.9-1.4-4.1-.4-.7.6-1.1 1.5-1 2.4-1.4.3-2.4 1.6-2.4 3 0 .8.3 1.5.8 2.1-.8.6-1.3 1.5-1.3 2.5 0 1.4 1 2.7 2.4 3-.2 1.5.8 2.9 2.3 3.2 1.2.2 2.5-.3 3.3-1.4V3.5z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"></path>
+          <path d="M12 3.5c1-1.2 2.9-1.4 4.1-.4.7.6 1.1 1.5 1 2.4 1.4.3 2.4 1.6 2.4 3 0 .8-.3 1.5-.8 2.1.8.6 1.3 1.5 1.3 2.5 0 1.4-1 2.7-2.4 3 .2 1.5-.8 2.9-2.3 3.2-1.2.2-2.5-.3-3.3-1.4V3.5z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"></path>
+        </svg>
+      </button>
       <select class="chip" id="modeSel" title="Response mode: Quick answers fast with no extended reasoning; Thinking reasons more deeply before acting on complex requests">
         <option value="quick">QUICK</option>
         <option value="thinking">THINKING</option>
@@ -323,6 +330,12 @@
   var sendBtn = document.getElementById('sendBtn');
   var emptyEl = document.getElementById('empty');
   var thinkingEl = document.getElementById('thinking');
+
+  var brainBtn = document.getElementById('brainBtn');
+  var brainOn = false;   // authoritative state comes back in the status event
+  brainBtn.addEventListener('click', function () {
+    post({ type: 'brain', value: !brainOn });
+  });
 
   var provider = 'subscription';
   var busy = false;
@@ -500,6 +513,8 @@
         provBtn.classList.toggle('on', provider === 'api');
         modelEl.textContent = evt.model;
         modeSel.value = evt.mode === 'thinking' ? 'thinking' : 'quick';
+        brainOn = !!evt.brain;
+        brainBtn.classList.toggle('on', brainOn);
         if (!evt.credentials_ok) {
           warnEl.style.display = 'block';
           warnEl.textContent = evt.credentials_error;

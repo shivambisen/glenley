@@ -212,6 +212,24 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
                         LlmClient.SetMode(msg?["value"]?.GetValue<string>() == "thinking" ? "thinking" : "quick");
                         PushStatus();
                         break;
+                    case "brain":
+                        // Stage 25: the brain-icon toggle. Session state only (a fresh AutoCAD
+                        // session always starts in plain executor mode — the brain is opt-in).
+                        bool brainOn = false;
+                        try { brainOn = msg?["value"]?.GetValue<bool>() ?? false; }
+                        catch { }
+                        ArchitectBrain.Enabled = brainOn;
+                        Push(new JsonObject
+                        {
+                            ["type"] = "note",
+                            ["text"] = brainOn
+                                ? "Architect Brain ON — design questions get architect-mode answers: advisory, " +
+                                  "grounded in the real plan, every judgement citing its rule from the rules KB " +
+                                  "(CCBRAINKB to view/extend). Nothing is built without your confirmation."
+                                : "Architect Brain OFF — back to the plain executor.",
+                        });
+                        PushStatus();
+                        break;
                     case "reset":
                         history.Clear();
                         Push(new JsonObject { ["type"] = "reset_done" });
@@ -344,7 +362,8 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
 
             // 19b: .carsonrules — the project's conventions ride in the SYSTEM prompt (stable per
             // file, so prompt caching still holds until the rules file itself changes).
-            string systemPrompt = SystemPrompt;
+            // Stage 25: brain ON wraps the same prompt in the architect persona + rules KB.
+            string systemPrompt = ArchitectBrain.ComposeSystemPrompt(SystemPrompt);
             try { systemPrompt += ProjectRules.SystemBlock(); }
             catch { }
 
@@ -627,6 +646,7 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
                 ["provider"] = LlmAuth.ProviderName,
                 ["model"] = LlmClient.Model,
                 ["mode"] = LlmClient.Mode,
+                ["brain"] = ArchitectBrain.Enabled,
                 ["credentials_ok"] = ok,
                 ["credentials_error"] = ok ? string.Empty : err,
             });

@@ -82,6 +82,7 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCIMAGETEST` | Run the identical image pipeline on a **canned vision response** — `Simple` (two-room plan, thickness read off the image, an AI door confirming a bridged gap, one true printed dimension) or `Rectify` (a deliberately **skewed** room whose printed 6000×4000 dimensions square it to a true rectangle) — no API key, no photo. |
 | `CCADOPT` | **Adopt a non-Carson DWG as CC objects** (Stage 24): scan the active drawing (`All`/`Selection`) or a side-loaded `File` — double-line walls recover from parallel-line pairs at their **measured** widths, single lines via the Stage-22 path, columns/swings/blocks/labels via the shared classifier; collinear runs **merge into one wall** through junctions and across door gaps, EXT/INT comes from **loop adjacency**, enclosed loops become named rooms, dimensions verify the recovered geometry, source layers map to standards. Already-built objects are skipped — **re-running is idempotent**. Review/build via `CCINGESTREVIEW` / `CCINGESTBUILD`; unknown geometry is flagged, never dropped. |
 | `CCADOPTTEST` | Draw the built-in **vanilla 2BHK** (every wall as two plain face lines, swings, labels, true dims, a column square, a `MYSTERY-01` block) and adopt it — the Stage-24 acceptance loop. |
+| *(palette brain icon)* / `CCBRAINKB` | **Architect Brain** (Stage 25): the brain icon in the chat palette toggles architect mode on/off (per session, off by default). On → the architect persona wraps the executor prompt and the **rules KB** loads: design questions ("is this stair wide enough?", "can the toilet open into the kitchen?") get **advisory, plan-grounded answers where every judgement cites its rule id + the measured value** (`stair width 1000 >= min 900 [STAIR-01]`). Off → plain executor/finder. `CCBRAINKB` creates/opens the editable KB override (`%LocalAppData%\CarsonCore\architect-rules.json`, seeded from the built-in rules) — **add or re-tune rules with no recompile**; a broken file falls back to the built-ins with a visible note. |
 | `CCFIND` / `CCFINDCLEAR` | **Target finder dry-run** (Stage 16B): a natural-language request → a `ResolvedIntent` with REAL counts + locations, **no changes made**. "add a column at every junction and corner of the ground floor" → loads `2bhk-L0.dwg`, runs the **wall-graph analysis** (corners / T-junctions / X-crossings / endpoints from the same centerline masters the healer unions) and reports "6 corners + 4 T-junctions = 10 candidate points", each carried in `targetPoints`, highlighted with **transient** markers (never in the DWG — `CCFINDCLEAR` erases). Rooms ("the kitchen on L1") and named objects resolve too; a singular "the staircase" matching several **asks which** (ranked active-floor first); a nonexistent target reports not-found. Prints the intent JSON (files, handles, points, proposed tool-call/lisp path, confidence) — the exact contract the executor stage consumes. The chat palette runs the same resolver on action-like messages and presents the dry-run. |
 
 ## Doors & windows (procedural types + swap)
@@ -647,6 +648,38 @@ unclassified, `dimensions: 4/4 … match`, a layer-map note → `CCINGESTREVIEW`
 skipped* and the build plan is empty. Headless: `.\eval\run-eval.ps1` → `PASS 44/44` →
 `HEADLESS EVAL: GREEN`.
 
+## Architect Brain — toggle, persona & rules KB (Stage 25)
+
+The first Phase-6 stage (`architect-brain.md` §1–§2): an opt-in **"think like an architect"**
+mode. The **brain icon** in the chat palette toggles it per session (off by default — normal
+mode stays the deterministic executor/finder). On:
+
+- The **architect persona wraps** — never replaces — the executor system prompt, so the tool
+  discipline (dry-run, confirm gates, no free-draw) survives the mode switch. Doctrine baked in:
+  **advisory** (recommend/rank/critique, never auto-redesign — proposals still go through
+  dry-run → user confirm → deterministic tools), **grounded** (judge only the real plan via the
+  drawing summary and Stage-16 floor reads, never an imagined one), **cited** (every judgement
+  names the KB rule `[ID]` it applied plus the measured value it was checked against).
+- The **rules KB** is data, not code (`Ai/architect-rules.json`, embedded): ~25 rules across the
+  §2 categories — staircase placement/geometry, circulation, adjacency, offsets/setbacks/
+  clearances, room sizes & daylight, structural — each with a citable id, human guidance, and the
+  checkable numbers (`min_width_mm: 900`) the Stage-26/27 analysis engines will consume from the
+  same source. `CCBRAINKB` seeds an editable per-machine override in
+  `%LocalAppData%\CarsonCore\architect-rules.json` — extend it **without recompiling**; parsing
+  fails closed (garbage, id-less or duplicate-id rules refuse to load), while a broken override
+  file falls back to the built-ins with a visible KB NOTE in the prompt.
+
+Non-goals honoured: no circulation graph or placement scoring yet (Stages 26–27), no
+propose-and-place (28) — the brain reasons from the KB rules + the geometry it reads.
+
+Test: open `CCAGENT`, click the brain icon (a note confirms the mode) → ask *"how wide should a
+residential stair be, and is mine wide enough?"* → the answer reads the real stair via the floor
+read and cites `[STAIR-01]` with your measured width. Toggle off → the same question gets the
+plain executor's factual answer, no persona. `CCBRAINKB` → add a rule with a new id → next
+message uses it — no rebuild. Headless: the eval's `brain:` cases prove the KB covers every §2
+category, the stair rule carries its citable 900 mm value, the toggle swaps the prompt cleanly,
+a file rule extends the KB, and garbage fails closed.
+
 ## Reactive walls
 
 The **centerline polyline is the editable master** (on the `CENTERLINE` layer, carrying
@@ -750,7 +783,9 @@ carson_2/
       ├─ Retrieval.cs          # Stage 19c — budgeted index retrieval (RAG) per turn
       ├─ Checkpoints.cs        # Stage 19e — pre-edit project snapshots + CCRESTORE/CCCHECKPOINT
       ├─ PickCommands.cs       # 19 UX — CCPICKPT/CCPICKRECT/CCPICKSEL (coords → chat input)
-      └─ EvalHarness.cs        # Stage 20/21 — CCEVAL suite (guardrails + resolver + ingest evals)
+      ├─ EvalHarness.cs        # Stage 20/21 — CCEVAL suite (guardrails + resolver + ingest evals)
+      ├─ ArchitectBrain.cs     # Stage 25 — brain toggle + architect persona + rules KB + CCBRAINKB
+      └─ architect-rules.json  # Stage 25 — the shipped rules KB (embedded; override via CCBRAINKB)
     eval/
       └─ run-eval.ps1          # Stage 20 — headless accoreconsole runner (exit 0 = green)
 ```
@@ -790,3 +825,8 @@ The compiled DLL lands in `src\CarsonCore\bin\x64\Release\CarsonCore.dll` and is
 The stage maps in `ai-controller.md` (§1–§10, Stages 13–20) and `plan-ingestion.md` (Stages
 21–24) are complete. What a plan brings — CC-native drawing, a single-line sketch, a photo, or
 a vanilla DWG — Carson can now read, stage, confirm and build.
+
+Phase 6 (`architect-brain.md`) is under way: Stage 25 (brain toggle + persona + rules KB) is
+done; still to come are the deterministic **circulation/connectivity analysis** (Stage 26),
+**placement scoring + adjacency + clearance checks** (Stage 27), and the **advisory loop with
+confirm-gated propose-and-place** (Stage 28).

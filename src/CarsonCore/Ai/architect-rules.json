@@ -1,0 +1,146 @@
+{
+  "comment": "Carson Architect Brain rules KB (Stage 25, architect-brain.md §2). Structured data the brain cites when it critiques or recommends — NOT code: add/edit rules here (or in the per-machine override CCBRAINKB creates) and the brain uses them on the next message, no recompile. Every rule needs a unique 'id' (what answers cite), a 'category', and the 'text' guidance; 'values' holds the numbers engines and answers check against (millimetres unless the key's suffix says otherwise). Typical residential defaults — verify against the local building code, which always wins.",
+  "rules": [
+    {
+      "id": "STAIR-01",
+      "category": "staircase",
+      "text": "A residential staircase must be at least 900 mm wide (1000 mm preferred); stairs serving common/public areas at least 1200 mm.",
+      "values": { "min_width_mm": 900, "preferred_width_mm": 1000, "public_min_width_mm": 1200 }
+    },
+    {
+      "id": "STAIR-02",
+      "category": "staircase",
+      "text": "Risers 150-190 mm high, goings (treads) at least 250 mm deep, and the comfort formula 2R+G between 550 and 700 mm. All risers in one stair equal.",
+      "values": { "riser_min_mm": 150, "riser_max_mm": 190, "going_min_mm": 250, "two_r_plus_g_min_mm": 550, "two_r_plus_g_max_mm": 700 }
+    },
+    {
+      "id": "STAIR-03",
+      "category": "staircase",
+      "text": "Clear headroom over every tread and landing at least 2100 mm.",
+      "values": { "headroom_min_mm": 2100 }
+    },
+    {
+      "id": "STAIR-04",
+      "category": "staircase",
+      "text": "Landings at least as deep as the stair is wide; a landing every 12-15 risers; no door may swing over a landing's walking area.",
+      "values": { "max_risers_per_flight": 15 }
+    },
+    {
+      "id": "STAIR-05",
+      "category": "staircase",
+      "text": "Place the staircase so it is reachable from the main entrance through circulation space (hall/corridor), near the circulation core — never so that reaching it requires passing through a private room (bedroom, toilet)."
+    },
+    {
+      "id": "STAIR-06",
+      "category": "staircase",
+      "text": "In a multi-storey building the staircase stacks vertically: the same plan position on every floor, so flights connect and the structure aligns."
+    },
+    {
+      "id": "STAIR-07",
+      "category": "staircase",
+      "text": "A staircase must not block a primary room's usable area or stand in front of a window/major opening; keep it against a wall or in its own stairwell."
+    },
+    {
+      "id": "CIRC-01",
+      "category": "circulation",
+      "text": "Every room must be reachable from the main entrance without passing THROUGH a private room (bedroom, toilet). Exception: an en-suite bathroom reached through its own bedroom."
+    },
+    {
+      "id": "CIRC-02",
+      "category": "circulation",
+      "text": "Internal corridors/passages at least 900 mm clear width in a dwelling (1000 mm preferred); common/public corridors at least 1200 mm.",
+      "values": { "min_width_mm": 900, "preferred_width_mm": 1000, "public_min_width_mm": 1200 }
+    },
+    {
+      "id": "CIRC-03",
+      "category": "circulation",
+      "text": "Avoid dead-end corridors; a corridor should end at a room door, a stair, or an exit — not a blank wall."
+    },
+    {
+      "id": "CIRC-04",
+      "category": "circulation",
+      "text": "On every floor the staircase must be reachable from that floor's circulation space; upper-floor rooms reach the stair without passing through another private room."
+    },
+    {
+      "id": "ADJ-01",
+      "category": "adjacency",
+      "text": "The kitchen should be adjacent to (or have direct service access to) the dining area; long food-carrying routes through living space are a planning defect."
+    },
+    {
+      "id": "ADJ-02",
+      "category": "adjacency",
+      "text": "A toilet/WC must not open directly into a kitchen, dining or living room — interpose a lobby, passage or utility buffer. Direct opening into its own bedroom (en-suite) is fine."
+    },
+    {
+      "id": "ADJ-03",
+      "category": "adjacency",
+      "text": "Group bedrooms in a private zone buffered from the entrance: the public-to-private gradient runs entry -> living -> dining -> bedrooms. A bedroom door directly on the entrance hall weakens privacy."
+    },
+    {
+      "id": "ADJ-04",
+      "category": "adjacency",
+      "text": "Stack wet areas (toilets, bathrooms, kitchen plumbing walls) vertically across floors so supply/drainage runs stay short and no plumbing crosses a habitable ceiling."
+    },
+    {
+      "id": "CLR-01",
+      "category": "clearance",
+      "text": "When a site/plot boundary exists, keep building setbacks: typically 3000 mm front, 1500 mm each side, 3000 mm rear for a small residential plot — the local development bylaws override these defaults.",
+      "values": { "front_mm": 3000, "side_mm": 1500, "rear_mm": 3000 }
+    },
+    {
+      "id": "CLR-02",
+      "category": "clearance",
+      "text": "Every door needs its full leaf swing clear: no fixed furniture, wall or column inside the swing arc, and two doors should not clash swings in the same corner."
+    },
+    {
+      "id": "CLR-03",
+      "category": "clearance",
+      "text": "Keep at least 600 mm of clear passage between furniture pieces and between furniture and walls on any walking route (750 mm preferred); 900 mm in front of counters and wardrobes that open.",
+      "values": { "min_gap_mm": 600, "preferred_gap_mm": 750, "counter_front_mm": 900 }
+    },
+    {
+      "id": "CLR-04",
+      "category": "clearance",
+      "text": "Avoid parallel walls closer than 600 mm apart — the sliver is unusable and uncleanable; merge them or absorb the offset into one wall.",
+      "values": { "min_parallel_gap_mm": 600 }
+    },
+    {
+      "id": "ROOM-01",
+      "category": "room-size",
+      "text": "Minimum habitable room sizes: bedroom/living at least 9.5 m2 with no dimension under 2400 mm; kitchen at least 5.0 m2 (min width 1800 mm); bathroom/WC at least 1.8 m2 (a WC alone 1.1 m2). Local code overrides.",
+      "values": { "habitable_min_m2": 9.5, "habitable_min_dim_mm": 2400, "kitchen_min_m2": 5.0, "kitchen_min_width_mm": 1800, "bath_min_m2": 1.8, "wc_min_m2": 1.1 }
+    },
+    {
+      "id": "ROOM-02",
+      "category": "room-size",
+      "text": "Every habitable room (bedroom, living, dining, kitchen, study) needs at least one external wall with a window — an internal windowless bedroom is a planning defect. Total openable window area at least 1/10 of the room's floor area.",
+      "values": { "window_area_ratio": 0.1 }
+    },
+    {
+      "id": "ROOM-03",
+      "category": "room-size",
+      "text": "Kitchens and toilets need ventilation: an external window, a ventilation shaft, or mechanical exhaust — a fully internal unventilated toilet or kitchen is not acceptable."
+    },
+    {
+      "id": "ROOM-04",
+      "category": "room-size",
+      "text": "Prefer living rooms and bedrooms on the daylight-favourable orientations; toilets, stores and staircases can take the poor orientations and act as thermal buffers."
+    },
+    {
+      "id": "STRUCT-01",
+      "category": "structural",
+      "text": "Columns belong on a regular structural grid; keep typical RC beam spans between columns within 6000 mm (3000-4500 mm is economical) unless the frame is specifically engineered.",
+      "values": { "max_span_mm": 6000, "economical_span_min_mm": 3000, "economical_span_max_mm": 4500 }
+    },
+    {
+      "id": "STRUCT-02",
+      "category": "structural",
+      "text": "Columns must align vertically across floors — a column starting on an upper floor with nothing beneath it (a floating column) needs a transfer beam and is a structural red flag."
+    },
+    {
+      "id": "STRUCT-03",
+      "category": "structural",
+      "text": "Align walls to the column grid where possible, and carry heavy masonry walls on beams or walls below — never on unsupported slab mid-span."
+    }
+  ]
+}

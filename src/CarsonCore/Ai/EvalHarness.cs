@@ -51,6 +51,7 @@ namespace CarsonCore
             TracePureCases(r);
             ImagePureCases(r);
             AdoptPureCases(r);
+            BrainPureCases(r);
             bool synthetic = ModelCases(r);
             if (synthetic)
             {
@@ -1343,6 +1344,97 @@ namespace CarsonCore
                 WallReactor.Resume();
             }
             return built;
+        }
+
+        // ---- Stage 25: architect brain — toggle, persona, rules KB (all pure) ----
+
+        private static void BrainPureCases(Result r)
+        {
+            Case(r, "brain: shipped KB parses and covers every §2 category", () =>
+            {
+                List<KbRule> kb = RulesKb.Parse(RulesKb.DefaultJson());
+                if (kb.Count < 12)
+                    return $"expected a substantive KB, got only {kb.Count} rules";
+                foreach (string cat in RulesKb.RequiredCategories)
+                    if (!kb.Any(k => k.Category == cat))
+                        return $"category '{cat}' has no rules in the shipped KB";
+                return null;
+            });
+
+            Case(r, "brain: KB grounding — the stair-width rule carries its citable id + 900 mm value", () =>
+            {
+                List<KbRule> kb = RulesKb.Parse(RulesKb.DefaultJson());
+                KbRule? stair = kb.FirstOrDefault(k => k.Category == "staircase"
+                    && k.Values.TryGetValue("min_width_mm", out double v) && v == 900);
+                if (stair == null)
+                    return "no staircase rule with min_width_mm=900 in the shipped KB";
+                string block = RulesKb.Render(kb, "");
+                return Expect(block.Contains("[" + stair.Id + "]") && block.Contains("min_width_mm=900"),
+                    "the rendered KB block lost the rule id or its 900 mm value");
+            });
+
+            Case(r, "brain: toggle ON wraps the persona + KB around the executor prompt; OFF leaves it untouched", () =>
+            {
+                const string basePrompt = "BASE-EXECUTOR-RULES";
+                bool was = ArchitectBrain.Enabled;
+                try
+                {
+                    ArchitectBrain.Enabled = false;
+                    if (ArchitectBrain.ComposeSystemPrompt(basePrompt) != basePrompt)
+                        return "brain OFF changed the executor prompt";
+                    ArchitectBrain.Enabled = true;
+                    string on = ArchitectBrain.ComposeSystemPrompt(basePrompt);
+                    if (!on.Contains("ARCHITECT BRAIN"))
+                        return "brain ON prompt has no architect persona";
+                    if (!on.Contains(basePrompt))
+                        return "the persona dropped the executor working rules (free-draw risk)";
+                    if (!on.Contains("RULES KB"))
+                        return "brain ON prompt has no rules KB block";
+                    return null;
+                }
+                finally { ArchitectBrain.Enabled = was; }
+            });
+
+            Case(r, "brain: KB extends with a new rule from a file — no recompile", () =>
+            {
+                string tmp = Path.Combine(Path.GetTempPath(), "cceval-kb-extend.json");
+                try
+                {
+                    File.WriteAllText(tmp,
+                        "{ \"rules\": [ { \"id\": \"TEST-99\", \"category\": \"circulation\", " +
+                        "\"text\": \"eval-only rule\", \"values\": { \"min_width_mm\": 1234 } } ] }");
+                    List<KbRule> kb = RulesKb.LoadFrom(tmp, out string note);
+                    if (note.Length > 0)
+                        return "a valid override file produced a fallback note: " + note;
+                    string block = RulesKb.Render(kb, note);
+                    return Expect(block.Contains("[TEST-99]") && block.Contains("min_width_mm=1234"),
+                        "the file-loaded rule is missing from the rendered KB block");
+                }
+                finally { try { File.Delete(tmp); } catch { } }
+            });
+
+            Case(r, "brain: garbage KB fails closed; a broken override falls back visibly", () =>
+            {
+                try { RulesKb.Parse("not json at all"); return "garbage JSON parsed instead of throwing"; }
+                catch (InvalidOperationException) { }
+                try
+                {
+                    RulesKb.Parse("{ \"rules\": [ { \"category\": \"staircase\", \"text\": \"no id\" } ] }");
+                    return "an id-less (uncitable) rule parsed instead of throwing";
+                }
+                catch (InvalidOperationException) { }
+
+                string tmp = Path.Combine(Path.GetTempPath(), "cceval-kb-broken.json");
+                try
+                {
+                    File.WriteAllText(tmp, "{ broken");
+                    List<KbRule> kb = RulesKb.LoadFrom(tmp, out string note);
+                    if (kb.Count == 0)
+                        return "a broken override left the brain with no rules at all";
+                    return Expect(note.Length > 0, "the fallback to built-in rules was silent");
+                }
+                finally { try { File.Delete(tmp); } catch { } }
+            });
         }
 
         // ---- plumbing ----
