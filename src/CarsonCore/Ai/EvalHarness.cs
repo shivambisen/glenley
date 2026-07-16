@@ -52,6 +52,7 @@ namespace CarsonCore
             ImagePureCases(r);
             AdoptPureCases(r);
             BrainPureCases(r);
+            CirculationPureCases(r);
             bool synthetic = ModelCases(r);
             if (synthetic)
             {
@@ -59,6 +60,7 @@ namespace CarsonCore
                 TraceBuildCase(r);
                 AdoptBuildCase(r);
                 IngestToolCases(r);
+                CirculationBuildCase(r);
             }
             else
             {
@@ -1434,6 +1436,166 @@ namespace CarsonCore
                     return Expect(note.Length > 0, "the fallback to built-in rules was silent");
                 }
                 finally { try { File.Delete(tmp); } catch { } }
+            });
+        }
+
+        // ---- Stage 26: circulation & connectivity (pure cases over the shared sample plans) ----
+
+        private static List<KbRule> CircKb() => RulesKb.Parse(RulesKb.DefaultJson());
+
+        private static void CirculationPureCases(Result r)
+        {
+            Case(r, "circ: healthy 2BHK — every room + the stair reachable, zero violations", () =>
+            {
+                CirculationReport rep = Circulation.Analyze(CirculationSample.TwoBhk(), CircKb());
+                if (rep.Rooms.Count != 5)
+                    return $"expected 5 rooms in the report, got {rep.Rooms.Count}";
+                RoomFinding? bad = rep.Rooms.FirstOrDefault(f => !f.Reachable);
+                if (bad != null)
+                    return $"'{bad.Room}' reported unreachable in the healthy plan";
+                if (!rep.StairPresent || !rep.StairReachable)
+                    return $"stair present={rep.StairPresent} reachable={rep.StairReachable} — expected both";
+                return Expect(rep.Violations.Count == 0,
+                    "unexpected violations: " + string.Join(" | ", rep.Violations));
+            });
+
+            Case(r, "circ: narrowest path width measured per room (bedroom 900, en-suite toilet 750)", () =>
+            {
+                CirculationReport rep = Circulation.Analyze(CirculationSample.TwoBhk(), CircKb());
+                RoomFinding? bed2 = rep.Rooms.FirstOrDefault(f => f.Room == "Bedroom 2");
+                RoomFinding? wc = rep.Rooms.FirstOrDefault(f => f.Room == "Toilet");
+                if (bed2 == null || wc == null)
+                    return "Bedroom 2 / Toilet missing from the report";
+                if (Math.Abs(bed2.NarrowestMm - 900) > 0.5)
+                    return $"Bedroom 2 narrowest {bed2.NarrowestMm:0}, expected 900 (its door)";
+                if (Math.Abs(wc.NarrowestMm - 750) > 0.5)
+                    return $"Toilet narrowest {wc.NarrowestMm:0}, expected 750";
+                return Expect(wc.EnSuite && wc.ThroughPrivate,
+                    $"the toilet off bedroom 1 must read as en-suite (through-private but allowed); " +
+                    $"got enSuite={wc.EnSuite} throughPrivate={wc.ThroughPrivate}");
+            });
+
+            Case(r, "circ: deliberately blocked room flagged unreachable [CIRC-01]", () =>
+            {
+                CirculationReport rep = Circulation.Analyze(CirculationSample.Blocked(), CircKb());
+                RoomFinding? bed2 = rep.Rooms.FirstOrDefault(f => f.Room == "Bedroom 2");
+                if (bed2 == null || bed2.Reachable)
+                    return "Bedroom 2 (door removed) still reads reachable";
+                if (rep.Rooms.Count(f => f.Reachable) != 4)
+                    return "blocking one room broke the others' reachability";
+                return Expect(rep.Violations.Any(v => v.Contains("CIRC-01") && v.Contains("Bedroom 2")),
+                    "no [CIRC-01] violation names Bedroom 2: " + string.Join(" | ", rep.Violations));
+            });
+
+            Case(r, "circ: room-through-room routing detected (bedroom only via another bedroom)", () =>
+            {
+                CirculationReport rep = Circulation.Analyze(CirculationSample.ThroughRoom(), CircKb());
+                RoomFinding? bed1 = rep.Rooms.FirstOrDefault(f => f.Room == "Bedroom 1");
+                if (bed1 == null || !bed1.Reachable)
+                    return "Bedroom 1 should still be reachable (through bedroom 2 + toilet)";
+                if (!bed1.ThroughPrivate || bed1.EnSuite)
+                    return $"expected through-private (and NOT en-suite) for Bedroom 1; got " +
+                           $"throughPrivate={bed1.ThroughPrivate} enSuite={bed1.EnSuite}";
+                return Expect(rep.Violations.Any(v => v.Contains("CIRC-01") && v.Contains("Bedroom 1")),
+                    "no [CIRC-01] through-room violation names Bedroom 1: " + string.Join(" | ", rep.Violations));
+            });
+
+            Case(r, "circ: 800mm corridor under the KB minimum [CIRC-02]; dead-end corridor [CIRC-03]", () =>
+            {
+                CirculationReport narrow = Circulation.Analyze(CirculationSample.NarrowCorridor(), CircKb());
+                RoomFinding? roomB = narrow.Rooms.FirstOrDefault(f => f.Room == "Room B");
+                if (roomB == null || !roomB.Reachable || Math.Abs(roomB.NarrowestMm - 800) > 0.5)
+                    return $"Room B behind the 800 corridor: reachable={roomB?.Reachable} " +
+                           $"narrowest={roomB?.NarrowestMm:0} (expected reachable, 800 — the corridor binds)";
+                if (!narrow.Violations.Any(v => v.Contains("CIRC-02") && v.Contains("800")))
+                    return "no [CIRC-02] corridor-width violation: " + string.Join(" | ", narrow.Violations);
+
+                CirculationReport dead = Circulation.Analyze(CirculationSample.DeadEnd(), CircKb());
+                if (!dead.Violations.Any(v => v.Contains("CIRC-03")))
+                    return "no [CIRC-03] dead-end violation: " + string.Join(" | ", dead.Violations);
+                return Expect(dead.Violations.Any(v => v.Contains("CIRC-01") && v.Contains("Room B")),
+                    "the room behind the dead end must also read unreachable [CIRC-01]");
+            });
+        }
+
+        /// <summary>Stage 26, drawing-backed: build a REAL two-room plan (walls + hosted doors +
+        /// stored rooms) at x≈100000 — past every existing far-offset slot (ingest 20000, trace
+        /// 40000, adopt 60000, edit_wall 15000/80000) — read it back through the SAME Stage-16
+        /// reader the tool uses, and analyze. Proves the probe logic works against Stage-9
+        /// inner-face boundaries and Stage-4 opening records, not just the hand-built sample.</summary>
+        private static void CirculationBuildCase(Result r)
+        {
+            Case(r, "circ: built plan (walls+doors+rooms) analyzes through the Stage-16 reader", () =>
+            {
+                WallReactor.Suspend();
+                try
+                {
+                    Txn.Run((tr, db) =>
+                    {
+                        Guid ext = WallBuilder.CreateAxis(tr, db, new List<Point3d>
+                        {
+                            new Point3d(100000, 0, 0), new Point3d(106000, 0, 0), new Point3d(106000, 4000, 0),
+                            new Point3d(100000, 4000, 0), new Point3d(100000, 0, 0),
+                        }, 200, "EXT-WALLS", false);
+                        Guid mid = WallBuilder.CreateAxis(tr, db, new List<Point3d>
+                        {
+                            new Point3d(103000, 0, 0), new Point3d(103000, 4000, 0),
+                        }, 150, "INT-WALLS", false);
+                        OpeningStore.Save(tr, db, new OpeningRecord
+                        {
+                            Id = Guid.NewGuid(), Family = "door", TypeKey = "single-swing",
+                            HostId = ext, PosDist = 1500, Width = 1000, Hand = 0,   // entrance @(101500,0)
+                        });
+                        OpeningStore.Save(tr, db, new OpeningRecord
+                        {
+                            Id = Guid.NewGuid(), Family = "door", TypeKey = "single-swing",
+                            HostId = mid, PosDist = 2000, Width = 900, Hand = 0,    // internal @(103000,2000)
+                        });
+                        RoomStore.Save(tr, db, new RoomRecord
+                        {
+                            Id = Guid.NewGuid(), Name = "Lounge", Type = "living",
+                            Seed = new Point3d(101500, 2000, 0),
+                            Boundary = new List<Point3d>
+                            {
+                                new Point3d(100100, 100, 0), new Point3d(102925, 100, 0),
+                                new Point3d(102925, 3900, 0), new Point3d(100100, 3900, 0),
+                            },
+                        });
+                        RoomStore.Save(tr, db, new RoomRecord
+                        {
+                            Id = Guid.NewGuid(), Name = "Bed", Type = "bedroom",
+                            Seed = new Point3d(104500, 2000, 0),
+                            Boundary = new List<Point3d>
+                            {
+                                new Point3d(103075, 100, 0), new Point3d(105900, 100, 0),
+                                new Point3d(105900, 3900, 0), new Point3d(103075, 3900, 0),
+                            },
+                        });
+                        WallHealer.HealAll(tr, db);
+                    });
+                }
+                finally { WallReactor.Resume(); }
+
+                FloorModel m = Txn.Run((tr, db) => FloorReader.Read(tr, db, new FloorTarget()));
+                // The throwaway eval drawing holds every other case's geometry too — keep only
+                // this case's far-offset region.
+                m.Walls.RemoveAll(w => w.Centerline.Count == 0 || w.Centerline[0].X < 99000);
+                m.Rooms.RemoveAll(x => x.Centroid.X < 99000);
+                m.Openings.RemoveAll(o => o.Center.X < 99000);
+                m.Stairs.RemoveAll(s => s.Centroid.X < 99000);
+
+                CirculationReport rep = Circulation.Analyze(m, CircKb());
+                if (rep.Rooms.Count != 2)
+                    return $"expected 2 rooms after the region filter, got {rep.Rooms.Count}";
+                if (rep.Entrance.Length == 0 || !rep.Entrance.Contains("1000"))
+                    return "the 1000mm exterior door was not recognized as the entrance: " + rep.Entrance;
+                RoomFinding? bed = rep.Rooms.FirstOrDefault(f => f.Room == "Bed");
+                if (bed == null || !bed.Reachable)
+                    return "the bedroom behind the internal door reads unreachable";
+                if (Math.Abs(bed.NarrowestMm - 900) > 0.5)
+                    return $"bedroom narrowest {bed.NarrowestMm:0}, expected 900 (the internal door)";
+                return Expect(rep.Violations.Count == 0,
+                    "unexpected violations: " + string.Join(" | ", rep.Violations));
             });
         }
 

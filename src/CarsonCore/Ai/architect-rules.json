@@ -62,6 +62,12 @@
       "text": "On every floor the staircase must be reachable from that floor's circulation space; upper-floor rooms reach the stair without passing through another private room."
     },
     {
+      "id": "CIRC-05",
+      "category": "circulation",
+      "text": "Clear door widths: the main entrance door at least 900 mm; internal doors at least 750 mm (800 mm preferred); toilet doors may be 700 mm.",
+      "values": { "entrance_min_mm": 900, "internal_min_mm": 750, "preferred_internal_mm": 800, "toilet_min_mm": 700 }
+    },
+    {
       "id": "ADJ-01",
       "category": "adjacency",
       "text": "The kitchen should be adjacent to (or have direct service access to) the dining area; long food-carrying routes through living space are a planning defect."

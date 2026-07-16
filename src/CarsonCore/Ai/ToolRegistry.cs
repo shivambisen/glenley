@@ -33,7 +33,8 @@ namespace CarsonCore
         /// changed-something self-test. Everything else is mutating.</summary>
         private static readonly HashSet<string> NonMutating = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "read_drawing", "resolve_target", "update_views", "read_lsp_script", "read_lsp_region",
+            "read_drawing", "resolve_target", "analyze_circulation", "update_views",
+            "read_lsp_script", "read_lsp_region",
             // Session-only: they edit the STAGED candidate model + its ghost overlay, never the
             // drawing database — only ingest_build materializes anything.
             "ingest_review", "ingest_stage",
@@ -77,6 +78,19 @@ namespace CarsonCore
                     "the xref (walls with centerlines, rooms, openings, stairs, columns). Use this to verify what " +
                     "exists before and after acting.",
                     Props(("floor", "string", "Optional floor spec; omit for the host/project overview only."))),
+
+                Def("analyze_circulation",
+                    "Run the deterministic circulation/connectivity analysis (Stage 26): builds the room/door " +
+                    "graph of a floor (entrance, rooms, corridors, stair as nodes; doors as edges) and reports, " +
+                    "with measured mm values and KB rule citations — per-room reachability from the entrance, the " +
+                    "narrowest width along each best route, room-through-room routing (en-suite excepted), " +
+                    "dead-end corridors, corridor/door widths vs the KB minimums, and stair reachability (all " +
+                    "floors when 'floor' is omitted, including the vertical-link summary). READ-ONLY — nothing " +
+                    "changes; failing rooms/doors are ghost-highlighted transiently. Use this for any 'is X " +
+                    "reachable / wide enough / a good route' question instead of estimating from coordinates, " +
+                    "and quote its numbers and rule ids in your answer.",
+                    Props(("floor", "string", "Optional floor spec (index, 'ground', 'L2', a level/file name); " +
+                                              "omit to analyze every floor plus the vertical stair link."))),
 
                 Def("resolve_target",
                     "Run Carson's deterministic target finder on a natural-language request (e.g. 'every junction and " +
@@ -453,6 +467,7 @@ namespace CarsonCore
             {
                 case "read_drawing": return ReadDrawing(a);
                 case "resolve_target": return ResolveTarget(a);
+                case "analyze_circulation": return CirculationRunner.Run(Str(a, "floor"));
                 case "draw_wall": return DrawWall(a);
                 case "edit_wall": return EditWall(a);
                 case "create_column_layout": return CreateColumnLayout(a);

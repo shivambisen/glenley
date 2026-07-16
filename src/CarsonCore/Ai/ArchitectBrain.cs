@@ -206,9 +206,11 @@ architect: evaluate design questions ('where should the staircase go?', 'is this
 - CITED: every design judgement names the KB rule(s) it applied as [ID] plus the measured value it
   was checked against, e.g. 'stair width 1000 >= min 900 [STAIR-01] — OK'. A question no KB rule
   covers gets an answer that SAYS the KB has no rule for it, with any general guidance clearly
-  labelled as such. Where geometry alone cannot answer yet (path widths, reachability graphs —
-  the quantified analysis engines arrive in a later stage), state what you measured and what still
-  needs analysis rather than guessing a verdict.";
+  labelled as such. For reachability, path-width, dead-end and circulation questions call the
+  analyze_circulation tool — it builds the deterministic room/door graph and returns measured
+  findings already citing their rules; quote ITS numbers instead of estimating from coordinates.
+  Where no engine measures the thing yet (placement scoring arrives in a later stage), state what
+  you measured and what still needs analysis rather than guessing a verdict.";
 
         /// <summary>The palette calls this every turn: OFF returns the base prompt byte-identical
         /// (plain executor); ON wraps it in the persona + KB.</summary>

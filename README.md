@@ -82,6 +82,7 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCIMAGETEST` | Run the identical image pipeline on a **canned vision response** — `Simple` (two-room plan, thickness read off the image, an AI door confirming a bridged gap, one true printed dimension) or `Rectify` (a deliberately **skewed** room whose printed 6000×4000 dimensions square it to a true rectangle) — no API key, no photo. |
 | `CCADOPT` | **Adopt a non-Carson DWG as CC objects** (Stage 24): scan the active drawing (`All`/`Selection`) or a side-loaded `File` — double-line walls recover from parallel-line pairs at their **measured** widths, single lines via the Stage-22 path, columns/swings/blocks/labels via the shared classifier; collinear runs **merge into one wall** through junctions and across door gaps, EXT/INT comes from **loop adjacency**, enclosed loops become named rooms, dimensions verify the recovered geometry, source layers map to standards. Already-built objects are skipped — **re-running is idempotent**. Review/build via `CCINGESTREVIEW` / `CCINGESTBUILD`; unknown geometry is flagged, never dropped. |
 | `CCADOPTTEST` | Draw the built-in **vanilla 2BHK** (every wall as two plain face lines, swings, labels, true dims, a column square, a `MYSTERY-01` block) and adopt it — the Stage-24 acceptance loop. |
+| `CCCIRC` / `CCCIRCTEST` | **Circulation & connectivity analysis** (Stage 26): `CCCIRC` builds the deterministic room/door graph for every floor (entrance, rooms, corridors, stair as nodes; doors as edges, probed through the real wall faces) and prints the report — per-room **reachability from the entrance**, the **narrowest width** along each best route (widest-bottleneck routing), **room-through-room** detection (en-suite excepted), **dead-end corridors**, corridor/door widths vs the **KB minimums**, stair reachability per floor + the multi-storey **vertical-link** summary — every violation citing its KB rule id; failing rooms/doors ghost-highlight transiently. The AI calls the same engine as the read-only `analyze_circulation` tool. `CCCIRCTEST` runs the built-in sample plans (healthy 2BHK, blocked room, through-room, 800 mm corridor, dead end) through the engine — no drawing needed. |
 | *(palette brain icon)* / `CCBRAINKB` | **Architect Brain** (Stage 25): the brain icon in the chat palette toggles architect mode on/off (per session, off by default). On → the architect persona wraps the executor prompt and the **rules KB** loads: design questions ("is this stair wide enough?", "can the toilet open into the kitchen?") get **advisory, plan-grounded answers where every judgement cites its rule id + the measured value** (`stair width 1000 >= min 900 [STAIR-01]`). Off → plain executor/finder. `CCBRAINKB` creates/opens the editable KB override (`%LocalAppData%\CarsonCore\architect-rules.json`, seeded from the built-in rules) — **add or re-tune rules with no recompile**; a broken file falls back to the built-ins with a visible note. |
 | `CCFIND` / `CCFINDCLEAR` | **Target finder dry-run** (Stage 16B): a natural-language request → a `ResolvedIntent` with REAL counts + locations, **no changes made**. "add a column at every junction and corner of the ground floor" → loads `2bhk-L0.dwg`, runs the **wall-graph analysis** (corners / T-junctions / X-crossings / endpoints from the same centerline masters the healer unions) and reports "6 corners + 4 T-junctions = 10 candidate points", each carried in `targetPoints`, highlighted with **transient** markers (never in the DWG — `CCFINDCLEAR` erases). Rooms ("the kitchen on L1") and named objects resolve too; a singular "the staircase" matching several **asks which** (ranked active-floor first); a nonexistent target reports not-found. Prints the intent JSON (files, handles, points, proposed tool-call/lisp path, confidence) — the exact contract the executor stage consumes. The chat palette runs the same resolver on action-like messages and presents the dry-run. |
 
@@ -680,6 +681,47 @@ message uses it — no rebuild. Headless: the eval's `brain:` cases prove the KB
 category, the stair rule carries its citable 900 mm value, the toggle swaps the prompt cleanly,
 a file rule extends the KB, and garbage fails closed.
 
+## Circulation & connectivity analysis (Stage 26)
+
+The first Phase-6 **analysis engine** (`architect-brain.md` §3): a deterministic answer to *"is
+circulation possible from every room and the staircase?"* — pure code over the Stage-16
+`FloorModel`, no LLM anywhere in the measurement.
+
+- **Graph**: nodes = the outside world, every Stage-9 room, the stair; edges = Stage-4 doors,
+  resolved onto their Stage-3 wall masters. Each door probes a point just inside each wall face
+  and asks which room boundary contains it — an exterior door whose far side is in no room is an
+  **entrance**; an interior door-side no room covers goes to one honest `(untraced space)` node
+  (reported "unknown", never fabricated as connected). The stair links to the room it stands in —
+  the floor's vertical circulation landing.
+- **Checks** (each violation cites its KB rule): reachability from the entrance to every room
+  [CIRC-01]; **widest-bottleneck routing** — the narrowest door/corridor along the *best* route,
+  per room (Dijkstra maximizing the minimum width; a corridor's own width binds routes passing
+  through it); room-through-room routing with the **en-suite exception** (a toilet off its own
+  bedroom is allowed) [CIRC-01]; corridor width vs the KB minimum [CIRC-02]; dead-end corridors
+  [CIRC-03]; door widths vs the new KB rule [CIRC-05] (entrance 900 / internal 750 / toilet 700);
+  stair reachability per floor [CIRC-04] + a multi-floor vertical-link summary [STAIR-06].
+  Thresholds are read from the **same editable KB** the persona quotes — retune
+  `architect-rules.json` and the engine follows, no recompile.
+- **Plumbing**: the pure engine (`Circulation.Analyze(FloorModel, kb)`) never touches the
+  database; `CirculationRunner` reads floors through the Stage-16 reader (cross-xref), aggregates
+  the multi-floor stair view and ghost-highlights failing rooms/doors transiently. Exposed as
+  `CCCIRC` and as the read-only `analyze_circulation` tool; the Architect Brain persona now
+  directs reachability/width questions to the tool so the brain quotes measured numbers, never
+  estimates. Sample plans live in one shared table (`CirculationSample`) used by both
+  `CCCIRCTEST` and the eval.
+
+Non-goals honoured: no placement scoring or adjacency matrices (Stage 27), no recommendations
+UI (Stage 28).
+
+Test: `CCCIRCTEST` → five sample reports: the healthy 2BHK (all 5 rooms + stair reachable, zero
+violations, toilet marked *en-suite: allowed*), the blocked bedroom (`UNREACHABLE` + [CIRC-01]),
+the through-room plan ([CIRC-01] naming the bedroom reached only via another bedroom), the
+800 mm corridor ([CIRC-02], and the room behind it bottlenecked to 800), the dead end
+([CIRC-03] + [CIRC-01]). On a real project: `CCCIRC`, or ask the brain *"is every room
+reachable?"* → `analyze_circulation`. Headless: the eval's `circ:` cases assert all of the
+above plus a drawing-backed plan (walls + hosted doors + stored rooms at x≈100000) analyzed
+through the real Stage-16 reader.
+
 ## Reactive walls
 
 The **centerline polyline is the editable master** (on the `CENTERLINE` layer, carrying
@@ -785,7 +827,8 @@ carson_2/
       ├─ PickCommands.cs       # 19 UX — CCPICKPT/CCPICKRECT/CCPICKSEL (coords → chat input)
       ├─ EvalHarness.cs        # Stage 20/21 — CCEVAL suite (guardrails + resolver + ingest evals)
       ├─ ArchitectBrain.cs     # Stage 25 — brain toggle + architect persona + rules KB + CCBRAINKB
-      └─ architect-rules.json  # Stage 25 — the shipped rules KB (embedded; override via CCBRAINKB)
+      ├─ architect-rules.json  # Stage 25 — the shipped rules KB (embedded; override via CCBRAINKB)
+      └─ Circulation.cs        # Stage 26 — room/door connectivity graph + checks + CCCIRC/CCCIRCTEST
     eval/
       └─ run-eval.ps1          # Stage 20 — headless accoreconsole runner (exit 0 = green)
 ```
@@ -826,7 +869,7 @@ The stage maps in `ai-controller.md` (§1–§10, Stages 13–20) and `plan-inge
 21–24) are complete. What a plan brings — CC-native drawing, a single-line sketch, a photo, or
 a vanilla DWG — Carson can now read, stage, confirm and build.
 
-Phase 6 (`architect-brain.md`) is under way: Stage 25 (brain toggle + persona + rules KB) is
-done; still to come are the deterministic **circulation/connectivity analysis** (Stage 26),
-**placement scoring + adjacency + clearance checks** (Stage 27), and the **advisory loop with
-confirm-gated propose-and-place** (Stage 28).
+Phase 6 (`architect-brain.md`) is under way: Stage 25 (brain toggle + persona + rules KB) and
+Stage 26 (circulation & connectivity analysis) are done; still to come are **placement scoring +
+adjacency + clearance checks** (Stage 27) and the **advisory loop with confirm-gated
+propose-and-place** (Stage 28).
