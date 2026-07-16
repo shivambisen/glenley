@@ -54,6 +54,7 @@ namespace CarsonCore
             BrainPureCases(r);
             CirculationPureCases(r);
             PlacementPureCases(r);
+            AdvisorPureCases(r);
             bool synthetic = ModelCases(r);
             if (synthetic)
             {
@@ -62,6 +63,7 @@ namespace CarsonCore
                 AdoptBuildCase(r);
                 IngestToolCases(r);
                 CirculationBuildCase(r);
+                AdvisorBuildCase(r);
             }
             else
             {
@@ -1624,6 +1626,156 @@ namespace CarsonCore
 
         private static bool Pair(AdjFinding f, string a, string b)
             => (f.A == a && f.B == b) || (f.A == b && f.B == a);
+
+        // ---- Stage 28: advisory brief + confirm-gated propose-and-place ----
+
+        private static void AdvisorPureCases(Result r)
+        {
+            Case(r, "advise: brief renders verdict + why (reachability/centrality/clearance) + alternatives", () =>
+            {
+                List<ScoredPlacement> scored = PlacementEngine.Score(
+                    PlacementSample.WithWindows(), CircKb(), "stair", 1000, 2000,
+                    new List<Autodesk.AutoCAD.Geometry.Point3d>
+                    {
+                        new Autodesk.AutoCAD.Geometry.Point3d(2000, 3000, 0),
+                        new Autodesk.AutoCAD.Geometry.Point3d(6500, 750, 0),
+                    });
+                string brief = Advisor.Brief("stair", 1000, 2000, scored);
+                foreach (string must in new[]
+                {
+                    "RECOMMENDATION", "ALTERNATIVES", "option 2",
+                    "reachable",             // the reachability why (location aspect)
+                    "circulation core",      // centrality, measured
+                    "clear of the room's walls",   // clearance/fit, measured
+                    "NOTHING IS BUILT", "place_proposal",
+                })
+                    if (!brief.Contains(must))
+                        return $"the brief is missing '{must}':\n" + brief;
+                return null;
+            });
+
+            Case(r, "advise: place_proposal is session- and confirm-gated (never places uninvited)", () =>
+            {
+                ProposalSession? was = ProposalSession.Current;
+                try
+                {
+                    ProposalSession.Current = null;
+                    string noSession = ToolRegistry.Execute("place_proposal", new JsonObject
+                    { ["option"] = 1, ["confirm"] = true });
+                    if (!noSession.StartsWith("error", StringComparison.OrdinalIgnoreCase)
+                        || !noSession.Contains("propose_placements"))
+                        return "placing without a session must fail and teach the propose flow: " + noSession;
+
+                    ProposalSession.Current = new ProposalSession
+                    {
+                        Element = "stair", W = 1000, D = 2000,
+                        Options = PlacementEngine.Score(PlacementSample.WithWindows(), CircKb(), "stair",
+                            1000, 2000, new List<Autodesk.AutoCAD.Geometry.Point3d>
+                            { new Autodesk.AutoCAD.Geometry.Point3d(2000, 3000, 0) }),
+                    };
+                    string unconfirmed = ToolRegistry.Execute("place_proposal", new JsonObject
+                    { ["option"] = 1, ["confirm"] = false });
+                    if (!unconfirmed.StartsWith("error", StringComparison.OrdinalIgnoreCase)
+                        || !unconfirmed.Contains("confirm"))
+                        return "an unconfirmed pick must be refused: " + unconfirmed;
+                    if (ProposalSession.Current == null)
+                        return "the refusal must keep the session (the user may still confirm)";
+
+                    string badOption = ToolRegistry.Execute("place_proposal", new JsonObject
+                    { ["option"] = 9, ["confirm"] = true });
+                    return Expect(badOption.StartsWith("error", StringComparison.OrdinalIgnoreCase)
+                                  && badOption.Contains("1..1"),
+                        "a nonexistent option must fail naming the valid range: " + badOption);
+                }
+                finally { ProposalSession.Current = was; }
+            });
+        }
+
+        /// <summary>Stage 28, drawing-backed at x≈120000 (next free slot): propose two explicit
+        /// spots in a real room -> ghost session with NOTHING built; an unconfirmed pick refused;
+        /// the confirmed pick builds a REAL stair through the engine at the option's exact stored
+        /// point; the session closes.</summary>
+        private static void AdvisorBuildCase(Result r)
+        {
+            Case(r, "advise: propose -> nothing built; confirmed pick -> real stair at the stored point", () =>
+            {
+                WallReactor.Suspend();
+                try
+                {
+                    Txn.Run((tr, db) =>
+                    {
+                        Guid ext = WallBuilder.CreateAxis(tr, db, new List<Point3d>
+                        {
+                            new Point3d(120000, 0, 0), new Point3d(126000, 0, 0), new Point3d(126000, 4000, 0),
+                            new Point3d(120000, 4000, 0), new Point3d(120000, 0, 0),
+                        }, 200, "EXT-WALLS", false);
+                        OpeningStore.Save(tr, db, new OpeningRecord
+                        {
+                            Id = Guid.NewGuid(), Family = "door", TypeKey = "single-swing",
+                            HostId = ext, PosDist = 1500, Width = 1000, Hand = 0,   // entrance @(121500,0)
+                        });
+                        RoomStore.Save(tr, db, new RoomRecord
+                        {
+                            Id = Guid.NewGuid(), Name = "Lounge 28", Type = "living",
+                            Seed = new Point3d(123000, 2000, 0),
+                            Boundary = new List<Point3d>
+                            {
+                                new Point3d(120100, 100, 0), new Point3d(125900, 100, 0),
+                                new Point3d(125900, 3900, 0), new Point3d(120100, 3900, 0),
+                            },
+                        });
+                        WallHealer.HealAll(tr, db);
+                    });
+                }
+                finally { WallReactor.Resume(); }
+
+                int stairsBefore = CountStairs();
+                string brief = ToolRegistry.Execute("propose_placements", new JsonObject
+                {
+                    ["element"] = "stair",
+                    ["width"] = 1000,
+                    ["depth"] = 2000,
+                    ["points"] = new JsonArray
+                    {
+                        new JsonArray { 121000.0, 2000.0 }, new JsonArray { 124500.0, 2000.0 },
+                    },
+                });
+                if (!brief.Contains("RECOMMENDATION"))
+                    return "the proposal brief is missing its recommendation: " + Trunc(brief);
+                if (ProposalSession.Current == null || ProposalSession.Current.Options.Count < 2)
+                    return "the proposal session was not stored with both options";
+                if (CountStairs() != stairsBefore)
+                    return "proposing BUILT something — proposals must be ghosts only";
+
+                string refuse = ToolRegistry.Execute("place_proposal", new JsonObject
+                { ["option"] = 1, ["confirm"] = false });
+                if (!refuse.StartsWith("error", StringComparison.OrdinalIgnoreCase)
+                    || CountStairs() != stairsBefore)
+                    return "the unconfirmed pick must refuse and build nothing: " + Trunc(refuse);
+
+                Point3d picked = ProposalSession.Current.Options[0].At;
+                string placed = ToolRegistry.Execute("place_proposal", new JsonObject
+                { ["option"] = 1, ["confirm"] = true });
+                if (placed.StartsWith("error", StringComparison.OrdinalIgnoreCase))
+                    return "the confirmed pick failed: " + Trunc(placed);
+                if (CountStairs() != stairsBefore + 1)
+                    return $"expected exactly one new stair, got {CountStairs() - stairsBefore}";
+                if (ProposalSession.Current != null)
+                    return "the session must close after a successful placement";
+
+                StairRecord? built = Txn.Run((tr, db) => StairStore.LoadAll(tr, db)
+                    .FirstOrDefault(x => x.Path.Count > 0 && x.Path[0].X > 119000));
+                if (built == null)
+                    return "no stair record found in the x≈120000 region";
+                Point3d mid = built.Path[0] + (built.Path[built.Path.Count - 1] - built.Path[0]) * 0.5;
+                return Expect(mid.DistanceTo(picked) < 1.0,
+                    $"the stair was not placed at the picked option's stored point: built mid " +
+                    $"({mid.X:0},{mid.Y:0}) vs picked ({picked.X:0},{picked.Y:0})");
+            });
+        }
+
+        private static int CountStairs()
+            => Txn.Run((tr, db) => StairStore.LoadAll(tr, db).Count);
 
         /// <summary>Stage 26, drawing-backed: build a REAL two-room plan (walls + hosted doors +
         /// stored rooms) at x≈100000 — past every existing far-offset slot (ingest 20000, trace

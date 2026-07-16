@@ -84,6 +84,7 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCADOPTTEST` | Draw the built-in **vanilla 2BHK** (every wall as two plain face lines, swings, labels, true dims, a column square, a `MYSTERY-01` block) and adopt it — the Stage-24 acceptance loop. |
 | `CCCIRC` / `CCCIRCTEST` | **Circulation & connectivity analysis** (Stage 26): `CCCIRC` builds the deterministic room/door graph for every floor (entrance, rooms, corridors, stair as nodes; doors as edges, probed through the real wall faces) and prints the report — per-room **reachability from the entrance**, the **narrowest width** along each best route (widest-bottleneck routing), **room-through-room** detection (en-suite excepted), **dead-end corridors**, corridor/door widths vs the **KB minimums**, stair reachability per floor + the multi-storey **vertical-link** summary — every violation citing its KB rule id; failing rooms/doors ghost-highlight transiently. The AI calls the same engine as the read-only `analyze_circulation` tool. `CCCIRCTEST` runs the built-in sample plans (healthy 2BHK, blocked room, through-room, 800 mm corridor, dead end) through the engine — no drawing needed. |
 | `CCDESIGNCHECK` / `CCPLACETEST` | **Placement scoring + adjacency + clearances** (Stage 27): `CCDESIGNCHECK` runs the **adjacency check** (the KB's desired-adjacency matrix per building type vs the plan's real door/wall topology — "toilet opens into the kitchen" [ADJ-02], "kitchen not near dining" [ADJ-01]) and the **clearance/offset checks** (door swings that cannot open 90° on any hinge [CLR-02], sliver wall offsets [CLR-04], plot **setbacks** when a SITE/BOUNDARY polyline exists [CLR-01], furniture gaps from real catalog footprints [CLR-03]) over every floor, with measured mm values; failures ghost-highlight. The AI drives the same engines via the read-only `check_adjacency` / `check_clearances` / `score_placement` tools — the last one **scores candidate locations** (stair/room/column…) per aspect (reachability, centrality, fit, not-blocking-openings, grid alignment, vertical stacking) and can **auto-generate ranked candidates** from the plan's public rooms; analysis only, nothing placed. `CCPLACETEST` runs the built-in sample plans through all three engines — no drawing needed. |
+| `CCPROPOSE` / `CCPROPOSEPICK` / `CCPROPOSECLEAR` | **Advisory propose-and-place** (Stage 28): `CCPROPOSE` ghosts ranked stair placements (footprint rectangles + centre stars, transient) and prints the **advisory brief** — recommendation with the per-aspect why (rules cited, values measured), pros/cons, alternatives; **nothing is built**. `CCPROPOSEPICK` places one option after an explicit Yes (checkpointed); `CCPROPOSECLEAR` discards. In chat the brain uses the same session via `propose_placements` (ghosts + brief) and the **confirm-gated** `place_proposal` — which refuses without a session, without the user's pick, or without `confirm=true`, and places the pick at the proposal's exact stored coordinates through the deterministic stair/column engine. |
 | *(palette brain icon)* / `CCBRAINKB` | **Architect Brain** (Stage 25): the brain icon in the chat palette toggles architect mode on/off (per session, off by default). On → the architect persona wraps the executor prompt and the **rules KB** loads: design questions ("is this stair wide enough?", "can the toilet open into the kitchen?") get **advisory, plan-grounded answers where every judgement cites its rule id + the measured value** (`stair width 1000 >= min 900 [STAIR-01]`). Off → plain executor/finder. `CCBRAINKB` creates/opens the editable KB override (`%LocalAppData%\CarsonCore\architect-rules.json`, seeded from the built-in rules) — **add or re-tune rules with no recompile**; a broken file falls back to the built-ins with a visible note. |
 | `CCFIND` / `CCFINDCLEAR` | **Target finder dry-run** (Stage 16B): a natural-language request → a `ResolvedIntent` with REAL counts + locations, **no changes made**. "add a column at every junction and corner of the ground floor" → loads `2bhk-L0.dwg`, runs the **wall-graph analysis** (corners / T-junctions / X-crossings / endpoints from the same centerline masters the healer unions) and reports "6 corners + 4 T-junctions = 10 candidate points", each carried in `targetPoints`, highlighted with **transient** markers (never in the DWG — `CCFINDCLEAR` erases). Rooms ("the kitchen on L1") and named objects resolve too; a singular "the staircase" matching several **asks which** (ranked active-floor first); a nonexistent target reports not-found. Prints the intent JSON (files, handles, points, proposed tool-call/lisp path, confidence) — the exact contract the executor stage consumes. The chat palette runs the same resolver on action-like messages and presents the dry-run. |
 
@@ -768,6 +769,45 @@ public rooms; the bad-kitchen plan flags *toilet opens directly into the kitchen
 setback) — and the healthy 2BHK stays clean. Headless: the eval's `place:` cases assert each of
 those literally.
 
+## Architect Brain advisory loop + propose-and-place (Stage 28)
+
+The stage that makes "think like an architect" usable (`architect-brain.md` §4) — the loop is
+the LLM's (scripted by the persona), the two steps it must never improvise are deterministic:
+
+- **Advisory loop** (brain on): for a design question the persona runs *read (Stage-16) →
+  analyze (Stages 26–27 engines) → apply the KB → answer with a VERDICT + why (rule [ID] +
+  measured value) + pros/cons + alternatives*. "Is circulation possible from all rooms?" comes
+  back as a grounded yes/no with the failing room named — straight from
+  `analyze_circulation`'s report, never estimated. **Proactive critique** is licensed: a
+  violation the engines surface that touches the request gets flagged with its rule id, asked
+  or not.
+- **Propose** (`propose_placements` / `CCPROPOSE`): ranked candidates (Stage-27 generation, or
+  explicit points) become **dry-run ghosts** — footprint rectangles + centres, transient,
+  alive while the user decides — plus the deterministically rendered brief
+  (`Advisor.Brief`): recommendation with the full per-aspect breakdown, pros/cons derived from
+  the scores, alternatives with their weakest aspect. The proposal is a **session**
+  (`ProposalSession`, like the ingest candidate session): nothing exists in the drawing.
+- **Confirm → act** (`place_proposal` / `CCPROPOSEPICK`): three gates — a session must exist,
+  the option must be one of its numbers, `confirm=true` only after the user's explicit pick.
+  The placement runs through the SAME engines the executor wraps (`StairCommands.CreateStair` /
+  `ColumnCommands.PlaceColumn`) at the option's exact stored coordinates — never re-derived —
+  routed into the floor file when the floor is file-bound, checkpointed (palette turns
+  checkpoint automatically before the mutating tool; `CCPROPOSEPICK` takes one itself), and the
+  engine's own message is returned verbatim. Success closes the session; refusals keep it.
+
+Non-goals honoured: no auto-generation of layouts — recommendations and confirm-gated single
+placements only.
+
+Test: brain on → *"where should the staircase go?"* → the brain runs `propose_placements`,
+2–3 ghost rectangles appear, and the reply reads as a recommendation citing reachability /
+centrality / clearance with scores — nothing built (`CCPROPOSECLEAR` or a new proposal
+discards). Reply *"build option 2"* → `place_proposal` places that exact ghost as a real stair;
+RESTORE undoes it. *"Is circulation possible from all rooms?"* → a yes/no naming any failing
+room with its measured width. Headless: the eval's `advise:` cases assert the brief's contents,
+all three gates (no session / no confirm / bad option — each refuses and teaches), and the
+drawing-backed flow at x≈120000: propose builds nothing, the confirmed pick builds exactly one
+stair whose path midpoint equals the stored option point, and the session closes.
+
 ## Reactive walls
 
 The **centerline polyline is the editable master** (on the `CENTERLINE` layer, carrying
@@ -875,7 +915,8 @@ carson_2/
       ├─ ArchitectBrain.cs     # Stage 25 — brain toggle + architect persona + rules KB + CCBRAINKB
       ├─ architect-rules.json  # Stage 25 — the shipped rules KB (embedded; override via CCBRAINKB)
       ├─ Circulation.cs        # Stage 26 — room/door connectivity graph + checks + CCCIRC/CCCIRCTEST
-      └─ Placement.cs          # Stage 27 — placement scoring, adjacency + clearance checks, CCDESIGNCHECK/CCPLACETEST
+      ├─ Placement.cs          # Stage 27 — placement scoring, adjacency + clearance checks, CCDESIGNCHECK/CCPLACETEST
+      └─ Advisor.cs            # Stage 28 — advisory brief + proposal session + confirm-gated place, CCPROPOSE*
     eval/
       └─ run-eval.ps1          # Stage 20 — headless accoreconsole runner (exit 0 = green)
 ```
@@ -916,7 +957,8 @@ The stage maps in `ai-controller.md` (§1–§10, Stages 13–20) and `plan-inge
 21–24) are complete. What a plan brings — CC-native drawing, a single-line sketch, a photo, or
 a vanilla DWG — Carson can now read, stage, confirm and build.
 
-Phase 6 (`architect-brain.md`) is under way: Stage 25 (brain toggle + persona + rules KB),
-Stage 26 (circulation & connectivity analysis) and Stage 27 (placement scoring + adjacency +
-clearances) are done; still to come is the **advisory loop with confirm-gated
-propose-and-place** (Stage 28).
+Phase 6 (`architect-brain.md`, Stages 25–28) is complete: the brain toggle + persona + editable
+rules KB, the circulation/connectivity and placement/adjacency/clearance analysis engines, and
+the advisory loop with confirm-gated propose-and-place. The Architect Brain recommends with
+cited rules and measured values, proposes as ghosts, and builds only what the user explicitly
+picks.

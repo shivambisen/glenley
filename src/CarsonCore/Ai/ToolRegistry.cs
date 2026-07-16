@@ -34,7 +34,7 @@ namespace CarsonCore
         private static readonly HashSet<string> NonMutating = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "read_drawing", "resolve_target", "analyze_circulation", "check_adjacency",
-            "check_clearances", "score_placement", "update_views",
+            "check_clearances", "score_placement", "propose_placements", "update_views",
             "read_lsp_script", "read_lsp_region",
             // Session-only: they edit the STAGED candidate model + its ghost overlay, never the
             // drawing database — only ingest_build materializes anything.
@@ -126,6 +126,30 @@ namespace CarsonCore
                         ("floor", "string", "Optional floor spec; default: the first/only floor."),
                         ("width", "number", "Footprint width in mm; default 1000 (stair)."),
                         ("depth", "number", "Footprint depth in mm; default 2000 (stair)."))),
+
+                Def("propose_placements",
+                    "PROPOSE ranked placements for an element (stair, column) as DRY-RUN GHOSTS (Stage 28): " +
+                    "scores candidates (auto-generated from the plan's public rooms, or the points you pass), " +
+                    "ghost-highlights each footprint in the drawing, stores the proposal session and returns the " +
+                    "advisory brief — recommendation + per-aspect why (rules cited, values measured) + pros/cons " +
+                    "+ alternatives. NOTHING IS BUILT. Present the options to the user and STOP — the user picks; " +
+                    "only then place_proposal builds their pick. Never treat a proposal as consent.",
+                    PropsWithPoints("points",
+                        "Optional candidate points [[x,y],…] (host mm); omit to auto-generate candidates.",
+                        ("element", "string", "stair (default) or column."),
+                        ("floor", "string", "Optional floor spec; default: the first/only floor."),
+                        ("width", "number", "Footprint width in mm; default 1000 (stair)."),
+                        ("depth", "number", "Footprint depth in mm; default 2000 (stair)."))),
+
+                Def("place_proposal",
+                    "Place ONE option from the current placement proposal through the deterministic engine " +
+                    "(stair/column), at the proposal's exact stored coordinates — the confirm-gated 'act' step " +
+                    "of the advisory loop. Call ONLY after the user explicitly picked an option in chat and " +
+                    "approved building it, then pass confirm=true. The turn's checkpoint covers the change " +
+                    "(RESTORE undoes it); the session closes on success.",
+                    Props(("option", "number", "The option number the USER picked (1..N from the proposal)."),
+                          ("confirm", "boolean", "Must be true, and only after the user's explicit pick + approval.")),
+                    "option", "confirm"),
 
                 Def("resolve_target",
                     "Run Carson's deterministic target finder on a natural-language request (e.g. 'every junction and " +
@@ -510,6 +534,12 @@ namespace CarsonCore
                     return DesignRunner.RunPlacement(Str(a, "floor"),
                         Str(a, "element", "stair"), Num(a, "width", 1000), Num(a, "depth", 2000),
                         cand.Count > 0 ? cand : null);
+                case "propose_placements":
+                    List<Point3d> prop = Pts(a, "points");
+                    return Advisor.Propose(Str(a, "floor"), Str(a, "element", "stair"),
+                        Num(a, "width", 1000), Num(a, "depth", 2000), prop.Count > 0 ? prop : null);
+                case "place_proposal":
+                    return Advisor.Place(Int(a, "option", 0), Bool(a, "confirm", false));
                 case "draw_wall": return DrawWall(a);
                 case "edit_wall": return EditWall(a);
                 case "create_column_layout": return CreateColumnLayout(a);

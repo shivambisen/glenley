@@ -138,8 +138,8 @@ Everything is `namespace CarsonCore` (flat, one assembly — `internal` is freel
 - Sample/test geometry goes in ONE shared coordinate table (`SingleLineSample`, `ImageSample`)
   used by both the interactive `CC…TEST` command and the eval — so they can never drift apart.
 - Eval build cases place geometry at far offsets (Stage 21 at x≈20000, Stage 22 at x≈40000,
-  Stage 24 at x≈60000, edit_wall at x≈15000/80000, Stage 26 at x≈100000; next free slot
-  x≈120000) so they coexist with the synthetic model in one throwaway drawing.
+  Stage 24 at x≈60000, edit_wall at x≈15000/80000, Stage 26 at x≈100000, Stage 28 at x≈120000;
+  next free slot x≈140000) so they coexist with the synthetic model in one throwaway drawing.
 
 ## Reference docs in the repo
 
