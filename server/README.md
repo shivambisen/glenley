@@ -1,13 +1,13 @@
-# Carson Gateway (dev)
+# Glenley Gateway (dev)
 
-The backend between the Carson Core plugin and Anthropic. The plugin never talks to
+The backend between the Glenley Core plugin and Anthropic. The plugin never talks to
 `api.anthropic.com` directly and never holds upstream credentials: it signs in with **Google**,
 POSTs each turn to this gateway, and the gateway attaches the upstream auth (the Claude Code
 subscription login on this box for dev; the billed API key at launch), relays the streaming
 reply byte-for-byte, and **logs every request** (SQLite summary + full JSONL bodies).
 
 ```
-AutoCAD plugin ──(Bearer: Google id_token)──▶ Carson Gateway ──(subscription/API key)──▶ Anthropic
+AutoCAD plugin ──(Bearer: Google id_token)──▶ Glenley Gateway ──(subscription/API key)──▶ Anthropic
 ```
 
 ## One-time setup

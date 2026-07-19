@@ -15,7 +15,7 @@ using Microsoft.Win32;
 namespace CarsonCore
 {
     /// <summary>
-    /// Google Sign-In for GATEWAY mode: the dev's identity toward the Carson Gateway (the gateway
+    /// Google Sign-In for GATEWAY mode: the dev's identity toward the Glenley Gateway (the gateway
     /// alone holds the Anthropic credentials — see server/). Standard OAuth flow for installed
     /// apps: the system browser opens Google's consent page, the redirect lands on a loopback
     /// TcpListener (127.0.0.1, ephemeral port — Google permits loopback redirects for Desktop-app
@@ -97,7 +97,7 @@ namespace CarsonCore
 
             if (string.IsNullOrWhiteSpace(refresh))
                 throw new InvalidOperationException(
-                    "not signed in to the Carson gateway — click the account chip in the palette header to sign in with Google");
+                    "not signed in to the Glenley gateway — click the account chip in the palette header to sign in with Google");
 
             var form = new System.Collections.Generic.Dictionary<string, string>
             {

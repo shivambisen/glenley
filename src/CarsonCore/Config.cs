@@ -5,7 +5,7 @@ namespace CarsonCore
     /// <summary>
     /// Project-wide drawing defaults. Mutable so later stages / commands can override
     /// at runtime; values are in drawing units (see <see cref="Units"/>).
-    /// Carson is metric / millimetre-based (YQArch convention), so wall presets are mm.
+    /// Glenley is metric / millimetre-based (YQArch convention), so wall presets are mm.
     /// </summary>
     public static class Config
     {

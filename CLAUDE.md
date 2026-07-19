@@ -1,6 +1,6 @@
-# Carson Core — project memory for AI assistants
+# Glenley Core — project memory for AI assistants
 
-Carson Core is an AutoCAD 2024 plugin (C#, .NET Framework 4.8, x64, SDK-style csproj) for
+Glenley Core is an AutoCAD 2024 plugin (C#, .NET Framework 4.8, x64, SDK-style csproj) for
 architectural drafting, built in numbered **stages** toward an "AI Controller / Cursor for
 AutoCAD". The stage map lives in `ai-controller.md` (§1–§10) and `plan-ingestion.md` (Stages
 21–24). The old reference repo is `c:\dev\carson_1\AutoCadAI`.
@@ -41,8 +41,12 @@ dotnet build src\CarsonCore\CarsonCore.csproj -v q     # must end 0 Warnings / 0
   file and use `git commit -F <file>`.
 - The post-build copy to `load\` is skipped (not failed) while AutoCAD holds the DLL lock; the
   user must **restart AutoCAD + NETLOAD** to pick up a new build. Say so in your report.
+- Distribution: `deploy\make-bundle.ps1` builds Release and packs the AutoCAD autoloader bundle
+  (`deploy\out\GlenleyCore-<version>.zip`, manifest from `deploy\PackageContents.template.xml`);
+  `deploy\install.ps1` installs it to `%APPDATA%\Autodesk\ApplicationPlugins`. A machine uses
+  EITHER the bundle OR NETLOAD, never both (duplicate command names abort registration).
 - Bump `<Version>` in `src\CarsonCore\CarsonCore.csproj` once per stage (0.<stage>.0), and
-  verify the eval log's `Carson Core loaded vX.Y.Z` line matches — a stale version means the
+  verify the eval log's `Glenley Core loaded vX.Y.Z` line matches — a stale version means the
   runner loaded an old DLL.
 - The eval runner copies a blank template, NETLOADs `load\CarsonCore.dll` into
   **accoreconsole**, runs `CCEVAL`, and greps the `CCEVAL RESULT: PASS n/n` verdict.
@@ -98,7 +102,7 @@ Everything is `namespace CarsonCore` (flat, one assembly — `internal` is freel
 
 **Ingestion** (`src/CarsonCore/Ingest/`, Stages 21–23)
 - Pipeline: `SourceShape` (pure snapshot; `SourceShape.From(tr, ent)` returns null for
-  Carson-tagged entities) → `IngestClassifier.Classify(shapes, cal, modalityRules)` (modality
+  Glenley-tagged entities) → `IngestClassifier.Classify(shapes, cal, modalityRules)` (modality
   rules run BEFORE the shared core rules; consume what you claim) → `CandidateModel`
   (staging only; `Candidate` = kind/confidence/status/source back-refs) → `IngestOverlay.Show`
   (ghosts; rejected = invisible) → `CCINGESTREVIEW` → `IngestBuilder.Build` (checkpoint →

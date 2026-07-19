@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- AutoCAD autoloader manifest — AutoCAD scans %APPDATA%\Autodesk\ApplicationPlugins\*.bundle
+     at startup and loads ComponentEntry modules per the rules below. {{VERSION}} is stamped by
+     deploy\make-bundle.ps1 from the csproj <Version>.
+     SeriesMin/Max R24.3 = AutoCAD 2024 exactly (2025+ runs .NET 8 and cannot load this net48
+     plugin; earlier R24.x releases are untested — widen SeriesMin only after testing there). -->
+<ApplicationPackage
+    SchemaVersion="1.0"
+    ProductType="Application"
+    ProductCode="{7f3c9a10-52e4-4c8e-b95e-0d2a6f4c1b21}"
+    UpgradeCode="{3e8d1b64-9c07-45af-a1d2-77c05e9b8f10}"
+    Name="Glenley Core"
+    AppVersion="{{VERSION}}"
+    Description="Glenley Core — AI drafting controller for AutoCAD: walls, openings, rooms, stairs, sections, schedules, plan ingestion, and the Glenley AI palette (CCAGENT)."
+    Author="Glenley">
+  <CompanyDetails Name="Glenley" />
+  <Components Description="Glenley Core plugin (x64, .NET Framework 4.8)">
+    <RuntimeRequirements OS="Win64" Platform="AutoCAD*" SeriesMin="R24.3" SeriesMax="R24.3" />
+    <ComponentEntry
+        AppName="GlenleyCore"
+        Version="{{VERSION}}"
+        ModuleName="./Contents/Windows/CarsonCore.dll"
+        AppDescription="Glenley Core commands + AI palette"
+        LoadOnCommandInvocation="False"
+        LoadOnAutoCADStartup="True" />
+  </Components>
+</ApplicationPackage>

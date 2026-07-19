@@ -193,7 +193,7 @@ namespace CarsonCore
         private static bool NeedsDedup(string marker)
             => marker == WallXData.AxisMarker || marker == WallXData.ColMarker || marker == WallXData.SymMarker;
 
-        /// <summary>A COPY / PASTE / ARRAY of plan geometry APPENDS clones that carry the SAME Carson id as
+        /// <summary>A COPY / PASTE / ARRAY of plan geometry APPENDS clones that carry the SAME Glenley id as
         /// the original (AutoCAD copies XData verbatim). ObjectModified/Erased never fire for a plain copy, so
         /// without this the de-dup would not run until some later edit — and any operation done first (placing
         /// a window, deleting a door) would act on the shared identity and corrupt BOTH plans. Scheduling a

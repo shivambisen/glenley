@@ -43,7 +43,7 @@ namespace CarsonCore
             string u = (name ?? string.Empty).ToUpperInvariant();
             bool Has(string s) => u.IndexOf(s, StringComparison.Ordinal) >= 0;
 
-            // Views Carson draws procedurally, not furniture symbols — leave them out.
+            // Views Glenley draws procedurally, not furniture symbols — leave them out.
             if (Has("ELEVA") || ((u.EndsWith("_SIDE") || u.EndsWith("_FRONT")) && !Has("EQUAL")))
                 return RouteResult.Skip("elevation view");
             if (Has("STARE_CASE") || Has("STAIRCASE") || Has("STAIR"))

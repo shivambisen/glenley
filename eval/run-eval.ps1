@@ -85,7 +85,7 @@ $out = ""
 try { $out = Get-Content $log -Encoding Unicode -Raw } catch {}
 
 # Show the interesting lines (per-case results + verdict).
-$out -split "`r?`n" | Where-Object { $_ -match "^(PASS|FAIL|SKIP)\s|CCEVAL RESULT|Carson Core loaded" } |
+$out -split "`r?`n" | Where-Object { $_ -match "^(PASS|FAIL|SKIP)\s|CCEVAL RESULT|Glenley Core loaded" } |
     ForEach-Object { Write-Host $_ }
 
 if ($out -match "CCEVAL RESULT: PASS") {

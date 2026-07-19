@@ -657,7 +657,7 @@ namespace CarsonCore
 
         // ---- CCPUSH: migrate host geometry drawn over floor xrefs into their floor files ----
 
-        /// <summary>Push every Carson entity drawn in THIS drawing on top of a floor's xref into that
+        /// <summary>Push every Glenley entity drawn in THIS drawing on top of a floor's xref into that
         /// floor's FILE (translated to file coordinates, opening/stair/room/component records carried,
         /// healed there, saved) and erase the host copies — the xref reload then shows the identical
         /// geometry living where it belongs. This also runs automatically after host commands while
@@ -671,7 +671,7 @@ namespace CarsonCore
             int n = ProjectPush.PushAll(Doc);
             ed.WriteMessage(n > 0
                 ? $"\nCCPUSH: {n} entity(ies) migrated into their floor files (records carried, files saved)."
-                : "\nCCPUSH: nothing to push — no Carson geometry sits over a floor xref.");
+                : "\nCCPUSH: nothing to push — no Glenley geometry sits over a floor xref.");
         }
 
         // ---- CCWATCH: toggle the project automation ----

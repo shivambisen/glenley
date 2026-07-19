@@ -12,7 +12,7 @@ namespace CarsonCore
 {
     /// <summary>
     /// Stage 17 — the CC commands exposed to the LLM as typed tools (ai-controller.md §5,
-    /// TOOL-CALL path). Every tool WRAPS a deterministic Carson engine (the same code the
+    /// TOOL-CALL path). Every tool WRAPS a deterministic Glenley engine (the same code the
     /// interactive commands run after their prompts) — there is NO new geometry logic here, and
     /// no tool exists that free-draws raw entities. That is the guardrail: the model can only
     /// compose the vocabulary below.
@@ -155,7 +155,7 @@ namespace CarsonCore
                     "option", "confirm"),
 
                 Def("resolve_target",
-                    "Run Carson's deterministic target finder on a natural-language request (e.g. 'every junction and " +
+                    "Run Glenley's deterministic target finder on a natural-language request (e.g. 'every junction and " +
                     "corner of the ground floor', 'the staircase on L1'). Returns real counts, locations (host mm) and " +
                     "a proposed path as a ResolvedIntent JSON, and highlights the points in the drawing. Use it to get " +
                     "exact target points before executing; never invent coordinates the resolver can give you.",
@@ -212,7 +212,7 @@ namespace CarsonCore
                     "points"),
 
                 Def("delete_objects",
-                    "Delete Carson objects near each [x,y] point: stairs (block + record + schedules), components/" +
+                    "Delete Glenley objects near each [x,y] point: stairs (block + record + schedules), components/" +
                     "furniture, beams/slabs/plinths/parapets, columns, walls, or AI-editorial geometry (deleting one " +
                     "entity of an editorial region removes the WHOLE region). Searches the host drawing AND the " +
                     "floor file under each point; walls re-heal. This is the tool for 'remove that stair / that " +
@@ -543,7 +543,7 @@ namespace CarsonCore
                     "title-block field (PROJECT, CLIENT, SCALE, DATE, DRAWN BY, SHEET NO) is an editable " +
                     "text placeholder — pass the values you know. Use when the user asks to 'export', " +
                     "'make sheets', 'prepare for print/PDF' or similar. The drawing must be SAVED (the " +
-                    "sheets reference it by xref). Re-running REPLACES a previous Carson-generated sheet " +
+                    "sheets reference it by xref). Re-running REPLACES a previous Glenley-generated sheet " +
                     "file; any other existing file is refused, never overwritten. The current drawing is " +
                     "NOT modified.",
                     Props(("file", "string", "Output file name, with or without .dwg (default " +
@@ -700,7 +700,7 @@ namespace CarsonCore
                 case "ingest_stage": return IngestStage(a);
                 case "ingest_build": return IngestBuild(a);
                 default:
-                    return $"error: '{name}' is not a registered Carson tool — only the deterministic CC command " +
+                    return $"error: '{name}' is not a registered Glenley tool — only the deterministic CC command " +
                            "tools may be called (no free drawing, no raw entities).";
             }
         }
@@ -1030,7 +1030,7 @@ namespace CarsonCore
             if (kind == "view" || kind == "elevation")
                 kind = "section";     // one kind for stored section/elevation views
             if (kind == "sketch" || kind == "line" || kind == "untagged")
-                kind = "plain";       // hand-drawn geometry with no Carson identity
+                kind = "plain";       // hand-drawn geometry with no Glenley identity
             if (kind == "sched" || kind == "schedule" || kind == "schedules"
                 || kind == "table" || kind == "tables")
             {
@@ -1094,10 +1094,10 @@ namespace CarsonCore
             WallReactor.Start();
             return erased > 0
                 ? $"{erased} entity(ies) deleted ({string.Join(", ", what.Distinct())}); walls healed"
-                : $"error: no matching {(kind == "any" ? "Carson/editorial" : kind)} objects within {tol:0}mm of the given point(s)";
+                : $"error: no matching {(kind == "any" ? "Glenley/editorial" : kind)} objects within {tol:0}mm of the given point(s)";
         }
 
-        /// <summary>Erase Carson-tagged / editorial-stamped entities near the points. An editorial
+        /// <summary>Erase Glenley-tagged / editorial-stamped entities near the points. An editorial
         /// hit takes its whole region (same CARSON_LSP stamp) with it; a stair takes its record +
         /// schedules; a column takes its poché.</summary>
         private static int EraseObjectsNear(Transaction tr, Database db, List<Point3d> pts, double tol,
@@ -1243,7 +1243,7 @@ namespace CarsonCore
                 }
                 else if (kind == "plain")
                 {
-                    // Hand-drawn geometry: no Carson marker, no editorial stamp, not an xref/block.
+                    // Hand-drawn geometry: no Glenley marker, no editorial stamp, not an xref/block.
                     if (marker != null || stamp != null || ent is BlockReference)
                         continue;
                     k = "plain";
@@ -2563,7 +2563,7 @@ namespace CarsonCore
                    "Do not list the options again in prose.";
         }
 
-        /// <summary>create_drawing — the "give Carson the file system" field ask: make the work
+        /// <summary>create_drawing — the "give Glenley the file system" field ask: make the work
         /// folder if missing, create a FRESH dwg there and switch to it, so a session that began
         /// in some general drawing moves into a proper project file. Fail closed: an existing
         /// file is never overwritten (switch_drawing opens it instead).
@@ -2620,7 +2620,7 @@ namespace CarsonCore
         }
 
         /// <summary>switch_drawing — activate an open tab by file-name fragment, or open an
-        /// existing .dwg path in a new tab (field ask: Carson can change tabs on request).
+        /// existing .dwg path in a new tab (field ask: Glenley can change tabs on request).
         /// Ambiguity and misses fail closed, always listing the open tabs. Split like
         /// create_drawing: the tab work JITs only when interactive (headless JIT of the
         /// document-manager tokens kills accoreconsole).</summary>

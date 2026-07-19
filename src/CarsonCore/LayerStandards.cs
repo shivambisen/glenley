@@ -25,7 +25,7 @@ namespace CarsonCore
     }
 
     /// <summary>
-    /// Central registry of the layers Carson uses, each mapped to an ACI color and linetype.
+    /// Central registry of the layers Glenley uses, each mapped to an ACI color and linetype.
     /// <see cref="EnsureLayer"/> is creation-only: it never recolors or otherwise modifies a
     /// layer that already exists, so it is safe to call repeatedly and over user drawings.
     /// </summary>

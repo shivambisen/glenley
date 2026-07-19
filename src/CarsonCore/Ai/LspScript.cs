@@ -55,7 +55,7 @@ namespace CarsonCore
     /// <summary>
     /// Stage 18 — the per-file CANONICAL LISP script + provenance tracking (ai-controller.md §5,
     /// LISP-EDITORIAL path). The script is a deterministic EXPORT of the drawable model: every
-    /// editable object becomes one fenced entmake block (identity-preserving — Carson XData rides
+    /// editable object becomes one fenced entmake block (identity-preserving — Glenley XData rides
     /// along), block references (stairs, components) are exploded to primitives so their geometry
     /// is textually editable, and derived/procedural content (wall faces, opening symbols, rooms,
     /// hatches, views) is summarized read-only because it regenerates from its masters.

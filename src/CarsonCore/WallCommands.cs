@@ -229,14 +229,14 @@ namespace CarsonCore
                         break;
 
                     default:
-                        ed.WriteMessage("\nNot a Carson wall or column.");
+                        ed.WriteMessage("\nNot a Glenley wall or column.");
                         break;
                 }
             });
         }
 
         /// <summary>
-        /// CCWALLEXPLODE: strip the Carson data from the selected entities so they become plain,
+        /// CCWALLEXPLODE: strip the Glenley data from the selected entities so they become plain,
         /// non-reactive geometry (axes stay as plain polylines, faces as plain lines). Opt-in,
         /// one-way. Select with a window to bake whole walls.
         /// </summary>
@@ -279,8 +279,8 @@ namespace CarsonCore
             }
 
             ed.WriteMessage(stripped > 0
-                ? $"\nConverted {stripped} entity(ies) to plain geometry (Carson data removed)."
-                : "\nNo Carson geometry in the selection.");
+                ? $"\nConverted {stripped} entity(ies) to plain geometry (Glenley data removed)."
+                : "\nNo Glenley geometry in the selection.");
         }
 
         /// <summary>Prompt for a wall width: a free value or one of the preset keywords.</summary>

@@ -1,5 +1,5 @@
 {
-  "comment": "Carson Architect Brain rules KB (Stage 25, architect-brain.md §2). Structured data the brain cites when it critiques or recommends — NOT code: add/edit rules here (or in the per-machine override CCBRAINKB creates) and the brain uses them on the next message, no recompile. Every rule needs a unique 'id' (what answers cite), a 'category', and the 'text' guidance; 'values' holds the numbers engines and answers check against (millimetres unless the key's suffix says otherwise). Typical residential defaults — verify against the local building code, which always wins.",
+  "comment": "Glenley Architect Brain rules KB (Stage 25, architect-brain.md §2). Structured data the brain cites when it critiques or recommends — NOT code: add/edit rules here (or in the per-machine override CCBRAINKB creates) and the brain uses them on the next message, no recompile. Every rule needs a unique 'id' (what answers cite), a 'category', and the 'text' guidance; 'values' holds the numbers engines and answers check against (millimetres unless the key's suffix says otherwise). Typical residential defaults — verify against the local building code, which always wins.",
   "rules": [
     {
       "id": "STAIR-01",

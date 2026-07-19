@@ -6,7 +6,7 @@ using Autodesk.AutoCAD.DatabaseServices;
 namespace CarsonCore
 {
     /// <summary>
-    /// Keeps SectionViews LIVE (12E): when a Carson model object (wall, column, beam, slab, opening,
+    /// Keeps SectionViews LIVE (12E): when a Glenley model object (wall, column, beam, slab, opening,
     /// stair, room…) is added, moved, edited or deleted, every stored section/elevation whose content
     /// hash no longer matches the model is regenerated — automatically, debounced to the next
     /// Application.Idle so a burst of edits costs one rebuild.

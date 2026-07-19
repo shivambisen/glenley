@@ -33,7 +33,7 @@ namespace CarsonCore
     {
         private const string OAuthBeta = "oauth-2025-04-20";
         // Required preamble for a Claude subscription / Claude Code OAuth token to be accepted on
-        // /v1/messages. The real (Carson) system prompt follows it, so behaviour is unchanged.
+        // /v1/messages. The real (Glenley) system prompt follows it, so behaviour is unchanged.
         private const string ClaudeCodeIdentity = "You are Claude Code, Anthropic's official CLI for Claude.";
 
         // Claude Code's public OAuth client + token endpoint, used to exchange the stored
@@ -70,7 +70,7 @@ namespace CarsonCore
         }
 
         /// <summary>GATEWAY mode (ship path): when CARSON_GATEWAY_URL (env) or
-        /// HKCU\Software\CarsonCore\GatewayUrl is set, every turn goes to the Carson Gateway
+        /// HKCU\Software\CarsonCore\GatewayUrl is set, every turn goes to the Glenley Gateway
         /// (server/) authenticated by Google Sign-In — this machine holds NO Anthropic
         /// credentials. Unset = the direct dev connection below.</summary>
         internal static string? GatewayUrl

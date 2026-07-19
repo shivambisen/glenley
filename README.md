@@ -1,23 +1,23 @@
-# Carson Core
+# Glenley Core
 
 An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres).
 
 - **Target:** .NET Framework 4.8, x64
 - **AutoCAD:** 2024 (managed API: `AcMgd`, `AcCoreMgd`, `AcDbMgd`)
-- On load it writes `Carson Core loaded` to the editor.
+- On load it writes `Glenley Core loaded` to the editor.
 
 ## Commands
 
 | Command | What it does |
 |---------|--------------|
-| `CCPING` | Liveness check → `Carson Core alive`. |
+| `CCPING` | Liveness check → `Glenley Core alive`. |
 | `CCTESTLAYERS` | Ensure the standard layers exist (idempotent, non-clobbering). |
 | `CCGRID` | Draw a structural axis grid: numbered verticals (1,2,3…), lettered horizontals (A,B,C…), bubble tags, on the `AXIS` layer. Walls/columns OSNAP to intersections. |
 | `CCWALL` | Draw a wall. Options at the start prompt: `Width` (presets **200 / 150** + free value), `Exterior`/`Interior` (layer role), `Hatch` (poché flag). Pick points polyline-style; Enter to finish. The centerline you pick is the editable **master**; the double-line faces are generated from it. |
 | `CCWALLINFO` | Pick a wall centerline (or a column) → print its stored width + centerline / column params. |
 | `CCWALLHEAL` | Force a re-clean of every wall (manual fallback + test hook). |
 | `CCCOL` | Place a column (Rectangular/Round, size from prompts) on `COLS`, optional poché. Walls read cleanly around it. |
-| `CCWALLEXPLODE` | Strip the Carson data from selected entities → plain, non-reactive geometry (opt-in, one-way). |
+| `CCWALLEXPLODE` | Strip the Glenley data from selected entities → plain, non-reactive geometry (opt-in, one-way). |
 | `CCDOOR` / `CCWINDOW` | Place a procedural door/window: pick a point on a wall, width, then type. Breaks the wall and draws the symbol on `A-DOOR` / `A-GLAZ`. |
 | `CCSWAP` | Pick an opening → dialog of its family's types (or command-line keyword) → regenerate in place keeping host/position/size. Also on right-click of an opening. |
 | `CCWIDTH` / `CCFLIP` | Change an opening's width / cycle its hand+swing; wall + symbol re-cut. |
@@ -32,7 +32,7 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCTAG` | Leader + text on `A-ANNO`. |
 | `CCCALLOUT` | Detail callout bubble (circle + detail/sheet) with a leader, on `A-ANNO`. |
 | `CCSCHED` | **Door / window / stair schedules counted from the model** — scans the stored CC objects, groups identical types, tallies counts, and draws AutoCAD tables. **Auto-updates** as you add/edit/delete doors, windows or stairs (re-tallied in place). **Deleting sticks**: erase the tables (or `delete_objects kind:"schedule"`) and the auto-refresh anchor is forgotten — nothing re-creates them until you run CCSCHED again; moving the stack re-anchors the refresh to where you put it. |
-| `CCSHEETS` | **Publish a plot-ready sheet set** into a NEW dwg beside the drawing (`<drawing>-sheets.dwg`): a cover sheet (project title + sheet index), one titled plan sheet per floor (the plan **xref'd** in through a locked viewport at a standard scale), and a schedules sheet (door/window/stair/room tables). Generic title block on every sheet — each field (PROJECT, CLIENT, SCALE, DATE, DRAWN BY, SHEET NO) is an **editable text placeholder**. The drawing itself is untouched; re-running regenerates the sheet file (a non-Carson file at that path is never overwritten). Also the `export_sheets` AI tool. |
+| `CCSHEETS` | **Publish a plot-ready sheet set** into a NEW dwg beside the drawing (`<drawing>-sheets.dwg`): a cover sheet (project title + sheet index), one titled plan sheet per floor (the plan **xref'd** in through a locked viewport at a standard scale), and a schedules sheet (door/window/stair/room tables). Generic title block on every sheet — each field (PROJECT, CLIENT, SCALE, DATE, DRAWN BY, SHEET NO) is an **editable text placeholder**. The drawing itself is untouched; re-running regenerates the sheet file (a non-Glenley file at that path is never overwritten). Also the `export_sheets` AI tool. |
 | `CCPLACE` | Place a furnishing **component** by role (bed-double, sofa, wc, car…): resolves the role to the best catalog entry (**learned preset first, procedural fallback**), pick insertion point + rotation, draws the plan symbol on its furniture layer. |
 | `CCPRESETIMPORT` | Learn a **single preset block** into the catalog — pick an existing named block *or* a `.dwg/.dxf` file → **measures its footprint** → routes it to a role. `CCPLACE`/furnishing then prefer it over the procedural symbol. |
 | `CCLIBIMPORT` | **Batch-import a whole block library** (`File` = a `.dwg/.dxf`; `Current` = the open drawing). Every block is **auto-routed by name** to a role (sofa, wc, bed, car…), its footprint measured, and registered as a learned preset. Plan symbols only — elevations, doors, stairs and annotation are skipped (drawn by their own tools). |
@@ -58,11 +58,11 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCOPEN` | Pick inside a floor's **xref in the host** → its source DWG opens in its own tab, where every CC command works. With `CCWATCH` on, switching back auto-saves + reloads. |
 | *(double-click a floor plan)* | **Seamless in-place editing** — a floor xref behaves like a normal drawing: **double-click** anywhere on its plan → it is checked out in place silently (command-line REFEDIT driven with defaults, no dialog; the floor's open tab is saved+closed first since its lock is what breaks raw REFEDIT; the push/reload automation stands down for the session). Edit with normal tools — grips, MOVE, ERASE, STRETCH — **and UNDO works inside the session**. **ESC** (with nothing selected) or **double-click on empty space** → the session **saves back into the floor's DWG** (REFCLOSE Save, confirm alert auto-OK'd), the watcher reloads the xref and rebuilds stale sections. `CCXEDIT` / `CCDONE` are the command-line equivalents (`CCEDIT` is the opening editor). For plain geometry; CC commands are refused mid-session (they route into the floor file by themselves — see below). `XDBLCLKEDIT` is held at 0 while the plugin is loaded so AutoCAD's Reference Edit dialog never competes. |
 | *(xref-aware commands)* | `CCWALL` / `CCDOOR` / `CCWINDOW` / `CCROOM` / `CCAREA` / `CCROOMTYPE` / `CCFURNISH` issued **in the host** with picks over a floor's xref are **routed into the floor file**: picks translate to file coordinates, records + heal + furnishing solve happen against that file's database (the open tab's live db, or side-loaded), the file saves itself, and the watcher reloads the xref — the edit appears in the host without leaving it (CCFURNISH even ghost-previews at the xref position while solving in file coords). Moving/erasing *existing* floor geometry from the host goes through `CCEDIT`/`CCDONE` (or open the tab with `CCOPEN`). The automation stands down while a reference edit session holds the xref lock. |
-| `CCPUSH` | **Push-down**: any Carson geometry drawn in the host **on top of a floor's xref** (walls, openings, rooms, tile, fixtures, stairs, beams/slabs) is migrated **into that floor's file** — translated to file coordinates, its opening/stair/room/component records carried into the file's dictionaries, healed there, file saved, host copies erased; the xref reload shows it unchanged. Runs **automatically** after host commands while `CCWATCH` is on. Caveat: host-side UNDO after a push restores the host copies but can't un-save the floor file — re-pushing would duplicate; edit forward instead. |
+| `CCPUSH` | **Push-down**: any Glenley geometry drawn in the host **on top of a floor's xref** (walls, openings, rooms, tile, fixtures, stairs, beams/slabs) is migrated **into that floor's file** — translated to file coordinates, its opening/stair/room/component records carried into the file's dictionaries, healed there, file saved, host copies erased; the xref reload shows it unchanged. Runs **automatically** after host commands while `CCWATCH` is on. Caveat: host-side UNDO after a push restores the host copies but can't un-save the floor file — re-pushing would duplicate; edit forward instead. |
 | `CCFURNISH` | **Auto-furnish a room.** Pick inside a room → (confirm/assign type) → the solver places the template's furniture so everything fits **inside** and nothing overlaps walls / columns / stairs / door-swings / other furniture; counters run along walls and kitchen/bath get a **floor tile hatch** (scale 100, ~70% transparent, islanded around every fixture so the grid never draws over the WC/basin/shower); TV/mirror are **wall-mounted**. Shows a faded **ghost preview** — `Next` cycles alternate arrangements, `Accept` commits, `Cancel`/Esc draws nothing — and reports anything that didn't fit. |
 | *(rooms auto-update)* | When a bounding wall moves, each room **re-traces its boundary** and the area/tag update (via the heal cycle). |
 | *(CCSWAP / double-click a component)* | Property editor with a **live plan preview** of the selected variant — switch between catalog variants (**learned preset ↔ procedural**) and edit **rotation** + **size %**; regenerated in place. |
-| `CCAGENT` | Open the **Carson AI chat palette** (WebView2, monochrome): streamed Claude chat with per-message **token/cache badges**, a **provider toggle** (Claude subscription ↔ billed API key) and a live **drawing summary** as context. Since **Stage 17 it ACTS**: the model calls the registered CC command tools (walls, columns, sections, elevations, doors/windows, rooms, furnish, stairs, beams/slabs, hatch, dims/tags) in a multi-round **agentic loop** — dry-run first, confirm, execute, **self-verify** — with every tool call shown as a ✓/✗ chip in the transcript. |
+| `CCAGENT` | Open the **Glenley AI chat palette** (WebView2, monochrome): streamed Claude chat with per-message **token/cache badges**, a **provider toggle** (Claude subscription ↔ billed API key) and a live **drawing summary** as context. Since **Stage 17 it ACTS**: the model calls the registered CC command tools (walls, columns, sections, elevations, doors/windows, rooms, furnish, stairs, beams/slabs, hatch, dims/tags) in a multi-round **agentic loop** — dry-run first, confirm, execute, **self-verify** — with every tool call shown as a ✓/✗ chip in the transcript. |
 | `CCINDEX` | Build/refresh the **Building Index** over **all project files** (host + side-loaded floors/components): every CC object → `{handle, file, level, type, layer, room, bbox, params, provenance}` + a short description embedded **locally** for NL retrieval. `Update` (default) rescans only **stale** files (tracker-touched or changed on disk), `Rebuild` scans all, `Status` reports staleness. Persists to `<host>.ccindex.json`. |
 | `CCINDEXQ` | Query the index from the command line (the target finder's API): `level=1 type=stair`, `type=door room=kitchen`, `file=L2`, `top=10`, plus free words as a **semantic text query** over the descriptions. |
 | `CCFLOORREAD` | **Read a floor through the xref** (Stage 16A): resolve a floor ("ground", `L2`, a level index/name; Enter = the active floor file) → its source DWG is side-loaded and the REAL contents print — walls with centerlines/widths, rooms with areas, doors/windows resolved onto their walls, stairs, columns, structure, fixtures — without opening the file. The chat palette does the same automatically when a message mentions a floor, so the AI sees inside the xref instead of "one block reference". |
@@ -76,12 +76,12 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCINGESTREVIEW` | Walk the pending candidates: **Accept / Reject / Fix** (width/thickness, retype role-family-type) **/ All** (bulk accept) **/ Skip / Quit** — the overlay highlights the one under review; a rejected candidate's ghost disappears (nothing was ever drawn). |
 | `CCINGESTBUILD` | **Materialize the accepted candidates as CC objects** (checkpoint first): walls via the CC wall model, openings hosted on the nearest wall, rooms through Stage-9, columns, furniture from the Type Catalog — then Stage-3 heal + a **verify pass** that re-reads everything it claims to have built. Source geometry is never deleted. |
 | `CCINGESTCANCEL` | Discard the ingest session — nothing was built, the source is untouched. |
-| `CCINGESTTEST` | Draw a small **plain sample plan** (double-line walls, column square, door swing, room label, sofa block, stray squiggle — zero Carson objects) and classify it into a session: the Stage-21 acceptance loop before the real readers (Stages 22–24) exist. |
+| `CCINGESTTEST` | Draw a small **plain sample plan** (double-line walls, column square, door swing, room label, sofa block, stray squiggle — zero Glenley objects) and classify it into a session: the Stage-21 acceptance loop before the real readers (Stages 22–24) exist. |
 | `CCTRACE` / `CCFROMSINGLELINE` | **Single-line plan → CC** (Stage 22): select the centerline entities (or pick a layer — dims/labels/symbols around the plan are swept in automatically), choose default exterior/interior thicknesses → the network is graphed (split at junctions, door **gaps bridged into one continuous wall**), enclosed loops become rooms **named from the labels inside them**, gaps become door/window candidates (a matching swing arc or window block confirms the type), and every linear dimension is **verified against the drawn segments** — all shown in the dry-run listing/ghosts BEFORE anything is built. Then `CCINGESTREVIEW` → `CCINGESTBUILD` as usual. Thickness-range dimensions (50–600 mm) near a wall set that wall's width. |
 | `CCTRACETEST` | Draw the built-in **single-line 2BHK sample** (13 centerlines with 3 arced + 1 bare door gap, 4 true dimensions, 5 room labels) and trace it — the Stage-22 acceptance loop. |
 | `CCFROMIMAGE` | **Raster plan → CC via AI vision** (Stage 23): pick a photo/scan (png/jpg/webp/gif) → attached as an underlay → **mandatory calibration** (two picked points + a real distance, or the **median of the printed dimensions and written room sizes** — feet-and-inches parsed by the tool) rescales the underlay to true millimetres → the vision LLM vectorizes walls/**room boxes + written sizes**/openings/columns/labels/dimensions in pixels → **wall runs the trace missed are drafted from the room boxes** (deduped against the traced walls, door holes kept open, review-flagged), the **printed dimensions and written room sizes reshape the wobbly geometry onto a rectilinear grid** and doors are oriented to open into the room, structured by the Stage-22 network rule — ghosts overlay the image so the fit is visible, then the usual review → build. Nothing is built until you accept. |
 | `CCIMAGETEST` | Run the identical image pipeline on a **canned vision response** — `Simple` (two-room plan, thickness read off the image, an AI door confirming a bridged gap, one true printed dimension), `Rectify` (a deliberately **skewed** room whose printed 6000×4000 dimensions square it to a true rectangle) or `Rooms` (an **under-traced** plan whose room boxes draft the missing wall and whose written sizes set the spans) — no API key, no photo. |
-| `CCADOPT` | **Adopt a non-Carson DWG as CC objects** (Stage 24): scan the active drawing (`All`/`Selection`) or a side-loaded `File` — double-line walls recover from parallel-line pairs at their **measured** widths, single lines via the Stage-22 path, columns/swings/blocks/labels via the shared classifier; collinear runs **merge into one wall** through junctions and across door gaps, EXT/INT comes from **loop adjacency**, enclosed loops become named rooms, dimensions verify the recovered geometry, source layers map to standards. Already-built objects are skipped — **re-running is idempotent**. Review/build via `CCINGESTREVIEW` / `CCINGESTBUILD`; unknown geometry is flagged, never dropped. |
+| `CCADOPT` | **Adopt a non-Glenley DWG as CC objects** (Stage 24): scan the active drawing (`All`/`Selection`) or a side-loaded `File` — double-line walls recover from parallel-line pairs at their **measured** widths, single lines via the Stage-22 path, columns/swings/blocks/labels via the shared classifier; collinear runs **merge into one wall** through junctions and across door gaps, EXT/INT comes from **loop adjacency**, enclosed loops become named rooms, dimensions verify the recovered geometry, source layers map to standards. Already-built objects are skipped — **re-running is idempotent**. Review/build via `CCINGESTREVIEW` / `CCINGESTBUILD`; unknown geometry is flagged, never dropped. |
 | `CCADOPTTEST` | Draw the built-in **vanilla 2BHK** (every wall as two plain face lines, swings, labels, true dims, a column square, a `MYSTERY-01` block) and adopt it — the Stage-24 acceptance loop. |
 | `CCCIRC` / `CCCIRCTEST` | **Circulation & connectivity analysis** (Stage 26): `CCCIRC` builds the deterministic room/door graph for every floor (entrance, rooms, corridors, stair as nodes; doors as edges, probed through the real wall faces) and prints the report — per-room **reachability from the entrance**, the **narrowest width** along each best route (widest-bottleneck routing), **room-through-room** detection (en-suite excepted), **dead-end corridors**, corridor/door widths vs the **KB minimums**, stair reachability per floor + the multi-storey **vertical-link** summary — every violation citing its KB rule id; failing rooms/doors ghost-highlight transiently. The AI calls the same engine as the read-only `analyze_circulation` tool. `CCCIRCTEST` runs the built-in sample plans (healthy 2BHK, blocked room, through-room, 800 mm corridor, dead end) through the engine — no drawing needed. |
 | `CCDETECTROOMS` | **Rooms from the wall graph** (field fix): walks the CC wall centerlines (the Stage-22 planar-face machinery — view-independent, exact, headless-safe), finds every enclosed loop ≥ 1.5 m² with no room yet and creates it as a room record + boundary + area tag + its boundary doors; **corridor-shaped loops are typed `corridor`** (a stated default). Idempotent — re-running fills only new loops. The AI's `detect_rooms` tool is the same engine (with floor routing); it is the step that turns a freshly drawn wall layout into rooms the circulation/adjacency analyses and furnishing can read. |
@@ -304,7 +304,7 @@ questions render as **clickable option buttons**.
   reply shows badges: `cache hit/write/miss`, input (with cached count), output, ₹cost; the footer
   tracks session cost + context %.
 - **Drawing context:** every message includes a live read-only summary of the active drawing —
-  project floors/components (manifest), levels, Carson object counts by marker, entity counts by
+  project floors/components (manifest), levels, Glenley object counts by marker, entity counts by
   type/layer — so "what's in this drawing?" answers factually.
 - **Manual toolbox** (field UX): a vertical icon rail on the palette's **left edge** launches the
   interactive drafting commands with one click — the manual twin of the AI tools, for when drawing
@@ -329,7 +329,7 @@ Files: `src/CarsonCore/Ai/` — `LlmAuth.cs` (provider/auth/refresh), `LlmClient
 
 The shippable architecture: the plugin makes **no direct Anthropic calls and holds no Anthropic
 credentials**. Setting `CARSON_GATEWAY_URL` (env, or `HKCU\Software\CarsonCore\GatewayUrl`)
-switches `LlmClient` to POST every turn to the **Carson Gateway** (`server/` — ASP.NET Core in
+switches `LlmClient` to POST every turn to the **Glenley Gateway** (`server/` — ASP.NET Core in
 Docker, one `docker compose up -d --build` on EC2), authenticated by **Google Sign-In**
 (`Ai/GoogleAuth.cs`: browser consent → loopback redirect → PKCE; the palette header grows a
 **SIGN IN / account** chip). The gateway verifies the id_token against a dev **allowlist**,
@@ -344,6 +344,28 @@ Test: deploy per `server/README.md`, `curl /health` → `upstream_readiness: rea
 env vars on a dev machine, restart AutoCAD → `CCAGENT` header shows `gateway · <model>` and SIGN
 IN; sign in (browser round-trip lands back in the palette as a note) → ask anything → streamed
 answer; `GET /v1/requests` shows the logged row with your email and token counts.
+
+## Installing / publishing the plugin (autoloader bundle)
+
+Users get the plugin as an AutoCAD **autoloader bundle** — no NETLOAD, no scripts in the
+drawing: AutoCAD scans `%APPDATA%\Autodesk\ApplicationPlugins\*.bundle` at startup and loads
+`GlenleyCore.bundle` (a `PackageContents.xml` manifest + the DLL closure) automatically, palette
+and all. Tooling in `deploy/`:
+
+- `deploy\make-bundle.ps1` — Release build → `deploy\out\GlenleyCore.bundle` +
+  `GlenleyCore-<version>.zip` (version stamped from the csproj; this zip is the publishable
+  artifact, attached to a GitHub Release per version).
+- `deploy\install.ps1` — installs the bundle for the current user (builds it first when run
+  from a clone; also accepts an extracted release zip), sets the three gateway env vars
+  (`-SkipEnv` to leave them), and checks for the WebView2 runtime. `deploy\uninstall.ps1`
+  removes it.
+- **Never NETLOAD `load\CarsonCore.dll` on a machine with the bundle installed** — the double
+  load makes every command name a duplicate, and duplicate registration aborts silently.
+  Dev boxes use NETLOAD, tester/user boxes use the bundle: pick one per machine.
+
+Test: `deploy\make-bundle.ps1` → zip appears with the csproj version; `deploy\install.ps1` (with
+AutoCAD closed) → start AutoCAD 2024 → `CCPING` answers without any NETLOAD → `CCAGENT` opens
+the palette → SIGN IN → a turn streams through the gateway.
 
 ## Building index (Stage 15)
 
@@ -362,7 +384,7 @@ finder (next stage) resolves against.
   **local feature-hash vector** (FNV-1a bag-of-words, 128-dim, L2-normalized — deterministic, no
   network; it's retrieval, not design). `IndexFilter.Text` ranks by cosine.
 - **Freshness:** `IndexTracker` hooks every open document's `ObjectAppended/Modified/Erased` and
-  marks the touched file + handle dirty (Carson-marked entities only); edits that bypass open
+  marks the touched file + handle dirty (Glenley-marked entities only); edits that bypass open
   documents (routed commands, auto-push, REFCLOSE) are caught by **file write-time stamps**
   recorded at scan. `CCINDEX` Update rescans exactly the stale files and keeps the rest.
 - **Persistence:** `<host>.ccindex.json` in the project folder — reloaded lazily on first use
@@ -427,14 +449,14 @@ from; nothing outside the registered vocabulary can be drawn.
 
 ## LISP-editorial fallback (Stage 18)
 
-The path that makes Carson able to do *anything* (`ai-controller.md` §5 LISP-EDITORIAL): when a
+The path that makes Glenley able to do *anything* (`ai-controller.md` §5 LISP-EDITORIAL): when a
 request is **outside the tool vocabulary**, the AI edits the located `.lsp` region via
 SEARCH/REPLACE diffs instead of refusing (or force-drawing).
 
 - **Canonical script + provenance** (`Ai/LspScript.cs`): each floor/component file exports a
   deterministic `<dwg>.lsp` — every editable object is one fenced, id-tagged block
   (`;;#begin col-1a2b3c4d … ;;#end`) in a strict **entmake dialect** (LINE / LWPOLYLINE / CIRCLE /
-  ARC / TEXT, DXF dotted-pair groups, `-3` XData). Carson identity XData rides along, so a
+  ARC / TEXT, DXF dotted-pair groups, `-3` XData). Glenley identity XData rides along, so a
   recreated wall axis/column keeps its GUID and the healer/sections/readers still recognise it.
   Stairs/components (block references) export **exploded to primitives** so their geometry is
   textually editable; derived content (faces, opening symbols, rooms, hatches, views) is a
@@ -536,7 +558,7 @@ build. Nothing is fabricated, nothing is dropped, the source is never deleted.
 - **Candidate model** (`Ingest/CandidateModel.cs`): a STAGING model of proposed CC objects —
   walls / openings / rooms / columns / furniture — each with a **confidence score**, a
   **back-reference to its source shapes**, and a review status (pending/accepted/rejected).
-  `SourceShape` is a pure-data snapshot of one source entity (Carson-tagged entities are refused
+  `SourceShape` is a pure-data snapshot of one source entity (Glenley-tagged entities are refused
   as source), so the classifier is modality-independent and headless-testable.
 - **Classifier core** (`Ingest/IngestClassifier.cs`): layer ⊕ shape ⊕ text + geometry heuristics,
   name-independent — parallel face pairs at a wall-ish offset → `wall(centerline, width)`; small
@@ -885,7 +907,7 @@ stair whose path midpoint equals the stored option point, and the session closes
 ## Sheet-set export — publish to print (field ask)
 
 *"Export this / prepare the sheet"* now has a deterministic answer (`SheetSet.cs`,
-`CCSHEETS` / `export_sheets`): Carson creates a **new dwg** beside the drawing —
+`CCSHEETS` / `export_sheets`): Glenley creates a **new dwg** beside the drawing —
 `<drawing>-sheets.dwg` unless named — containing the whole documentation set, and leaves the
 drawing untouched.
 
@@ -1056,9 +1078,9 @@ The compiled DLL lands in `src\CarsonCore\bin\x64\Release\CarsonCore.dll` and is
 1. Start **AutoCAD 2024** and open (or create) any drawing.
 2. Type `NETLOAD` at the command line and press Enter.
 3. In the file dialog, browse to **`load\CarsonCore.dll`** and click **Open**.
-   - You should see `Carson Core loaded` printed to the command line.
+   - You should see `Glenley Core loaded` printed to the command line.
 4. Type `CCPING` and press Enter.
-   - You should see `Carson Core alive`.
+   - You should see `Glenley Core alive`.
 
 > **Tip:** If `NETLOAD` is blocked by security settings, set the system variable
 > `SECURELOAD` to `0` (or add the `load\` folder to the **Trusted Locations** via the
@@ -1068,7 +1090,7 @@ The compiled DLL lands in `src\CarsonCore\bin\x64\Release\CarsonCore.dll` and is
 
 The stage maps in `ai-controller.md` (§1–§10, Stages 13–20) and `plan-ingestion.md` (Stages
 21–24) are complete. What a plan brings — CC-native drawing, a single-line sketch, a photo, or
-a vanilla DWG — Carson can now read, stage, confirm and build.
+a vanilla DWG — Glenley can now read, stage, confirm and build.
 
 Phase 6 (`architect-brain.md`, Stages 25–28) is complete: the brain toggle + persona + editable
 rules KB, the circulation/connectivity and placement/adjacency/clearance analysis engines, and

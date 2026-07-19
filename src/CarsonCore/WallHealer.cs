@@ -73,7 +73,7 @@ namespace CarsonCore
             WallXData.EnsureRegApp(tr, db);
             CarsonTypes.RegisterAll(); // ensure the catalog is populated
 
-            // Copied plan geometry shares Carson identity (XData GUIDs duplicate on COPY), so the store/heal
+            // Copied plan geometry shares Glenley identity (XData GUIDs duplicate on COPY), so the store/heal
             // conflate the original and the copy — editing/deleting one then affects the other (the cross-plan
             // undo, "delete one window → all vanish", the leftover hole). Give every duplicate its OWN identity
             // first, so each wall/column/opening is independent. No-op when there are no duplicates.
@@ -341,7 +341,7 @@ namespace CarsonCore
             };
         }
 
-        /// <summary>Give a fresh identity to any Carson object whose XData GUID duplicates one already seen
+        /// <summary>Give a fresh identity to any Glenley object whose XData GUID duplicates one already seen
         /// (the result of an AutoCAD COPY of plan geometry). Walls and columns get a new id in place; a copied
         /// opening symbol gets its OWN <see cref="OpeningRecord"/> (retargeted to the wall under it) and its
         /// XData repointed — so the original and the copy are fully independent. No-op without duplicates.</summary>

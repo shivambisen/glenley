@@ -2488,7 +2488,7 @@ namespace CarsonCore
 
             Case(r, "field: a stair with NO location given places itself — a U along an EXTERIOR wall", () =>
             {
-                // Field rule: no placement instruction -> Carson decides, never invents corners.
+                // Field rule: no placement instruction -> Glenley decides, never invents corners.
                 // The default is deterministic: longest exterior run first, first flight along
                 // that wall, body opening into the plan, full site validation before building.
                 // A SIDE database (one clean shell) keeps the candidate scan deterministic — in
@@ -2738,7 +2738,7 @@ namespace CarsonCore
                     $"tables={tables} texts={texts} xrefs={xrefs} stamped={stamped} report='{Trunc(report)}'");
             });
 
-            Case(r, "sheets: fail closed — foreign file refused, Carson file REPLACED, bad paper taught", () =>
+            Case(r, "sheets: fail closed — foreign file refused, Glenley file REPLACED, bad paper taught", () =>
             {
                 if (data == null)
                     return "no sheet data — the export case above failed first";

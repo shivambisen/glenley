@@ -16,3 +16,6 @@ packages/
 # Carson Gateway (server/)
 server/.env
 server/data/
+
+# Bundle build output
+deploy/out/

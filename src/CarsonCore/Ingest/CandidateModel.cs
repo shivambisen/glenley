@@ -37,7 +37,7 @@ namespace CarsonCore
         public double Measurement;   // dimension measured value, source units
         public Point3d Anchor;       // representative point (review display / hit-testing)
 
-        /// <summary>Snapshot a database entity. Returns null for Carson smart objects (they are
+        /// <summary>Snapshot a database entity. Returns null for Glenley smart objects (they are
         /// already CC — ingestion only interprets PLAIN geometry) and for the unsnapshotable.</summary>
         public static SourceShape From(Transaction tr, Entity ent)
         {
@@ -46,7 +46,7 @@ namespace CarsonCore
             try
             {
                 if (WallXData.Marker(ent) != null)
-                    return null;   // already a Carson object — not ingestion source
+                    return null;   // already a Glenley object — not ingestion source
 
                 var s = new SourceShape { Id = ent.Handle.ToString(), Layer = ent.Layer ?? "" };
                 switch (ent)

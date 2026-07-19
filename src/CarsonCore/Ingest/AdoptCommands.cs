@@ -13,7 +13,7 @@ using Autodesk.AutoCAD.Runtime;
 namespace CarsonCore
 {
     /// <summary>
-    /// Stage 24 commands — adopt a pre-existing non-Carson DWG into CC smart objects:
+    /// Stage 24 commands — adopt a pre-existing non-Glenley DWG into CC smart objects:
     ///   CCADOPT      scan the active drawing (All / a Selection) or a side-loaded File; the core
     ///                classifier recovers walls (parallel-line pairs + single-line fallback),
     ///                columns, openings, furniture and labels; AdoptPlanRule derives the
@@ -95,7 +95,7 @@ namespace CarsonCore
 
             if (shapes.Count == 0)
             {
-                ed.WriteMessage("\nNothing to adopt — no plain (non-Carson) geometry found.");
+                ed.WriteMessage("\nNothing to adopt — no plain (non-Glenley) geometry found.");
                 return;
             }
 
@@ -136,11 +136,11 @@ namespace CarsonCore
             {
                 SourceShape s = SourceShape.From(tr, tr.GetObject(oid, OpenMode.ForRead) as Entity);
                 if (s != null)
-                    shapes.Add(s);   // Carson objects come back null — never adoption source
+                    shapes.Add(s);   // Glenley objects come back null — never adoption source
             }
         }
 
-        /// <summary>Draw the vanilla 2BHK sample (plain double-line geometry, zero Carson
+        /// <summary>Draw the vanilla 2BHK sample (plain double-line geometry, zero Glenley
         /// objects) and adopt it — the Stage-24 acceptance loop in one command.</summary>
         [CommandMethod("CCADOPTTEST")]
         public void CcAdoptTest()

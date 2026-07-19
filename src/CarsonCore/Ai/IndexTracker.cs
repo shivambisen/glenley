@@ -10,7 +10,7 @@ namespace CarsonCore
     /// <summary>
     /// Stage 15 freshness: marks Building-Index entries DIRTY as objects are added / moved /
     /// edited / deleted in any open document — add, grip-move, CC command, erase all raise the
-    /// database Object* events. Only Carson-marked entities matter (plain sketch lines aren't
+    /// database Object* events. Only Glenley-marked entities matter (plain sketch lines aren't
     /// indexed). Edits that never pass through an open document (routed EditFloor side-loads,
     /// auto-push) are caught separately by the index's file write-time stamps, so between the two
     /// paths CCINDEX's incremental update always knows which files to rescan.

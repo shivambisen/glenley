@@ -130,7 +130,7 @@ namespace CarsonCore
             catch { /* never throw out of an event handler */ }
         }
 
-        /// <summary>After a command in a HOST doc, sweep for Carson geometry drawn over a floor xref
+        /// <summary>After a command in a HOST doc, sweep for Glenley geometry drawn over a floor xref
         /// (deferred to idle) — that geometry belongs to the floor FILE and is pushed into it.</summary>
         private static void OnHostCommandEnded(object sender, CommandEventArgs e)
         {

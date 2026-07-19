@@ -17,9 +17,9 @@
     <NuGetAudit>false</NuGetAudit>
     <NoWarn>$(NoWarn);NU1900</NoWarn>
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
-    <Company>Carson</Company>
-    <Product>Carson Core</Product>
-    <Version>0.28.8</Version>
+    <Company>Glenley</Company>
+    <Product>Glenley Core</Product>
+    <Version>0.28.9</Version>
 
     <!-- Installed AutoCAD whose managed API we compile against. -->
     <AcadDir>C:\Program Files\Autodesk\AutoCAD 2024\</AcadDir>
@@ -95,9 +95,9 @@
       <Output TaskParameter="CopiedFiles" ItemName="_CarsonLoaded" />
     </Copy>
     <Message Importance="high" Condition="'@(_CarsonLoaded)' != ''"
-             Text="Carson: updated $(LoadDir) (CarsonCore.dll + dependencies) — NETLOAD CarsonCore.dll in AutoCAD." />
+             Text="Glenley: updated $(LoadDir) (CarsonCore.dll + dependencies) — NETLOAD CarsonCore.dll in AutoCAD." />
     <Message Importance="high" Condition="'@(_CarsonLoaded)' == ''"
-             Text="Carson: load\ is up to date or locked by a running AutoCAD. If locked, restart AutoCAD to load this build (fresh DLL: $(TargetPath))." />
+             Text="Glenley: load\ is up to date or locked by a running AutoCAD. If locked, restart AutoCAD to load this build (fresh DLL: $(TargetPath))." />
   </Target>
 
 </Project>

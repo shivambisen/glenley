@@ -161,7 +161,7 @@ namespace CarsonCore
             OpeningRecord rec = Read(oid);
             if (rec == null)
             {
-                ed.WriteMessage("\nNot a Carson door/window.");
+                ed.WriteMessage("\nNot a Glenley door/window.");
                 return;
             }
 
@@ -194,7 +194,7 @@ namespace CarsonCore
             Editor ed = Doc.Editor;
             if (!TryPick(ed, "\nSelect a door/window: ", out ObjectId oid)) return;
             OpeningRecord rec = Read(oid);
-            if (rec == null) { ed.WriteMessage("\nNot a Carson opening."); return; }
+            if (rec == null) { ed.WriteMessage("\nNot a Glenley opening."); return; }
             if (!TryGetDouble(ed, "New width", rec.Width, out double w)) return;
             rec.Width = w;
             Save(rec);
@@ -208,7 +208,7 @@ namespace CarsonCore
             Editor ed = Doc.Editor;
             if (!TryPick(ed, "\nSelect a door/window to flip: ", out ObjectId oid)) return;
             OpeningRecord rec = Read(oid);
-            if (rec == null) { ed.WriteMessage("\nNot a Carson opening."); return; }
+            if (rec == null) { ed.WriteMessage("\nNot a Glenley opening."); return; }
             rec.Hand = (rec.Hand + 1) % 4; // cycle hand / swing side
             Save(rec);
             WallHealer.Heal();
@@ -221,7 +221,7 @@ namespace CarsonCore
             Editor ed = Doc.Editor;
             if (!TryPick(ed, "\nSelect a door/window to move: ", out ObjectId oid)) return;
             OpeningRecord rec = Read(oid);
-            if (rec == null) { ed.WriteMessage("\nNot a Carson opening."); return; }
+            if (rec == null) { ed.WriteMessage("\nNot a Glenley opening."); return; }
 
             PromptPointResult ppr = ed.GetPoint("\nNew location (on a wall): ");
             if (ppr.Status != PromptStatus.OK) return;
@@ -242,7 +242,7 @@ namespace CarsonCore
             Editor ed = Doc.Editor;
             if (!TryPick(ed, "\nSelect a door/window to copy: ", out ObjectId oid)) return;
             OpeningRecord rec = Read(oid);
-            if (rec == null) { ed.WriteMessage("\nNot a Carson opening."); return; }
+            if (rec == null) { ed.WriteMessage("\nNot a Glenley opening."); return; }
 
             PromptPointResult ppr = ed.GetPoint("\nCopy to (on a wall): ");
             if (ppr.Status != PromptStatus.OK) return;
@@ -271,7 +271,7 @@ namespace CarsonCore
             Editor ed = Doc.Editor;
             if (!TryPick(ed, "\nSelect a door/window to mirror: ", out ObjectId oid)) return;
             OpeningRecord rec = Read(oid);
-            if (rec == null) { ed.WriteMessage("\nNot a Carson opening."); return; }
+            if (rec == null) { ed.WriteMessage("\nNot a Glenley opening."); return; }
 
             PromptPointResult p1 = ed.GetPoint("\nMirror line first point: ");
             if (p1.Status != PromptStatus.OK) return;
@@ -305,7 +305,7 @@ namespace CarsonCore
             Editor ed = Doc.Editor;
             if (!TryPick(ed, "\nSelect a door/window to delete: ", out ObjectId oid)) return;
             OpeningRecord rec = Read(oid);
-            if (rec == null) { ed.WriteMessage("\nNot a Carson opening."); return; }
+            if (rec == null) { ed.WriteMessage("\nNot a Glenley opening."); return; }
             Txn.Run((tr, db) => OpeningStore.Remove(tr, db, rec.Id));
             WallHealer.Heal(); // wall break heals closed
             ed.WriteMessage("\nDeleted & wall healed.");

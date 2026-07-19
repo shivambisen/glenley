@@ -54,7 +54,7 @@ namespace CarsonCore
         public double Rotation;       // radians
     }
     public sealed class StructInfo { public string Kind = ""; public Guid Id; public int Level; public double W, D; public Point3d Center; public string Handle = ""; }
-    /// <summary>Anything Carson-tagged the reader has no dedicated shape for — counted so no
+    /// <summary>Anything Glenley-tagged the reader has no dedicated shape for — counted so no
     /// object class is ever silently invisible to the AI.</summary>
     public sealed class OtherInfo { public string Marker = ""; public int Count; }
 

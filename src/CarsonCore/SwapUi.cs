@@ -340,7 +340,7 @@ namespace CarsonCore
         {
             if (menu == null)
             {
-                editItem = new AcWin.MenuItem("Carson: Edit (type & size)…");
+                editItem = new AcWin.MenuItem("Glenley: Edit (type & size)…");
                 editItem.Click += OnEditClicked;
                 menu = new AcWin.ContextMenuExtension();
                 menu.MenuItems.Add(editItem);
@@ -447,7 +447,7 @@ namespace CarsonCore
             EditByKind(oid, kind);
         }
 
-        /// <summary>First selected Carson object: kind = "opening" | "stair" | null.</summary>
+        /// <summary>First selected Glenley object: kind = "opening" | "stair" | null.</summary>
         private static void FirstSelectedCarson(out ObjectId oid, out string kind)
         {
             oid = ObjectId.Null;

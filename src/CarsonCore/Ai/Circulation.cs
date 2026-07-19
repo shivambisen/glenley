@@ -270,7 +270,7 @@ namespace CarsonCore
         }
 
         /// <summary>Min axis-aligned extent of a boundary — the corridor-width approximation
-        /// (exact for the rectilinear corridors Carson draws; a skewed corridor reads slightly
+        /// (exact for the rectilinear corridors Glenley draws; a skewed corridor reads slightly
         /// wide, never narrow, so it can only under-flag).</summary>
         internal static double MinDimension(IList<Point3d> boundary)
         {

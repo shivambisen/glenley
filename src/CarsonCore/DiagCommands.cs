@@ -341,7 +341,7 @@ namespace CarsonCore
             ed.WriteMessage($"\n\n[wall mode] handle {ent.Handle}  oid {oid}  marker {marker ?? "(none)"}");
             if (!WallXData.ReadAxis(ent, out Guid id, out string role, out double width, out _))
             {
-                ed.WriteMessage("\n  not a Carson wall master (AXIS).");
+                ed.WriteMessage("\n  not a Glenley wall master (AXIS).");
                 return;
             }
             List<Point3d> cl = WallXData.ReadCenterline(ent);

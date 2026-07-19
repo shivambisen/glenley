@@ -7,7 +7,7 @@ namespace CarsonCore
 {
     /// <summary>
     /// Scale/unit calibration for an ingest session: how many MILLIMETRES one SOURCE drawing unit
-    /// represents. Carson's model space is metric mm (see <see cref="Config"/>); imported plans
+    /// represents. Glenley's model space is metric mm (see <see cref="Config"/>); imported plans
     /// arrive in anything — metres, feet, arbitrary raster pixels — so every ingest modality
     /// calibrates first (mandatory for images; also for unknown-unit DWGs) and the build step
     /// multiplies candidate geometry by <see cref="Factor"/> when materializing CC objects.

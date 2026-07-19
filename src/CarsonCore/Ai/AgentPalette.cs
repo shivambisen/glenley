@@ -27,13 +27,13 @@ namespace CarsonCore
     internal static class AgentPalette
     {
         private const string SystemPrompt =
-@"You are Carson, an architectural drafting agent living inside AutoCAD 2024 as the Carson Core
+@"You are Glenley, an architectural drafting agent living inside AutoCAD 2024 as the Glenley Core
 plugin (walls, openings, rooms, stairs, structure, sections, schedules, furnishing — all driven by
 deterministic CC command engines, with a building organised as one host DWG plus xref'd floor
 files). Coordinates are millimetres in host display coordinates.
 
 You can ACT through your tools, and tools are the ONLY way you change the drawing. Every tool runs
-a deterministic Carson engine — never claim an action you did not perform with a tool, never invent
+a deterministic Glenley engine — never claim an action you did not perform with a tool, never invent
 geometry or coordinates, and never report success a tool result does not support.
 
 Working rules:
@@ -169,7 +169,7 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
             webView = new WebView2 { Dock = DockStyle.Fill };
             control.Controls.Add(webView);
 
-            paletteSet = new PaletteSet("Carson AI", new Guid("c0a950e5-6e2e-4b3e-9b3a-58f2f8d3c114"))
+            paletteSet = new PaletteSet("Glenley AI", new Guid("c0a950e5-6e2e-4b3e-9b3a-58f2f8d3c114"))
             {
                 Dock = DockSides.Right,
                 DockEnabled = DockSides.Right | DockSides.Left,
@@ -178,7 +178,7 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
                 KeepFocus = false,
                 Visible = true,
             };
-            paletteSet.Add("Carson AI", control);
+            paletteSet.Add("Glenley AI", control);
 
             _ = InitializeWebViewAsync(webView);
         }
@@ -202,7 +202,7 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
             }
             catch (Exception ex)
             {
-                Msg("Carson AI palette failed to start WebView2: " + ex.Message +
+                Msg("Glenley AI palette failed to start WebView2: " + ex.Message +
                     " (is the WebView2 runtime installed?)");
             }
         }
@@ -280,7 +280,7 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
                         break;
                     case "logout":
                         GoogleAuth.SignOut();
-                        Push(new JsonObject { ["type"] = "note", ["text"] = "Signed out of the Carson gateway." });
+                        Push(new JsonObject { ["type"] = "note", ["text"] = "Signed out of the Glenley gateway." });
                         PushStatus();
                         break;
                     case "pickpt":
@@ -334,7 +334,7 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
                 Push(new JsonObject
                 {
                     ["type"] = "error",
-                    ["error"] = "Carson is mid-turn — wait for it to finish before drafting manually",
+                    ["error"] = "Glenley is mid-turn — wait for it to finish before drafting manually",
                 });
                 return;
             }
@@ -768,7 +768,7 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
 
         /// <summary>The ask_user tool's UI half: the question renders in the chat with clickable
         /// option buttons (a click sends that option as the user's next message). Also plays the
-        /// attention chime — the user asked to HEAR when Carson needs them.</summary>
+        /// attention chime — the user asked to HEAR when Glenley needs them.</summary>
         internal static void ShowAskOptions(string question,
             System.Collections.Generic.IEnumerable<string> options)
         {

@@ -253,7 +253,7 @@ namespace CarsonCore
                     try { previews[t.Key] = ComponentPreview.For(t, tr, db); } catch { }
                 }
             });
-            if (rec == null) { ed.WriteMessage("\nNot a Carson component."); return; }
+            if (rec == null) { ed.WriteMessage("\nNot a Glenley component."); return; }
             if (types.Count == 0) { ed.WriteMessage($"\nNo catalog types for '{rec.Family}'."); return; }
 
             string key;

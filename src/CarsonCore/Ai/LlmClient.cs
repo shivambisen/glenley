@@ -167,7 +167,7 @@ namespace CarsonCore
                     ? " — the subscription token was rejected and auto-refresh could not obtain a new one; " +
                       "run `claude` once to sign in again, or set CARSON_LLM_PROVIDER=api"
                     : string.Empty;
-                string who = LlmAuth.UseGateway ? "Carson gateway" : "Anthropic API";
+                string who = LlmAuth.UseGateway ? "Glenley gateway" : "Anthropic API";
                 throw new InvalidOperationException($"{who} {(int)response.StatusCode}: {detail}{hint}");
             }
 
@@ -216,7 +216,7 @@ namespace CarsonCore
             HttpRequestMessage request;
             if (LlmAuth.UseGateway)
             {
-                // Ship path: the Carson Gateway (server/) holds the Anthropic credentials and
+                // Ship path: the Glenley Gateway (server/) holds the Anthropic credentials and
                 // logs the request; this machine only proves WHO is asking (Google id_token).
                 // The gateway relays Anthropic's SSE verbatim, so everything downstream of here
                 // (stream parsing, usage badges) is identical in both modes.

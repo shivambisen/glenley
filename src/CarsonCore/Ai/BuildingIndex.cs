@@ -16,7 +16,7 @@ namespace CarsonCore
         public string Key = "";        // File|Handle|shift — unique per displayed instance
         public string File = "";       // project-relative source DWG ("" = the host drawing)
         public string Handle = "";     // entity handle IN ITS FILE ("" for store-only records)
-        public string Guid = "";       // Carson record/master id when the object has one
+        public string Guid = "";       // Glenley record/master id when the object has one
         public int Level = -1;         // level index (-1 = unknown / not level-bound)
         public string Type = "";       // wall|column|door|window|room|stair|beam|slab|plinth|parapet|component|section|elevation
         public string Sub = "";        // subtype: wall role, opening/stair type key, component family

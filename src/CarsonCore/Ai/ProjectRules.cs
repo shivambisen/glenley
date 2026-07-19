@@ -73,7 +73,7 @@ namespace CarsonCore
         }
 
         internal const string Template =
-@"# .carsonrules — project conventions the Carson AI follows on every request.
+@"# .carsonrules — project conventions the Glenley AI follows on every request.
 # Plain text; keep it short and concrete. Delete what does not apply.
 
 Units: millimetres.

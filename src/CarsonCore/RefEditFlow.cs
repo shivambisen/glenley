@@ -126,7 +126,7 @@ namespace CarsonCore
         // ---- event handlers ----
 
         /// <summary>Double-click IN a floor plan checks it out; double-click on EMPTY space while a
-        /// session is open saves+closes it. Carson entities keep their own double-click editor
+        /// session is open saves+closes it. Glenley entities keep their own double-click editor
         /// (SwapUi) — they never appear here because an xref pick selects the xref's BlockReference.</summary>
         private static void OnBeginDoubleClick(object sender, BeginDoubleClickEventArgs e)
         {

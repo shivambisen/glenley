@@ -53,7 +53,7 @@ namespace CarsonCore
             ed.WriteMessage("\n" + text + " added to the chat input.");
         }
 
-        /// <summary>Attach the CURRENT selection (or prompt for one): each entity's Carson kind
+        /// <summary>Attach the CURRENT selection (or prompt for one): each entity's Glenley kind
         /// (from its marker XData), handle and centre — exactly what the tools need to target it.</summary>
         [CommandMethod("CCPICKSEL", CommandFlags.UsePickSet)]
         public void CcPickSelection()

@@ -61,7 +61,7 @@ namespace CarsonCore
         private readonly HashSet<string> seenStair = new HashSet<string>();
         private readonly HashSet<string> seenRoom = new HashSet<string>();
         private int stairNoData;
-        // Plan grid candidates (AXIS-layer lines + bubble texts, no Carson XData), collected across all
+        // Plan grid candidates (AXIS-layer lines + bubble texts, no Glenley XData), collected across all
         // files so a shared "grid" component xref'd into the floors still annotates the section.
         private readonly List<(Vec2 pos, string s)> gridTexts = new List<(Vec2, string)>();
         private readonly List<(Vec2 a, Vec2 b)> gridLines = new List<(Vec2, Vec2)>();
@@ -1187,7 +1187,7 @@ namespace CarsonCore
         }
 
         /// <summary>Grid lines the cut crosses, as (section-X, bubble label), read from the plan grid (AXIS
-        /// layer, no Carson XData) collected across all project files. The label is the nearest grid
+        /// layer, no Glenley XData) collected across all project files. The label is the nearest grid
         /// bubble text to the line.</summary>
         private List<(double along, string label)> ScanGrid(Vec2 cutA, Vec2 cutB, Vec2 u)
         {

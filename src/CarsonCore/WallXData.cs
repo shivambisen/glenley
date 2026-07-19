@@ -6,7 +6,7 @@ using Autodesk.AutoCAD.Geometry;
 namespace CarsonCore
 {
     /// <summary>
-    /// XData schema for everything Carson, under one registered app (<see cref="AppName"/>).
+    /// XData schema for everything Glenley, under one registered app (<see cref="AppName"/>).
     /// The marker (the first string after the regapp name) says what the entity is:
     ///
     ///   AXIS  master wall centerline (the editable truth):
@@ -56,7 +56,7 @@ namespace CarsonCore
             tr.AddNewlyCreatedDBObject(rec, true);
         }
 
-        /// <summary>True if the object carries any Carson XData (a wall/column we manage).</summary>
+        /// <summary>True if the object carries any Glenley XData (a wall/column we manage).</summary>
         public static bool IsOurs(DBObject o)
         {
             if (!(o is Entity e))
@@ -433,7 +433,7 @@ namespace CarsonCore
             }
         }
 
-        /// <summary>Remove all Carson XData from an entity (used by CCWALLEXPLODE to "dumb it down").</summary>
+        /// <summary>Remove all Glenley XData from an entity (used by CCWALLEXPLODE to "dumb it down").</summary>
         public static void Strip(Entity e)
         {
             e.XData = new ResultBuffer(

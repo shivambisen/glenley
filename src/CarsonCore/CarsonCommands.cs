@@ -92,7 +92,7 @@ namespace CarsonCore
 
             // There may be no active document at load time; the null-check keeps load quiet.
             Document doc = Application.DocumentManager.MdiActiveDocument;
-            doc?.Editor.WriteMessage($"\nCarson Core loaded {BuildStamp()}");
+            doc?.Editor.WriteMessage($"\nGlenley Core loaded {BuildStamp()}");
             SelfCheck(doc?.Editor);
 
             // Register the procedural door/window/stair types into the catalog.
@@ -125,7 +125,7 @@ namespace CarsonCore
             try { IndexTracker.Start(); }
             catch { }
 
-            // Right-click + double-click "Edit (type & size)" panel on Carson openings.
+            // Right-click + double-click "Edit (type & size)" panel on Glenley openings.
             try { SwapUi.Register(); }
             catch { }
         }
@@ -148,7 +148,7 @@ namespace CarsonCore
     }
 
     /// <summary>
-    /// Command surface for Carson Core.
+    /// Command surface for Glenley Core.
     /// </summary>
     public class CarsonCommands
     {
@@ -157,7 +157,7 @@ namespace CarsonCore
         public void CcPing()
         {
             Document doc = Application.DocumentManager.MdiActiveDocument;
-            doc?.Editor.WriteMessage($"\nCarson Core alive — {CarsonApp.BuildStamp()}");
+            doc?.Editor.WriteMessage($"\nGlenley Core alive — {CarsonApp.BuildStamp()}");
         }
 
         /// <summary>

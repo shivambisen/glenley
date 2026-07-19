@@ -91,7 +91,7 @@ namespace CarsonCore
             List<SourceShape> shapes = Snapshot(picked, cal);
             if (shapes.Count == 0)
             {
-                ed.WriteMessage("\nNo usable source geometry (Carson objects are not ingest source).");
+                ed.WriteMessage("\nNo usable source geometry (Glenley objects are not ingest source).");
                 return;
             }
 

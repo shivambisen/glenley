@@ -342,7 +342,7 @@ namespace CarsonCore
         // ---- the built-in sample feed (pipeline demo / acceptance test) ----
 
         /// <summary>Draw a small PLAIN sample plan (double-line walls, a column square, a door
-        /// swing, a room label, a sofa block, a stray squiggle — none of it Carson objects), then
+        /// swing, a room label, a sofa block, a stray squiggle — none of it Glenley objects), then
         /// snapshot + classify it into an ingest session. This is the Stage-21 acceptance loop:
         /// overlay → review → build → verify, before the real readers exist.</summary>
         [CommandMethod("CCINGESTTEST")]
@@ -386,7 +386,7 @@ namespace CarsonCore
 
         /// <summary>The sample source: a 4.2×3.2 m room in 230 double-line walls, a 115 internal
         /// wall, a 300 column square, a 900 door swing, a KITCHEN label, a sofa block, a squiggle.
-        /// All PLAIN entities on generic P-* layers — nothing Carson-tagged.</summary>
+        /// All PLAIN entities on generic P-* layers — nothing Glenley-tagged.</summary>
         private static List<ObjectId> DrawSample(Transaction tr, Database db, Point3d b)
         {
             var made = new List<ObjectId>();

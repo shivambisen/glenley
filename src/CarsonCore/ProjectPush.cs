@@ -9,7 +9,7 @@ using Autodesk.AutoCAD.Geometry;
 namespace CarsonCore
 {
     /// <summary>
-    /// Stage-13 push-down: Carson geometry drawn in the HOST on top of a floor's xref really belongs
+    /// Stage-13 push-down: Glenley geometry drawn in the HOST on top of a floor's xref really belongs
     /// to the FLOOR FILE — this engine migrates it there. Entities over a floor xref are cloned into
     /// that file (translated to file coordinates), their data records (openings on moved walls,
     /// stairs, rooms, placed components) carried into the file's dictionaries, the file healed and
@@ -57,7 +57,7 @@ namespace CarsonCore
         /// floor file) — the watcher backs off instead of retrying after every command.</summary>
         public static bool LastRunHadFailures { get; private set; }
 
-        /// <summary>Push every Carson entity drawn over a floor xref into its floor file. Returns the
+        /// <summary>Push every Glenley entity drawn over a floor xref into its floor file. Returns the
         /// number of entities migrated (0 = nothing sat over an xref). Host must be the active doc.</summary>
         public static int PushAll(Document hostDoc)
         {

@@ -402,7 +402,7 @@ namespace CarsonCore
         /// outline that also serves as the associative hatch boundary (every adjacent edge shares the exact
         /// same vertex, so there are no microscopic gaps).</summary>
         /// <summary>The NO-LOCATION default placement (field rule): when the user asked for a
-        /// stair without saying where, Carson decides — the stair is ALWAYS the standard U
+        /// stair without saying where, Glenley decides — the stair is ALWAYS the standard U
         /// (dog-leg) and its first flight ALWAYS runs along an EXTERIOR wall (the house rule:
         /// a stair touches the external wall; the model must never invent corners). Candidate
         /// starts are enumerated deterministically — longest exterior runs first, from either
@@ -843,7 +843,7 @@ namespace CarsonCore
                     && WallXData.TryReadId(ent, WallXData.StairMarker, out Guid id))
                     rec = StairStore.Load(tr, db, id);
             });
-            if (rec == null) { ed.WriteMessage("\nNot a Carson stair."); return; }
+            if (rec == null) { ed.WriteMessage("\nNot a Glenley stair."); return; }
 
             bool ok;
             double nh, nw; int nrail, nside;
@@ -1095,7 +1095,7 @@ namespace CarsonCore
                     WallXData.TryReadId(ent, WallXData.StairMarker, out gid);
             });
             id = gid;
-            if (id == Guid.Empty) ed.WriteMessage("\nNot a Carson stair.");
+            if (id == Guid.Empty) ed.WriteMessage("\nNot a Glenley stair.");
             return id != Guid.Empty;
         }
 

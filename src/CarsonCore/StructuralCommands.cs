@@ -81,7 +81,7 @@ namespace CarsonCore
         {
             Editor ed = Doc.Editor;
             var peo = new PromptEntityOptions("\nSelect a beam / slab / plinth / parapet: ");
-            peo.SetRejectMessage("\nMust be a Carson structural object.");
+            peo.SetRejectMessage("\nMust be a Glenley structural object.");
             PromptEntityResult per = ed.GetEntity(peo);
             if (per.Status != PromptStatus.OK)
                 return;
@@ -91,7 +91,7 @@ namespace CarsonCore
                 if (!(tr.GetObject(per.ObjectId, OpenMode.ForRead) is Entity ent)
                     || !WallXData.ReadStruct(ent, out string marker, out Guid id, out int level, out double w, out double d))
                 {
-                    ed.WriteMessage("\nNot a Carson structural object.");
+                    ed.WriteMessage("\nNot a Glenley structural object.");
                     return;
                 }
                 Level lvl = BuildingModel.Get(tr, db, level);

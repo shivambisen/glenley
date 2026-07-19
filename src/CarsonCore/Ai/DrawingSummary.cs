@@ -11,7 +11,7 @@ namespace CarsonCore
 {
     /// <summary>
     /// Stage 14: the short, always-current "what's in this drawing" context block sent with each
-    /// chat turn — levels, project floors, Carson object counts (by XData marker) and raw entity
+    /// chat turn — levels, project floors, Glenley object counts (by XData marker) and raw entity
     /// counts by type/layer. Read-only, one model-space pass, gathered under a document lock on
     /// the AutoCAD main thread (marshal through <see cref="MainThread"/> when off it). It rides
     /// AFTER the cached system prompt, so a changed drawing never busts the prompt cache.

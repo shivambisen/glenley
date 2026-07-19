@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Carson AI</title>
+<title>Glenley AI</title>
 <style>
-  /* Carson "Pixel" — IBM Plex Mono + Silkscreen, warm palette, hard edges, pixel drop-shadows.
+  /* Glenley "Pixel" — IBM Plex Mono + Silkscreen, warm palette, hard edges, pixel drop-shadows.
      Fonts load from Google Fonts when the WebView has network; otherwise the monospace fallback
      carries the look (the aesthetic lives in the hard corners + pixel shadows, not the typeface). */
   @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Silkscreen:wght@400;700&display=swap');
@@ -40,7 +40,7 @@
   @keyframes hop { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-3px); } }
   @keyframes drift { from { transform: translateY(0); } to { transform: translateY(-620px); } }
 
-  /* pixel-head brand mark (from the Carson bundle thumbnail) — themes with the palette */
+  /* pixel-head brand mark (from the Glenley bundle thumbnail) — themes with the palette */
   .mk-head rect { fill: var(--ink); }
   .mk-eye rect { fill: var(--bg); }
 
@@ -390,7 +390,7 @@
         <option value="quick">QUICK</option>
         <option value="thinking">THINKING</option>
       </select>
-      <button class="chip" id="acct" style="display:none" title="Carson gateway account — click to sign in with Google / sign out">SIGN IN</button>
+      <button class="chip" id="acct" style="display:none" title="Glenley gateway account — click to sign in with Google / sign out">SIGN IN</button>
       <button class="icon-btn" id="theme" title="Toggle light / dark">
         <svg class="icon-moon" width="13" height="13" viewBox="0 0 24 24" fill="none"><path d="M21 12.5A8.5 8.5 0 1 1 11.5 3 7 7 0 0 0 21 12.5z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"></path></svg>
         <svg class="icon-sun" width="13" height="13" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="4.5" stroke="currentColor" stroke-width="1.6"></circle><path d="M12 2v2.5M12 19.5V22M4.2 4.2l1.8 1.8M18 18l1.8 1.8M2 12h2.5M19.5 12H22M4.2 19.8 6 18M18 6l1.8-1.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"></path></svg>
@@ -688,8 +688,8 @@
         acctBtn.textContent = acctEmail ? acctEmail.split('@')[0].toUpperCase() : 'SIGN IN';
         acctBtn.classList.toggle('on', !!acctEmail);
         acctBtn.title = acctEmail
-          ? 'Signed in to the Carson gateway as ' + acctEmail + ' — click to sign out'
-          : 'Carson gateway — click to sign in with Google';
+          ? 'Signed in to the Glenley gateway as ' + acctEmail + ' — click to sign out'
+          : 'Glenley gateway — click to sign in with Google';
         modelEl.textContent = (gatewayOn ? 'gateway · ' : '') + evt.model;
         modeSel.value = evt.mode === 'thinking' ? 'thinking' : 'quick';
         brainOn = !!evt.brain;
