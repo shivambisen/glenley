@@ -38,9 +38,32 @@ $template = Get-Content (Join-Path $deployDir "PackageContents.template.xml") -R
 $template.Replace("{{VERSION}}", $version) |
     Out-File (Join-Path $bundle "PackageContents.xml") -Encoding utf8
 
+# The zip is the complete tester handoff: bundle + installer + a plain-text how-to, so
+# "send one file" is the whole distribution story.
+$readme = @"
+Glenley Core $version — AutoCAD 2024 plugin (dev build)
+
+INSTALL
+  1. Close AutoCAD.
+  2. Extract this whole zip to any folder.
+  3. In that folder, run:  powershell -ExecutionPolicy Bypass -File .\install.ps1
+  4. Start AutoCAD 2024 — Glenley loads automatically (type CCPING to check).
+  5. Type CCAGENT to open the AI palette, click SIGN IN, use your Google account.
+
+Your Google account must be enabled by the Glenley team before sign-in works.
+Uninstall:  powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
+"@
+$readme | Out-File (Join-Path $out "README.txt") -Encoding utf8
+Copy-Item (Join-Path $deployDir "install.ps1") $out
+Copy-Item (Join-Path $deployDir "uninstall.ps1") $out
+
 $zip = Join-Path $out "GlenleyCore-$version.zip"
 if (Test-Path $zip) { Remove-Item $zip -Force }
-Compress-Archive -Path $bundle -DestinationPath $zip
+$parts = @($bundle,
+           (Join-Path $out "install.ps1"),
+           (Join-Path $out "uninstall.ps1"),
+           (Join-Path $out "README.txt"))
+Compress-Archive -Path $parts -DestinationPath $zip
 
 $dllCount = (Get-ChildItem $contents -Recurse -Filter *.dll).Count
-Write-Host "OK: $zip  (bundle v$version, $dllCount DLLs)"
+Write-Host "OK: $zip  (bundle v$version, $dllCount DLLs, installer + README included)"

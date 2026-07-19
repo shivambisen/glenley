@@ -40,6 +40,9 @@ $dest = Join-Path $env:APPDATA "Autodesk\ApplicationPlugins\GlenleyCore.bundle"
 if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
 Copy-Item $src $dest -Recurse
+# Files extracted from a downloaded zip carry the mark-of-the-web; .NET refuses to NETLOAD
+# flagged DLLs. Unblock everything we just installed so AutoCAD loads it cleanly.
+Get-ChildItem $dest -Recurse -File | Unblock-File
 Write-Host "OK: installed $dest"
 
 if (-not $SkipEnv) {
