@@ -13,16 +13,26 @@ AutoCAD plugin ──(Bearer: Google id_token)──▶ Glenley Gateway ──(s
 ## One-time setup
 
 The dev deployment lives at **http://www.glenley.in** (Google OAuth Desktop-app client
-`274426832608-0npao8hrv9r8kccan2q4uftg675b3h2m`). Access control is the **Google sign-in +
-ALLOWED_EMAILS allowlist** — the ports are open to the world by design; an account that isn't
-on the allowlist gets a 401 no matter where it connects from.
+`274426832608-0npao8hrv9r8kccan2q4uftg675b3h2m`). Access control is **Google sign-in alone** —
+no email/domain allowlist in the gateway; any account that completes Google's sign-in flow gets
+a token the gateway accepts. The ports are open to the world by design, so the flow itself is
+the only gate: whoever can sign in, gets in.
 
 ### 1. Google OAuth client (already created)
 
-Managed at https://console.cloud.google.com → APIs & Services. To onboard a dev: add their
-Google account under **OAuth consent screen → Test users** AND to `ALLOWED_EMAILS` in the
-server `.env` (then `docker compose up -d` to reload). Consent screen stays in *Testing* mode —
-no Google verification needed for internal testing.
+Managed at https://console.cloud.google.com → APIs & Services → OAuth consent screen. While the
+app is in **Testing** mode, ONLY accounts added under **Test users** can complete sign-in at
+all — that list is the actual access control today, and it still means adding each dev's Google
+account by hand (Google's requirement, not this codebase's). Two ways off that treadmill:
+- **Publish the app to Production** (may need Google's verification review) — then any Google
+  account can sign in, matching what the gateway itself now allows.
+- **Set the consent screen's User type to Internal** (only available if the OAuth client lives
+  in a Google Workspace org) — every member of that Workspace can sign in, nobody outside it can,
+  and there's no per-person list to maintain.
+
+Either way, once someone can complete sign-in, they immediately have gateway access (and the
+upstream Anthropic credentials it holds) — there is no second approval step, so treat opening
+this up as a real decision, not just an onboarding convenience.
 
 ### 2. EC2 box
 
@@ -37,7 +47,7 @@ no Google verification needed for internal testing.
 
 ```bash
 git clone <repo> carson && cd carson/server
-cp .env.example .env && nano .env     # confirm ALLOWED_EMAILS (client id is pre-filled)
+cp .env.example .env && nano .env     # confirm GOOGLE_CLIENT_ID (pre-filled) and CARSON_UPSTREAM
 docker compose up -d --build
 curl http://localhost:8080/health     # expect upstream_readiness: "ready (…)"
 ```

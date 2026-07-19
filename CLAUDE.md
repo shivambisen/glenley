@@ -92,8 +92,10 @@ Everything is `namespace CarsonCore` (flat, one assembly — `internal` is freel
   `GatewayUrl`); unset = direct Anthropic (dev). `LlmClient.SendAsync` is the single switch
   point; the gateway relays Anthropic SSE verbatim so the client parser never changes.
 - Client identity is Google Sign-In (`Ai/GoogleAuth.cs`, loopback PKCE, tokens in
-  `%LOCALAPPDATA%\CarsonCore\google-auth.json`); the server verifies against GOOGLE_CLIENT_ID +
-  ALLOWED_EMAILS (fails closed). Upstream is CARSON_UPSTREAM=subscription (Claude Code creds
+  `%LOCALAPPDATA%\CarsonCore\google-auth.json`); the server verifies against GOOGLE_CLIENT_ID only
+  — no email/domain allowlist (removed by request); the real gate is Google's OAuth consent
+  screen (Test-users list in Testing mode, or Workspace membership if set to Internal — see
+  `server/README.md`). Upstream is CARSON_UPSTREAM=subscription (Claude Code creds
   mounted at /claude, dev only) or =api (ANTHROPIC_API_KEY, launch). Every request is logged:
   SQLite summary + full JSONL bodies under server/data/. Runbook: `server/README.md`.
 - The gateway is a separate dotnet project — build it with
