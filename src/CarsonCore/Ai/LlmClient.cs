@@ -160,12 +160,40 @@ namespace CarsonCore
                 // refresh token is dead too — only a real re-login fixes that. Say so plainly.
                 bool authFail = response.StatusCode == HttpStatusCode.Unauthorized
                                 || response.StatusCode == HttpStatusCode.Forbidden;
-                string hint = authFail && LlmAuth.UseGateway
+                // FIELD FIX — an 'untrusted aud claim' rejection means the gateway's GOOGLE_CLIENT_ID
+                // does not match the OAuth client this machine signs in with (a server-side config
+                // mismatch, e.g. after switching OAuth client types). Re-signing in mints a token with
+                // the SAME client_id every time, so it can never fix this — but the generic "sign in
+                // again" hint below told the dev to do exactly that, and in the field they did, and
+                // hit the identical error immediately. Distinguish it explicitly.
+                bool audMismatch = authFail && LlmAuth.UseGateway
+                                   && detail.IndexOf("aud", StringComparison.OrdinalIgnoreCase) >= 0
+                                   && detail.IndexOf("untrusted", StringComparison.OrdinalIgnoreCase) >= 0;
+                // FIELD FIX — a 404/405 with an EMPTY body from gateway mode means the request never
+                // reached the Glenley Gateway app at all: something in front of the domain (DNS
+                // forwarding/parking, a load balancer, a proxy) answered instead. That reads nothing
+                // like a sign-in failure, but the bare "gateway 405:" message gave no way to tell the
+                // two apart — a dev spent real time re-signing-in against a DNS problem.
+                bool routingFail = LlmAuth.UseGateway && detail.Length == 0
+                                   && (response.StatusCode == HttpStatusCode.NotFound
+                                       || response.StatusCode == HttpStatusCode.MethodNotAllowed);
+                string hint = audMismatch
+                    ? " — this is NOT fixable by signing in again: the gateway's GOOGLE_CLIENT_ID does " +
+                      "not match the OAuth client this machine uses (CARSON_GOOGLE_CLIENT_ID) to sign " +
+                      "in — update the gateway's .env on the server to the SAME Desktop-app client ID " +
+                      "this machine has, then restart it (docker compose up -d --build)"
+                    : authFail && LlmAuth.UseGateway
                     ? " — the gateway rejected the sign-in; click the account chip in the palette " +
                       "header to sign in with Google again"
                     : authFail && LlmAuth.UseSubscription
                     ? " — the subscription token was rejected and auto-refresh could not obtain a new one; " +
                       "run `claude` once to sign in again, or set CARSON_LLM_PROVIDER=api"
+                    : routingFail
+                    ? $" — {LlmAuth.GatewayUrl} answered with an EMPTY {(int)response.StatusCode}, which the " +
+                      "Glenley Gateway app never returns; something in front of the domain (DNS forwarding/" +
+                      "parking, a load balancer, a proxy) is intercepting the request before it reaches the " +
+                      "gateway container. This is NOT a sign-in problem — verify the domain's DNS routes " +
+                      "directly to the gateway, then confirm the container answers (curl its /health)"
                     : string.Empty;
                 string who = LlmAuth.UseGateway ? "Glenley gateway" : "Anthropic API";
                 throw new InvalidOperationException($"{who} {(int)response.StatusCode}: {detail}{hint}");
