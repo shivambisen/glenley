@@ -13,7 +13,7 @@ AutoCAD plugin ──(Bearer: Google id_token)──▶ Glenley Gateway ──(s
 ## One-time setup
 
 The dev deployment lives at **http://www.glenley.in** (Google OAuth Desktop-app client
-`274426832608-uio4l4bhoe21ogqhblj39f66t4ru74lp`). Access control is the **Google sign-in +
+`274426832608-0npao8hrv9r8kccan2q4uftg675b3h2m`). Access control is the **Google sign-in +
 ALLOWED_EMAILS allowlist** — the ports are open to the world by design; an account that isn't
 on the allowlist gets a 401 no matter where it connects from.
 
@@ -48,8 +48,8 @@ Redeploy after a `git pull`: `docker compose up -d --build`. Logs: `docker logs 
 
 ```powershell
 setx CARSON_GATEWAY_URL "http://www.glenley.in"
-setx CARSON_GOOGLE_CLIENT_ID "274426832608-uio4l4bhoe21ogqhblj39f66t4ru74lp.apps.googleusercontent.com"
-setx CARSON_GOOGLE_CLIENT_SECRET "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"
+setx CARSON_GOOGLE_CLIENT_ID "274426832608-0npao8hrv9r8kccan2q4uftg675b3h2m.apps.googleusercontent.com"
+setx CARSON_GOOGLE_CLIENT_SECRET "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"
 ```
 
 (The Desktop-app client secret is non-confidential by design — Google's installed-app flow

@@ -8,8 +8,8 @@
 
 param(
     [string]$GatewayUrl = "http://www.glenley.in",
-    [string]$GoogleClientId = "274426832608-uio4l4bhoe21ogqhblj39f66t4ru74lp.apps.googleusercontent.com",
-    [string]$GoogleClientSecret = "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",
+    [string]$GoogleClientId = "274426832608-0npao8hrv9r8kccan2q4uftg675b3h2m.apps.googleusercontent.com",
+    [string]$GoogleClientSecret = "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",
     [switch]$SkipEnv
 )
 
