@@ -128,6 +128,90 @@ internal static class RequestLog
         }
     }
 
+    // Mirrors LlmClient's pricing constants (client-side badge math) so the admin dashboard's
+    // cost column reads the same numbers a dev sees in their own palette footer. Approximate by
+    // nature (a single blended rate for whatever model actually ran), labelled as such in the UI.
+    private const double InputUsdPerMTok = 3.0;
+    private const double OutputUsdPerMTok = 15.0;
+    private const double CacheWriteMultiplier = 1.25;
+    private const double CacheReadMultiplier = 0.1;
+    private const double UsdToInr = 90.0;
+
+    internal static double EstimateCostInr(long newInput, long cacheWrite, long cacheRead, long output)
+    {
+        double inputUsd = (newInput + cacheWrite * CacheWriteMultiplier + cacheRead * CacheReadMultiplier)
+                          * InputUsdPerMTok / 1_000_000.0;
+        double outputUsd = output * OutputUsdPerMTok / 1_000_000.0;
+        return (inputUsd + outputUsd) * UsdToInr;
+    }
+
+    /// <summary>Per-user rollup for the admin dashboard — one row per distinct email, newest
+    /// activity first.</summary>
+    internal static JsonArray UserSummary()
+    {
+        var rows = new JsonArray();
+        using var conn = new SqliteConnection("Data Source=" + DbPath);
+        conn.Open();
+        using SqliteCommand cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+            SELECT email, COUNT(*) as request_count,
+                   COALESCE(SUM(input_tokens), 0) as input_tokens,
+                   COALESCE(SUM(cache_read_tokens), 0) as cache_read_tokens,
+                   COALESCE(SUM(cache_write_tokens), 0) as cache_write_tokens,
+                   COALESCE(SUM(output_tokens), 0) as output_tokens,
+                   MIN(ts_utc) as first_seen, MAX(ts_utc) as last_seen,
+                   SUM(CASE WHEN status <> 200 THEN 1 ELSE 0 END) as error_count
+            FROM requests GROUP BY email ORDER BY MAX(ts_utc) DESC";
+        using SqliteDataReader rd = cmd.ExecuteReader();
+        while (rd.Read())
+        {
+            long input = rd.GetInt64(2), cacheRead = rd.GetInt64(3), cacheWrite = rd.GetInt64(4), output = rd.GetInt64(5);
+            rows.Add(new JsonObject
+            {
+                ["email"] = rd.GetString(0),
+                ["request_count"] = rd.GetInt32(1),
+                ["input_tokens"] = input,
+                ["cache_read_tokens"] = cacheRead,
+                ["cache_write_tokens"] = cacheWrite,
+                ["output_tokens"] = output,
+                ["first_seen"] = rd.GetString(6),
+                ["last_seen"] = rd.GetString(7),
+                ["error_count"] = rd.GetInt32(8),
+                ["est_cost_inr"] = Math.Round(EstimateCostInr(input, cacheWrite, cacheRead, output), 2),
+            });
+        }
+        return rows;
+    }
+
+    /// <summary>Whole-gateway totals for the dashboard's summary cards.</summary>
+    internal static JsonObject OverallSummary()
+    {
+        using var conn = new SqliteConnection("Data Source=" + DbPath);
+        conn.Open();
+        using SqliteCommand cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+            SELECT COUNT(*), COUNT(DISTINCT email),
+                   COALESCE(SUM(input_tokens), 0), COALESCE(SUM(cache_read_tokens), 0),
+                   COALESCE(SUM(cache_write_tokens), 0), COALESCE(SUM(output_tokens), 0),
+                   SUM(CASE WHEN status <> 200 THEN 1 ELSE 0 END),
+                   SUM(CASE WHEN ts_utc >= $since THEN 1 ELSE 0 END)
+            FROM requests";
+        cmd.Parameters.AddWithValue("$since", DateTime.UtcNow.AddHours(-24).ToString("o"));
+        using SqliteDataReader rd = cmd.ExecuteReader();
+        if (!rd.Read())
+            return new JsonObject();
+        long input = rd.GetInt64(2), cacheRead = rd.GetInt64(3), cacheWrite = rd.GetInt64(4), output = rd.GetInt64(5);
+        return new JsonObject
+        {
+            ["total_requests"] = rd.GetInt32(0),
+            ["total_users"] = rd.GetInt32(1),
+            ["total_tokens"] = input + cacheRead + cacheWrite + output,
+            ["total_errors"] = rd.GetInt32(6),
+            ["requests_24h"] = rd.GetInt32(7),
+            ["est_cost_inr"] = Math.Round(EstimateCostInr(input, cacheWrite, cacheRead, output), 2),
+        };
+    }
+
     /// <summary>Most recent rows for /v1/requests — newest first.</summary>
     internal static JsonArray Recent(int limit, string? email)
     {

@@ -98,6 +98,10 @@ Everything is `namespace CarsonCore` (flat, one assembly — `internal` is freel
   `server/README.md`). Upstream is CARSON_UPSTREAM=subscription (Claude Code creds
   mounted at /claude, dev only) or =api (ANTHROPIC_API_KEY, launch). Every request is logged:
   SQLite summary + full JSONL bodies under server/data/. Runbook: `server/README.md`.
+- Admin dashboard (`GET /admin`, `AdminPage.cs`) shows every user's request history — summary
+  cards, per-user rollup, filterable recent-requests table. Gated separately from chat (which has
+  no allowlist): `/admin/api/*` and `/v1/requests` check the signed-in email against
+  `ADMIN_EMAILS` (`AdminAuth.cs`) — everyone else gets 403 even with a valid Google sign-in.
 - The gateway is a separate dotnet project — build it with
   `dotnet build server\CarsonGateway\CarsonGateway.csproj` when touching it; the client build
   and the eval do not cover it.

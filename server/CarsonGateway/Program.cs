@@ -155,27 +155,68 @@ app.MapPost("/v1/turn", async (HttpContext ctx) =>
     RequestLog.Write(rec);
 });
 
-// Dev visibility: the request log over HTTP (same Google auth), newest first.
+// Admin-only: the request log over HTTP, newest first. Same data the dashboard's requests table
+// shows — kept as its own endpoint for scripted/curl access (see server/README.md).
 //   GET /v1/requests?limit=50&email=dev@x.com
 app.MapGet("/v1/requests", async (HttpContext ctx) =>
 {
-    try
-    {
-        await GoogleVerifier.VerifyAsync(ctx.Request.Headers.Authorization);
-    }
-    catch (UnauthorizedAccessException ex)
-    {
-        await WriteJsonError(ctx, 401, ex.Message);
-        return;
-    }
-
+    if (!await RequireAdmin(ctx)) return;
     int limit = int.TryParse(ctx.Request.Query["limit"], out int l) ? l : 50;
     string? email = ctx.Request.Query["email"];
     ctx.Response.ContentType = "application/json";
     await ctx.Response.WriteAsync(RequestLog.Recent(limit, email).ToJsonString());
 });
 
+// The dashboard shell — public markup/JS, no data. Every /admin/api/* call it makes is what's
+// actually gated (see RequireAdmin below); loading this page proves nothing on its own.
+app.MapGet("/admin", () => Results.Content(AdminPage.Html, "text/html"));
+
+app.MapGet("/admin/api/summary", async (HttpContext ctx) =>
+{
+    if (!await RequireAdmin(ctx)) return;
+    ctx.Response.ContentType = "application/json";
+    await ctx.Response.WriteAsync(RequestLog.OverallSummary().ToJsonString());
+});
+
+app.MapGet("/admin/api/users", async (HttpContext ctx) =>
+{
+    if (!await RequireAdmin(ctx)) return;
+    ctx.Response.ContentType = "application/json";
+    await ctx.Response.WriteAsync(RequestLog.UserSummary().ToJsonString());
+});
+
+app.MapGet("/admin/api/requests", async (HttpContext ctx) =>
+{
+    if (!await RequireAdmin(ctx)) return;
+    int limit = int.TryParse(ctx.Request.Query["limit"], out int l) ? l : 200;
+    string? email = ctx.Request.Query["email"];
+    ctx.Response.ContentType = "application/json";
+    await ctx.Response.WriteAsync(RequestLog.Recent(limit, email).ToJsonString());
+});
+
 app.Run();
+
+// Verifies the Google id_token AND that its email is on ADMIN_EMAILS; writes the 401/403 and
+// returns false on any failure so the caller can just `if (!await RequireAdmin(ctx)) return;`.
+async Task<bool> RequireAdmin(HttpContext ctx)
+{
+    string email;
+    try
+    {
+        email = await GoogleVerifier.VerifyAsync(ctx.Request.Headers.Authorization);
+    }
+    catch (UnauthorizedAccessException ex)
+    {
+        await WriteJsonError(ctx, 401, ex.Message);
+        return false;
+    }
+    if (!AdminAuth.IsAdmin(email))
+    {
+        await WriteJsonError(ctx, 403, email + " is not on the admin list (ADMIN_EMAILS)");
+        return false;
+    }
+    return true;
+}
 
 async Task<HttpResponseMessage> SendUpstream(string payload)
 {

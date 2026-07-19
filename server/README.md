@@ -76,14 +76,38 @@ connection (old dev behaviour):
 |---|---|---|
 | `GET /health` | none | liveness + upstream readiness |
 | `POST /v1/turn` | Google id_token | relay one `/v1/messages` turn (SSE streamed back) |
-| `GET /v1/requests?limit=50&email=x` | Google id_token | recent request log rows, newest first |
+| `GET /v1/requests?limit=50&email=x` | Google id_token **+ admin** | recent request log rows, newest first |
+| `GET /admin` | none (page shell only) | the admin dashboard — see below |
+| `GET /admin/api/summary` \| `/users` \| `/requests` | Google id_token **+ admin** | data the dashboard renders |
+
+## Admin dashboard
+
+`http://www.glenley.in/admin` — a self-contained page (no build step, no CDN) showing every
+user's request history in one place: summary cards (total requests/users/tokens/est. cost/
+errors), a per-user rollup table, and a filterable recent-requests table with per-turn token
+counts, duration, status and message/error previews.
+
+**Access control is separate from chat sign-in**: chat has no allowlist (see above), but the
+dashboard and `/v1/requests` check the signed-in email against `ADMIN_EMAILS` in `.env`
+(comma-separated) — anyone else gets a 403, even with a perfectly valid Google sign-in.
+
+**Signing in to the dashboard** (one-time per browser): the page can't use the AutoCAD plugin's
+loopback-redirect flow (that needs a local process to catch the OAuth redirect), so instead you
+paste your **refresh token** once — the same one already sitting in the plugin's local session
+file — and the page mints its own short-lived sign-ins from it, refreshing automatically every
+few minutes:
+```powershell
+(Get-Content "$env:LOCALAPPDATA\CarsonCore\google-auth.json" -Raw | ConvertFrom-Json).refresh_token | Set-Clipboard
+```
+Paste the clipboard contents into the dashboard's setup box. It's stored in that browser's
+`localStorage` only — never sent to the gateway or anywhere but Google's own token endpoint.
 
 ## Request logging
 
 - **SQLite** `server/data/carson-gateway.db`, table `requests`: timestamp, email, IP, client
   version, model, status, stop reason, input/cache/output tokens, duration, message count, the
-  last user message (truncated), error. Query it with any sqlite3 client, or over HTTP via
-  `/v1/requests`.
+  last user message (truncated), error. Query it with any sqlite3 client, over HTTP via
+  `/v1/requests`, or through the admin dashboard above.
 - **JSONL** `server/data/requests/YYYY-MM-DD.jsonl`: the complete request body per line, for
   replaying a misbehaving turn exactly. Controlled by `LOG_FULL_REQUESTS` — bodies contain
   drawing data and attached images, so turn this **off before real users** touch the gateway.
