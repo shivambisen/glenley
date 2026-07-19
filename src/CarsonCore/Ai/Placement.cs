@@ -704,9 +704,31 @@ namespace CarsonCore
             return Math.Sqrt(Math.Pow(q.X - (a.X + t * dx), 2) + Math.Pow(q.Y - (a.Y + t * dy), 2));
         }
 
+        /// <summary>Minimum distance between two segments — 0 when they properly cross. The
+        /// crossing test matters: endpoint distances alone report a large "distance" for two
+        /// segments that intersect mid-span (a stair body edge crossing a wall band, two rects
+        /// overlapping in a plus shape), which is exactly the collision the callers exist to
+        /// catch.</summary>
         internal static double SegSegDist(Point3d a1, Point3d a2, Point3d b1, Point3d b2)
-            => Math.Min(Math.Min(SegDist(a1, a2, b1), SegDist(a1, a2, b2)),
-                        Math.Min(SegDist(b1, b2, a1), SegDist(b1, b2, a2)));
+        {
+            if (SegsCross(a1, a2, b1, b2))
+                return 0.0;
+            return Math.Min(Math.Min(SegDist(a1, a2, b1), SegDist(a1, a2, b2)),
+                            Math.Min(SegDist(b1, b2, a1), SegDist(b1, b2, a2)));
+        }
+
+        /// <summary>Proper (strict) segment intersection via orientation signs. Touching or
+        /// collinear contact is left to the endpoint distances — those cases already yield ~0.</summary>
+        private static bool SegsCross(Point3d a1, Point3d a2, Point3d b1, Point3d b2)
+        {
+            double d1 = Cross2(b1, b2, a1), d2 = Cross2(b1, b2, a2);
+            double d3 = Cross2(a1, a2, b1), d4 = Cross2(a1, a2, b2);
+            return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0))
+                && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+        }
+
+        private static double Cross2(Point3d o, Point3d a, Point3d b)
+            => (a.X - o.X) * (b.Y - o.Y) - (a.Y - o.Y) * (b.X - o.X);
     }
 
     /// <summary>
@@ -864,7 +886,9 @@ namespace CarsonCore
             {
                 FloorTarget? target;
                 List<FloorTarget> all = FloorReader.All(tr, db);
-                if (!string.IsNullOrWhiteSpace(floorSpec))
+                if (!string.IsNullOrWhiteSpace(floorSpec) && all.Count == 0)
+                    target = new FloorTarget();   // non-project drawing: the host IS the plan
+                else if (!string.IsNullOrWhiteSpace(floorSpec))
                 {
                     target = FloorReader.Resolve(tr, db, floorSpec, out string err);
                     if (target == null) { sb.Append("error: ").Append(err); return; }
@@ -921,7 +945,13 @@ namespace CarsonCore
             Txn.Run((tr, db) =>
             {
                 var targets = new List<FloorTarget>();
-                if (!string.IsNullOrWhiteSpace(floorSpec))
+                if (!string.IsNullOrWhiteSpace(floorSpec) && FloorReader.All(tr, db).Count == 0)
+                {
+                    // A floor spec in a NON-project drawing can only mean the plan on screen —
+                    // fall through to the host instead of erroring to CCLEVEL.
+                    targets.Add(new FloorTarget());
+                }
+                else if (!string.IsNullOrWhiteSpace(floorSpec))
                 {
                     FloorTarget? t = FloorReader.Resolve(tr, db, floorSpec, out string err);
                     if (t == null) { sb.Append("error: ").Append(err); return; }

@@ -31,7 +31,8 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCDIM` | Aligned dimension between picked points; keeps chaining for a continuous string. On `A-DIMS`, scaled from `Config.AnnotationScale`. |
 | `CCTAG` | Leader + text on `A-ANNO`. |
 | `CCCALLOUT` | Detail callout bubble (circle + detail/sheet) with a leader, on `A-ANNO`. |
-| `CCSCHED` | **Door / window / stair schedules counted from the model** — scans the stored CC objects, groups identical types, tallies counts, and draws AutoCAD tables. **Auto-updates** as you add/edit/delete doors, windows or stairs (re-tallied in place). |
+| `CCSCHED` | **Door / window / stair schedules counted from the model** — scans the stored CC objects, groups identical types, tallies counts, and draws AutoCAD tables. **Auto-updates** as you add/edit/delete doors, windows or stairs (re-tallied in place). **Deleting sticks**: erase the tables (or `delete_objects kind:"schedule"`) and the auto-refresh anchor is forgotten — nothing re-creates them until you run CCSCHED again; moving the stack re-anchors the refresh to where you put it. |
+| `CCSHEETS` | **Publish a plot-ready sheet set** into a NEW dwg beside the drawing (`<drawing>-sheets.dwg`): a cover sheet (project title + sheet index), one titled plan sheet per floor (the plan **xref'd** in through a locked viewport at a standard scale), and a schedules sheet (door/window/stair/room tables). Generic title block on every sheet — each field (PROJECT, CLIENT, SCALE, DATE, DRAWN BY, SHEET NO) is an **editable text placeholder**. The drawing itself is untouched; re-running regenerates the sheet file (a non-Carson file at that path is never overwritten). Also the `export_sheets` AI tool. |
 | `CCPLACE` | Place a furnishing **component** by role (bed-double, sofa, wc, car…): resolves the role to the best catalog entry (**learned preset first, procedural fallback**), pick insertion point + rotation, draws the plan symbol on its furniture layer. |
 | `CCPRESETIMPORT` | Learn a **single preset block** into the catalog — pick an existing named block *or* a `.dwg/.dxf` file → **measures its footprint** → routes it to a role. `CCPLACE`/furnishing then prefer it over the procedural symbol. |
 | `CCLIBIMPORT` | **Batch-import a whole block library** (`File` = a `.dwg/.dxf`; `Current` = the open drawing). Every block is **auto-routed by name** to a role (sofa, wc, bed, car…), its footprint measured, and registered as a learned preset. Plan symbols only — elevations, doors, stairs and annotation are skipped (drawn by their own tools). |
@@ -78,11 +79,12 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCINGESTTEST` | Draw a small **plain sample plan** (double-line walls, column square, door swing, room label, sofa block, stray squiggle — zero Carson objects) and classify it into a session: the Stage-21 acceptance loop before the real readers (Stages 22–24) exist. |
 | `CCTRACE` / `CCFROMSINGLELINE` | **Single-line plan → CC** (Stage 22): select the centerline entities (or pick a layer — dims/labels/symbols around the plan are swept in automatically), choose default exterior/interior thicknesses → the network is graphed (split at junctions, door **gaps bridged into one continuous wall**), enclosed loops become rooms **named from the labels inside them**, gaps become door/window candidates (a matching swing arc or window block confirms the type), and every linear dimension is **verified against the drawn segments** — all shown in the dry-run listing/ghosts BEFORE anything is built. Then `CCINGESTREVIEW` → `CCINGESTBUILD` as usual. Thickness-range dimensions (50–600 mm) near a wall set that wall's width. |
 | `CCTRACETEST` | Draw the built-in **single-line 2BHK sample** (13 centerlines with 3 arced + 1 bare door gap, 4 true dimensions, 5 room labels) and trace it — the Stage-22 acceptance loop. |
-| `CCFROMIMAGE` | **Raster plan → CC via AI vision** (Stage 23): pick a photo/scan (png/jpg/webp/gif) → attached as an underlay → **mandatory calibration** (two picked points + a real distance, or the **median of the printed dimensions** — feet-and-inches parsed by the tool) rescales the underlay to true millimetres → the vision LLM vectorizes walls/openings/columns/labels/dimensions in pixels → the **printed dimensions reshape the wobbly geometry onto a rectilinear grid** and doors are oriented to open into the room, structured by the Stage-22 network rule — ghosts overlay the image so the fit is visible, then the usual review → build. Nothing is built until you accept. |
-| `CCIMAGETEST` | Run the identical image pipeline on a **canned vision response** — `Simple` (two-room plan, thickness read off the image, an AI door confirming a bridged gap, one true printed dimension) or `Rectify` (a deliberately **skewed** room whose printed 6000×4000 dimensions square it to a true rectangle) — no API key, no photo. |
+| `CCFROMIMAGE` | **Raster plan → CC via AI vision** (Stage 23): pick a photo/scan (png/jpg/webp/gif) → attached as an underlay → **mandatory calibration** (two picked points + a real distance, or the **median of the printed dimensions and written room sizes** — feet-and-inches parsed by the tool) rescales the underlay to true millimetres → the vision LLM vectorizes walls/**room boxes + written sizes**/openings/columns/labels/dimensions in pixels → **wall runs the trace missed are drafted from the room boxes** (deduped against the traced walls, door holes kept open, review-flagged), the **printed dimensions and written room sizes reshape the wobbly geometry onto a rectilinear grid** and doors are oriented to open into the room, structured by the Stage-22 network rule — ghosts overlay the image so the fit is visible, then the usual review → build. Nothing is built until you accept. |
+| `CCIMAGETEST` | Run the identical image pipeline on a **canned vision response** — `Simple` (two-room plan, thickness read off the image, an AI door confirming a bridged gap, one true printed dimension), `Rectify` (a deliberately **skewed** room whose printed 6000×4000 dimensions square it to a true rectangle) or `Rooms` (an **under-traced** plan whose room boxes draft the missing wall and whose written sizes set the spans) — no API key, no photo. |
 | `CCADOPT` | **Adopt a non-Carson DWG as CC objects** (Stage 24): scan the active drawing (`All`/`Selection`) or a side-loaded `File` — double-line walls recover from parallel-line pairs at their **measured** widths, single lines via the Stage-22 path, columns/swings/blocks/labels via the shared classifier; collinear runs **merge into one wall** through junctions and across door gaps, EXT/INT comes from **loop adjacency**, enclosed loops become named rooms, dimensions verify the recovered geometry, source layers map to standards. Already-built objects are skipped — **re-running is idempotent**. Review/build via `CCINGESTREVIEW` / `CCINGESTBUILD`; unknown geometry is flagged, never dropped. |
 | `CCADOPTTEST` | Draw the built-in **vanilla 2BHK** (every wall as two plain face lines, swings, labels, true dims, a column square, a `MYSTERY-01` block) and adopt it — the Stage-24 acceptance loop. |
 | `CCCIRC` / `CCCIRCTEST` | **Circulation & connectivity analysis** (Stage 26): `CCCIRC` builds the deterministic room/door graph for every floor (entrance, rooms, corridors, stair as nodes; doors as edges, probed through the real wall faces) and prints the report — per-room **reachability from the entrance**, the **narrowest width** along each best route (widest-bottleneck routing), **room-through-room** detection (en-suite excepted), **dead-end corridors**, corridor/door widths vs the **KB minimums**, stair reachability per floor + the multi-storey **vertical-link** summary — every violation citing its KB rule id; failing rooms/doors ghost-highlight transiently. The AI calls the same engine as the read-only `analyze_circulation` tool. `CCCIRCTEST` runs the built-in sample plans (healthy 2BHK, blocked room, through-room, 800 mm corridor, dead end) through the engine — no drawing needed. |
+| `CCDETECTROOMS` | **Rooms from the wall graph** (field fix): walks the CC wall centerlines (the Stage-22 planar-face machinery — view-independent, exact, headless-safe), finds every enclosed loop ≥ 1.5 m² with no room yet and creates it as a room record + boundary + area tag + its boundary doors; **corridor-shaped loops are typed `corridor`** (a stated default). Idempotent — re-running fills only new loops. The AI's `detect_rooms` tool is the same engine (with floor routing); it is the step that turns a freshly drawn wall layout into rooms the circulation/adjacency analyses and furnishing can read. |
 | `CCDESIGNCHECK` / `CCPLACETEST` | **Placement scoring + adjacency + clearances** (Stage 27): `CCDESIGNCHECK` runs the **adjacency check** (the KB's desired-adjacency matrix per building type vs the plan's real door/wall topology — "toilet opens into the kitchen" [ADJ-02], "kitchen not near dining" [ADJ-01]) and the **clearance/offset checks** (door swings that cannot open 90° on any hinge [CLR-02], sliver wall offsets [CLR-04], plot **setbacks** when a SITE/BOUNDARY polyline exists [CLR-01], furniture gaps from real catalog footprints [CLR-03]) over every floor, with measured mm values; failures ghost-highlight. The AI drives the same engines via the read-only `check_adjacency` / `check_clearances` / `score_placement` tools — the last one **scores candidate locations** (stair/room/column…) per aspect (reachability, centrality, fit, not-blocking-openings, grid alignment, vertical stacking) and can **auto-generate ranked candidates** from the plan's public rooms; analysis only, nothing placed. `CCPLACETEST` runs the built-in sample plans through all three engines — no drawing needed. |
 | `CCPROPOSE` / `CCPROPOSEPICK` / `CCPROPOSECLEAR` | **Advisory propose-and-place** (Stage 28): `CCPROPOSE` ghosts ranked stair placements (footprint rectangles + centre stars, transient) and prints the **advisory brief** — recommendation with the per-aspect why (rules cited, values measured), pros/cons, alternatives; **nothing is built**. `CCPROPOSEPICK` places one option after an explicit Yes (checkpointed); `CCPROPOSECLEAR` discards. In chat the brain uses the same session via `propose_placements` (ghosts + brief) and the **confirm-gated** `place_proposal` — which refuses without a session, without the user's pick, or without `confirm=true`, and places the pick at the proposal's exact stored coordinates through the deterministic stair/column engine. |
 | *(palette brain icon)* / `CCBRAINKB` | **Architect Brain** (Stage 25): the brain icon in the chat palette toggles architect mode on/off (per session, off by default). On → the architect persona wraps the executor prompt and the **rules KB** loads: design questions ("is this stair wide enough?", "can the toilet open into the kitchen?") get **advisory, plan-grounded answers where every judgement cites its rule id + the measured value** (`stair width 1000 >= min 900 [STAIR-01]`). Off → plain executor/finder. `CCBRAINKB` creates/opens the editable KB override (`%LocalAppData%\CarsonCore\architect-rules.json`, seeded from the built-in rules) — **add or re-tune rules with no recompile**; a broken file falls back to the built-ins with a visible note. |
@@ -284,7 +286,10 @@ coalesced idle heal landed just behind the save).
 
 The first slice of the AI controller (`ai-controller.md` §1/§9): **`CCAGENT`** opens a WebView2
 chat palette (monochrome, docked right) wired to Claude. (Stage 14 was chat-only; the Stage-17
-executor below gave it tools.)
+executor below gave it tools.) The palette is a **fixed-scale UI**: user zoom (Ctrl+wheel/pinch)
+is disabled and the default scale is 80%; it **chimes** when a turn finishes and — with a
+different sound — when a question or an Apply/Reject decision is waiting, and `ask_user`
+questions render as **clickable option buttons**.
 
 - **Provider toggle** (`SUB`/`API` button, or env `CARSON_LLM_PROVIDER`, or
   `HKCU\Software\CarsonCore\LlmProvider`): *subscription* (default) authenticates with the Claude
@@ -301,6 +306,15 @@ executor below gave it tools.)
 - **Drawing context:** every message includes a live read-only summary of the active drawing —
   project floors/components (manifest), levels, Carson object counts by marker, entity counts by
   type/layer — so "what's in this drawing?" answers factually.
+- **Manual toolbox** (field UX): a vertical icon rail on the palette's **left edge** launches the
+  interactive drafting commands with one click — the manual twin of the AI tools, for when drawing
+  it yourself is faster than describing it. Grouped **DRAW** (wall, door, window, column, stair,
+  grid), **VIEWS** (cut section, elevation, update views), **ROOMS** (detect, define, furnish,
+  hatch), **ANNOTATE** (dim, tag, schedule) and **SAFETY** (heal walls, checkpoint, restore); the
+  chevron at the top slides the rail open to show labels, tooltips teach each command's prompts,
+  and every launch is logged in the LOG panel. The rail greys out while an AI turn is running (a
+  manual edit mid-turn would invalidate the executor's verification), and the C# bridge only
+  accepts commands from a fixed allowlist — the page can never run an arbitrary string.
 
 Test: `NETLOAD` → `CCAGENT` → palette opens (command line prints provider + model) → ask
 *"what's in this drawing?"* → streamed reply describing floors/levels/counts; second message shows
@@ -310,6 +324,26 @@ Files: `src/CarsonCore/Ai/` — `LlmAuth.cs` (provider/auth/refresh), `LlmClient
 `/v1/messages` + caching + usage), `AgentPalette.cs` (PaletteSet + WebView2 bridge), `chat.html`
 (embedded UI), `DrawingSummary.cs`, `MainThread.cs` (background→UI-thread marshal),
 `AgentCommands.cs` (CCAGENT).
+
+## Backend gateway (ship path, dev deployment)
+
+The shippable architecture: the plugin makes **no direct Anthropic calls and holds no Anthropic
+credentials**. Setting `CARSON_GATEWAY_URL` (env, or `HKCU\Software\CarsonCore\GatewayUrl`)
+switches `LlmClient` to POST every turn to the **Carson Gateway** (`server/` — ASP.NET Core in
+Docker, one `docker compose up -d --build` on EC2), authenticated by **Google Sign-In**
+(`Ai/GoogleAuth.cs`: browser consent → loopback redirect → PKCE; the palette header grows a
+**SIGN IN / account** chip). The gateway verifies the id_token against a dev **allowlist**,
+attaches the upstream credentials it alone holds (dev: the Claude Code subscription login on the
+EC2 box, auto-refreshed; launch: `CARSON_UPSTREAM=api` + `ANTHROPIC_API_KEY`), relays the SSE
+stream back **byte-for-byte** (client streaming/caching/badges unchanged), and **logs every
+request** — SQLite summary rows (who/when/model/tokens/duration/outcome, browsable via
+`GET /v1/requests`) plus full per-day JSONL bodies for exact replay. Unset `CARSON_GATEWAY_URL`
+and the old direct dev connection (SUB/API) still works. Setup runbook: `server/README.md`.
+
+Test: deploy per `server/README.md`, `curl /health` → `upstream_readiness: ready`; set the three
+env vars on a dev machine, restart AutoCAD → `CCAGENT` header shows `gateway · <model>` and SIGN
+IN; sign in (browser round-trip lands back in the palette as a note) → ask anything → streamed
+answer; `GET /v1/requests` shows the logged row with your email and token counts.
 
 ## Building index (Stage 15)
 
@@ -355,6 +389,18 @@ direct, unambiguous command — is now **executed** through CC command tools, th
   deterministic engine its interactive command runs** (no new geometry logic), takes host-mm
   coordinates, and **routes edits into floor files** through the xref hit-test exactly like the
   commands do (Stage 13).
+- **Stair default placement** (field rule): `draw_stair` with **no corners** places the stair
+  itself — always the standard **U (dog-leg)**, its first flight **along an EXTERIOR wall**
+  (longest run first, body opening into the plan), full site validation before building, and the
+  reply says where. The model never invents stair coordinates; with no location it omits corners.
+- **Interaction & session tools**: `ask_user` renders a question with **clickable option
+  buttons** in the chat (like a form — the click arrives as the user's next message; the palette
+  also **chimes** when a turn finishes or a question/Apply decision is waiting); `create_drawing`
+  makes the work **folder + a fresh .dwg** and switches to it (never overwrites); `switch_drawing`
+  activates an open **tab** by name fragment or opens an existing .dwg path. The file/tab tools
+  are interactive-only (headless-gated) and fail closed with the open-tab list. `export_sheets`
+  publishes the plot-ready **sheet set** (see the sheet-set section below) into a new dwg and
+  opens it in a background tab — the active drawing never changes.
 - **Agentic loop** (`Ai/Executor.cs`): a palette turn streams the reply; `tool_use` blocks execute
   on the AutoCAD main thread, results return as `tool_result` blocks, and the model continues —
   multi-step — until it stops calling tools (bounded rounds; the last round is tool-less so the
@@ -575,10 +621,34 @@ and nothing is built until the user accepts:
   LLM's arithmetic. The underlay is rescaled in place to true millimetres (1 unit = 1 mm), so the
   candidate ghosts — and later the built CC objects — land exactly ON the image.
 - **Vision vectorizing** (`Ingest/ImagePlan.cs`): a strict JSON-only prompt asks for wall
-  CENTERLINES (gaps left where doors/windows interrupt), opening/column/furniture points with
-  pixel sizes and — for doors — the hinge + swing points, room labels, and every printed
-  dimension **verbatim** (the tool re-parses the string). All in raw image pixels,
+  CENTERLINES (gaps left where doors/windows interrupt), **room boxes** (every named room's
+  rectangle + its written size string verbatim, e.g. `9'-4" x 10'-6"`), opening/column/furniture
+  points with pixel sizes and — for doors — the hinge + swing points, room labels, and every
+  printed dimension **verbatim** (the tool re-parses the strings). All in raw image pixels,
   reconstruct-only-what's-visible. The reply is parsed fail-closed (prose/garbage refused).
+- **Room boxes recover the walls the trace missed** (`ImagePlan.SynthesizeWalls`): a busy
+  hand-drawn photo defeats the stroke-by-stroke wall trace, and before this pass a missed wall
+  meant the room silently vanished — the staged plan came out unlike the sketch. Now every room
+  box's edges are wall claims: they are deduped against the traced walls along each grid line
+  (only the genuinely missing runs are DRAFTED — "draw every wall mentioned, drop the ones
+  already there"), a door-sized hole beside traced wall is left open for the network's bridge,
+  and a drafted wall that tees into a door hole closes it (an opening cannot sit across a
+  T-junction; the door survives as the AI-read opening candidate). A sloppy box edge — the
+  vision hugs inside faces/text extents, hundreds of mm off — SNAPS onto the traced wall it
+  means (up to 500 mm, never more than 30% of the room's own span), two rooms' shared edge read
+  twice MERGES into one wall, and a run that merely shadows a traced wall on a parallel line is
+  suppressed — no drafted double walls, no sliver rooms fenced between them. All tolerances are
+  real millimetres at the calibrated scale, not pixel counts. Drafted runs are flagged in the
+  dry-run listing and their wall candidates are capped at 0.65 confidence — the review must
+  look at them. Room names ride along: a box with no label inside gains one, so the loop still
+  comes out named.
+- **The written room sizes win** — each parsed `A x B` size becomes a pair of PlanRectify
+  constraints between the box's (grid-snapped) edges, so the mentioned sizes drive the wall grid
+  exactly like witness-line dimensions. The sizes also feed the scale median (a room span is
+  wall-to-wall by construction, anchoring better than a dimension traced arrowhead-to-text).
+  After the solve, every written size is **verified against the staged grid**: a room the solver
+  could not bring to its written size shows a `ROOM SIZE MISMATCH: '<name>' …` note in the dry
+  run — never staged silently small.
 - **Printed dimensions drive the geometry** (`Ingest/PlanRectify.cs`): a hand-drawn plan is
   skewed and its spans wobble, so the rectifier clusters the wall endpoints into a rectilinear
   grid (squaring the skew) and then treats each printed dimension as a 1-D constraint that sets
@@ -607,9 +677,13 @@ and nothing is built until the user accepts:
 Test: `CCFROMIMAGE` → pick a plan photo → calibrate → ghosts on the image → review → build at
 real mm. Without a key/photo: `CCIMAGETEST` runs the same pipeline on a canned response —
 `Simple` (5 walls, 2 named rooms, a confirmed door + a window, a column, a bed, `dimensions: 1/1
-… match`) or `Rectify` (a skewed room the printed 6000×4000 dimensions square to a true
-rectangle). Headless: `.\eval\run-eval.ps1` → `HEADLESS EVAL: GREEN` (feet-and-inches parsing,
-median scale, dimension-driven rectify, door swing and the exterior-gap→window rule all asserted).
+… match`), `Rectify` (a skewed room the printed 6000×4000 dimensions square to a true
+rectangle) or `Rooms` (an UNDER-TRACED plan: the missing BED/KITCHEN wall is drafted from the
+room boxes, the written sizes pull the interior wall 200 mm onto the true grid, and KITCHEN —
+named only by its box — still comes out a named room). Headless: `.\eval\run-eval.ps1` →
+`HEADLESS EVAL: GREEN` (feet-and-inches parsing, written-size pairs, median scale,
+dimension-driven rectify, missed-wall drafting with the door hole kept open, door swing and the
+exterior-gap→window rule all asserted).
 
 The chat palette can also take an image directly (**+IMAGE** button or paste): the model sees
 it, and `ingest_image_plan` runs this same pipeline on the attached image from natural language
@@ -808,6 +882,43 @@ all three gates (no session / no confirm / bad option — each refuses and teach
 drawing-backed flow at x≈120000: propose builds nothing, the confirmed pick builds exactly one
 stair whose path midpoint equals the stored option point, and the session closes.
 
+## Sheet-set export — publish to print (field ask)
+
+*"Export this / prepare the sheet"* now has a deterministic answer (`SheetSet.cs`,
+`CCSHEETS` / `export_sheets`): Carson creates a **new dwg** beside the drawing —
+`<drawing>-sheets.dwg` unless named — containing the whole documentation set, and leaves the
+drawing untouched.
+
+- **Cover sheet** (`A-001`): project title, client line, and the **sheet index** table.
+- **Plan sheets** (`A-101`…): one per manifest floor (or one for a plain drawing). The plan
+  arrives by **XREF at its manifest insert** — the sheets always show the saved state of the
+  real drawing, never a diverging copy — through a **locked viewport** on a non-plottable layer,
+  zoomed to the plan extents at the largest **standard scale** that fits (1:20 … 1:1000, or a
+  fixed `scale:` override). The chosen scale is printed in the title block.
+- **Schedules sheet** (`A-601`): the same deterministic `Schedules` tallies CCSCHED draws —
+  door / window / stair, plus a **room schedule** (name, type, area m²) — rendered as tables in
+  paper space, aggregated across every floor file.
+- **Generic title block** on every sheet (A1 default, A2/A3 too, landscape): heavy frame,
+  PROJECT / CLIENT / SHEET TITLE / SCALE / DATE / DRAWN BY / CHECKED BY / SHEET NO cells. Grey
+  captions are fixed; every **value is its own editable TEXT placeholder** — pass
+  `project:`/`client:`/`drawn_by:` to the tool, or double-click the text on the sheet. Page
+  setup is pre-pointed at `DWG To PDF.pc3` with the matching ISO media, so each layout plots in
+  one click.
+- **Fail closed, never clobber**: an unsaved drawing refuses (the xref needs a .dwg on disk);
+  an empty drawing refuses ("nothing to publish"); an existing file at the target is REPLACED
+  only when it carries the engine's NOD stamp (`CARSON_SHEETSET`) — anyone else's dwg is
+  refused with the fix. The report's counts (layouts, viewports, tables, xrefs) come from
+  **re-opening the saved file**, never from intent.
+
+Test: draw a small plan (walls + a door + a window + rooms), save, `CCSHEETS` → the report
+names 3 sheets; open `<drawing>-sheets.dwg` → cover with index, the plan framed at a standard
+scale, schedules filled, every title-block value editable. In the palette: *"export this for
+print, project Villa Sharma, A3"* → `export_sheets` runs and the file opens in a background
+tab. Headless: the eval's `sheets:` cases build a 9×6 m two-room shell in a side database,
+export it, **re-open the result** and assert 3 layouts + the locked 1:20 viewport + 5 tables +
+the xref + the stamp, then prove the three refusals (foreign file, bad paper, unsaved/empty)
+teach their fixes.
+
 ## Reactive walls
 
 The **centerline polyline is the editable master** (on the `CENTERLINE` layer, carrying
@@ -856,6 +967,7 @@ carson_2/
    ├─ ComponentCommands.cs     # CCPLACE / CCPRESETIMPORT / CCLIBIMPORT / CCCOMPONENTS / swap
    ├─ RoomData.cs              # RoomRecord + CARSON_ROOMS store + polygon math
    ├─ RoomBuilder.cs           # boundary trace + draw + boundary doors + reactive refresh
+   ├─ RoomDetect.cs            # field fix — rooms from the wall-graph loops (view-independent) + CCDETECTROOMS
    ├─ RoomTaxonomy.cs          # building→room-type taxonomy + common spaces (Stage 10)
    ├─ FurnishingTemplates.cs   # per-room-type component + placement-rule recipes (Stage 10)
    ├─ RoomCommands.cs          # CCROOM / CCAREA / CCROOMTYPE / CCTEMPLATE
@@ -871,6 +983,7 @@ carson_2/
    ├─ ProjectModel.cs          # manifest (JSON + NOD mirror) + xref/side-load seams + file-aware levels (13)
    ├─ ProjectCommands.cs       # CCPROJECT / CCFLOOR / CCXCOMP / CCSYNC / CCWATCH (13)
    ├─ ProjectWatcher.cs        # auto-save floor tabs + auto-reload changed xrefs + auto-regen (13)
+   ├─ SheetSet.cs              # field ask — plot-ready sheet set (cover/plans/schedules) into a new dwg + CCSHEETS
    ├─ Ingest/                  # Stage 21 — ingestion foundation (plan-ingestion.md §1–§2)
    │  ├─ Calibration.cs        # mm-per-source-unit + NOD persistence + distance/feet-inches parsing
    │  ├─ CandidateModel.cs     # SourceShape snapshots + Candidate staging model + session
@@ -880,7 +993,7 @@ carson_2/
    │  ├─ IngestCommands.cs     # CCCALIBRATE / CCINGEST* commands + the sample feed
    │  ├─ SingleLine.cs         # Stage 22 — centerline network -> walls/rooms/openings + dim verify
    │  ├─ SingleLineCommands.cs # Stage 22 — CCTRACE / CCFROMSINGLELINE / CCTRACETEST
-   │  ├─ ImagePlan.cs          # Stage 23 — vision JSON parse + px->mm map (+dim remap) + AI point candidates
+   │  ├─ ImagePlan.cs          # Stage 23 — vision JSON parse + px->mm map (+dim remap) + room-box wall drafting + AI point candidates
    │  ├─ ImageCommands.cs      # Stage 23 — CCFROMIMAGE (underlay + median calibrate + rectify) / CCIMAGETEST
    │  ├─ PlanRectify.cs        # Stage 23 — printed dimensions reshape wobbly geometry onto a rectilinear grid
    │  ├─ DoorSwing.cs          # doors open INTO a room, hinge by the nearest wall (AI/arc hint disambiguates)

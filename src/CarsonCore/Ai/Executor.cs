@@ -5,6 +5,7 @@ using System.Linq;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Threading.Tasks;
+using Autodesk.AutoCAD.Geometry;
 
 namespace CarsonCore
 {
@@ -36,8 +37,17 @@ namespace CarsonCore
 
     internal static class Executor
     {
-        private const int MaxRounds = 8;         // model↔tools iterations per user turn
-        private const int MaxSelfTestRounds = 2; // extra rounds granted by the no-change gate
+        // Field fix — the flat 8-round cap silently killed whole-house design turns mid-plan
+        // ("thinking mode just stops without performing anything"): a from-scratch layout needs
+        // shell + partitions + doors + rooms + verification, and the cap fell in the middle with
+        // no signal to anyone. Thinking turns start with a deeper budget, every round that makes
+        // REAL progress (a successful mutating tool) earns one more up to a hard cap, and when
+        // the budget still runs out mid-work the user is TOLD so they can say "continue" —
+        // never a silent half-built plan again.
+        private const int MaxRounds = 8;          // quick-mode base: routine draw/edit turns
+        private const int MaxRoundsThinking = 14; // thinking mode: multi-step design work
+        private const int HardRoundCap = 20;      // productive turns can earn up to here
+        private const int MaxSelfTestRounds = 2;  // extra rounds granted by the no-change gate
 
         /// <summary>Run one full palette turn (possibly many model/tool rounds). Appends every
         /// assistant + tool_result message to <paramref name="history"/> (kept API-consistent even
@@ -73,10 +83,21 @@ namespace CarsonCore
 
             int selfTests = 0;
             bool checkpointed = false;   // one restore point per turn, before its first mutation
-            for (int round = 1; round <= MaxRounds; round++)
+            int budget = string.Equals(LlmClient.Mode, "thinking", StringComparison.OrdinalIgnoreCase)
+                ? MaxRoundsThinking : MaxRounds;
+            bool prevRoundHadTools = false;
+            for (int round = 1; round <= budget; round++)
             {
-                // Last round runs WITHOUT tools so the turn always ends in text for the user.
-                JsonArray? tools = round < MaxRounds ? ToolRegistry.Definitions() : null;
+                // Last round runs WITHOUT tools so the turn always ends in text for the user —
+                // and if the model was still mid-work, say so instead of stopping silently.
+                JsonArray? tools = round < budget ? ToolRegistry.Definitions() : null;
+                if (tools == null && prevRoundHadTools)
+                    onEvent(new JsonObject
+                    {
+                        ["type"] = "note",
+                        ["text"] = "tool-round budget for this turn is used up — the work may be " +
+                                   "unfinished; reply 'continue' to let it carry on from here",
+                    });
                 (JsonArray content, string stop) = await LlmClient.ChatTurnAsync(
                     history, systemPrompt, contextBlock, onEvent, tools);
                 turn.Stop = stop;
@@ -98,6 +119,7 @@ namespace CarsonCore
                     .Where(b => b["type"]?.GetValue<string>() == "tool_use").ToList();
                 if (uses.Count == 0)
                     break;
+                prevRoundHadTools = true;
 
                 bool anyMutating = uses.Any(u => ToolRegistry.IsMutating(Name(u)));
                 // Staging tools mutate (an underlay may attach) but their SUCCESS often changes
@@ -122,6 +144,7 @@ namespace CarsonCore
 
                 var results = new JsonArray();
                 bool anySucceeded = false;
+                bool mutatedThisRound = false;
                 foreach (JsonObject use in uses)
                 {
                     string name = Name(use);
@@ -146,7 +169,10 @@ namespace CarsonCore
                     if (!isErr)
                         anySucceeded = true;
                     if (!isErr && ToolRegistry.IsMutating(name))
+                    {
                         turn.Mutated = true;
+                        mutatedThisRound = true;
+                    }
                     onEvent(new JsonObject
                     {
                         ["type"] = "tool",
@@ -198,6 +224,11 @@ namespace CarsonCore
                         });
                     }
                 }
+
+                // Real progress earns another round (a from-scratch plan is many mutating steps);
+                // wandering (read-only loops, errors) does not — the base budget bounds it.
+                if (mutatedThisRound && budget < HardRoundCap)
+                    budget++;
 
                 history.Add(new JsonObject { ["role"] = "user", ["content"] = results });
             }
@@ -345,10 +376,15 @@ namespace CarsonCore
                     {
                         FloorModel m = FloorReader.Read(tr, db, t);
                         // PlainEntities included: grids/annotations land as untagged geometry —
-                        // without it a successful grid draw read as "nothing changed".
+                        // without it a successful grid draw read as "nothing changed". The geometry
+                        // fingerprint included: counts alone LIED for pure moves — edit_wall keeps
+                        // every count identical, so a successful wall move self-tested as "drawing
+                        // unchanged" and the model was told its real edit failed (the field session
+                        // then spiralled into delete/re-create churn chasing a count that could
+                        // never move).
                         sb.Append($" | {m.FileName}: w{m.Walls.Count} o{m.Openings.Count} r{m.Rooms.Count} " +
                                   $"st{m.Stairs.Count} c{m.Columns.Count} strc{m.Structs.Count} f{m.Components.Count} " +
-                                  $"p{m.PlainEntities}");
+                                  $"p{m.PlainEntities} g{GeoFingerprint(m):x}");
                     }
 
                     sb.Append(" | views=").Append(SectionStore.LoadAll(tr, db).Count);
@@ -359,6 +395,38 @@ namespace CarsonCore
             {
                 return "metrics unavailable: " + ex.Message;
             }
+        }
+
+        /// <summary>Order-independent geometric fingerprint of a floor: every wall vertex (and
+        /// width), opening centre, room corner, stair path point, column centre and component
+        /// position/rotation folded into one number on a 0.1 mm grid. Pure over FloorModel so the
+        /// self-test gate detects MOVES, not just count changes.</summary>
+        internal static long GeoFingerprint(FloorModel m)
+        {
+            long h = 0;
+            void Add(double x, double y)
+            {
+                unchecked
+                {
+                    long v = 1469598103934665603L;                      // FNV offset basis
+                    v = (v ^ (long)Math.Round(x * 10.0)) * 1099511628211L;
+                    v = (v ^ (long)Math.Round(y * 10.0)) * 1099511628211L;
+                    h += v;   // summed, so enumeration order can never flip the fingerprint
+                }
+            }
+            foreach (WallInfo w in m.Walls)
+            {
+                Add(w.Width, 1);
+                foreach (Point3d p in w.Centerline) Add(p.X, p.Y);
+            }
+            foreach (OpeningInfo o in m.Openings) { Add(o.Center.X, o.Center.Y); Add(o.Width, 2); }
+            foreach (RoomInfo r in m.Rooms)
+                foreach (Point3d p in r.Boundary) Add(p.X, p.Y);
+            foreach (StairInfo s in m.Stairs)
+                foreach (Point3d p in s.Path) Add(p.X, p.Y);
+            foreach (ColumnInfo c in m.Columns) Add(c.Center.X, c.Center.Y);
+            foreach (ComponentInfo f in m.Components) { Add(f.Position.X, f.Position.Y); Add(f.Rotation * 1000.0, 3); }
+            return h;
         }
 
         private static string Truncate(string s, int max)

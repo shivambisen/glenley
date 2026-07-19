@@ -89,10 +89,10 @@ namespace CarsonCore
                                 "\nThe underlay stays attached — fix the image/credentials and rerun.");
                 return;
             }
-            ed.WriteMessage($"\nVision read: {data.Walls.Count} wall run(s), {data.Openings.Count} " +
-                            $"opening(s), {data.Labels.Count} label(s), {data.Dims.Count} printed " +
-                            $"dimension(s), {data.Columns.Count} column(s), {data.Furniture.Count} " +
-                            "furniture symbol(s).");
+            ed.WriteMessage($"\nVision read: {data.Walls.Count} wall run(s), {data.Rooms.Count} " +
+                            $"room box(es), {data.Openings.Count} opening(s), {data.Labels.Count} " +
+                            $"label(s), {data.Dims.Count} printed dimension(s), {data.Columns.Count} " +
+                            $"column(s), {data.Furniture.Count} furniture symbol(s).");
 
             // -- MANDATORY calibration: everything must land in real-world millimetres --
             double mmPerPx = Calibrate(ed, data, basePt, s0);
@@ -119,9 +119,10 @@ namespace CarsonCore
             m.SourceDesc = $"image plan '{Path.GetFileName(path)}' ({wPx:0}x{hPx:0} px @ " +
                            $"{mmPerPx:0.###} mm/px)";
             m.Notes.InsertRange(0, rectNotes);
-            if (data.Dims.Count == 0)
-                m.Notes.Add("SCALE WARNING: no printed dimensions were read — the scale rests on " +
-                            "your calibration alone; measure a known span before building");
+            if (data.Dims.Count == 0 && !data.Rooms.Any(rm => rm.TrySize(out _, out _)))
+                m.Notes.Add("SCALE WARNING: no printed dimensions or room sizes were read — the " +
+                            "scale rests on your calibration alone; measure a known span before " +
+                            "building");
             m.Notes.AddRange(ImagePlan.CoverageNotes(data, map, m));   // image↔model completeness
             IngestSession.Current = m;
             IngestOverlay.Show(m);
@@ -180,8 +181,8 @@ namespace CarsonCore
                 // OUTER-WALL footprint arbitrates: short-traced dimension endpoints inflated the
                 // median 2x in the field, and the footprint-vs-largest-dims check catches that.
                 mmPerPx = est;
-                scaleNote = $"scale {mmPerPx:0.###} mm/px from {tot} printed dimension(s) " +
-                            $"({agree} agree within 5%); feet-and-inches parsed by the tool";
+                scaleNote = $"scale {mmPerPx:0.###} mm/px from {tot} printed dimension(s)/room " +
+                            $"size(s) ({agree} agree within 5%); feet-and-inches parsed by the tool";
                 if (ImagePlan.VerifyScale(data, est, out double fp, out string fix))
                     mmPerPx = fp;
                 if (fix != null)
@@ -215,9 +216,10 @@ namespace CarsonCore
             m.Notes.InsertRange(0, rectNotes);
             if (scaleNote != null)
                 m.Notes.Insert(0, scaleNote);
-            if (data.Dims.Count == 0)
-                m.Notes.Add("SCALE WARNING: no printed dimensions were read — the scale rests on " +
-                            "the given mm_per_px alone; measure a known span before building");
+            if (data.Dims.Count == 0 && !data.Rooms.Any(rm => rm.TrySize(out _, out _)))
+                m.Notes.Add("SCALE WARNING: no printed dimensions or room sizes were read — the " +
+                            "scale rests on the given mm_per_px alone; measure a known span " +
+                            "before building");
             m.Notes.AddRange(ImagePlan.CoverageNotes(data, map, m));   // image↔model completeness
             MainThread.Invoke(() =>
             {
@@ -259,8 +261,8 @@ namespace CarsonCore
                     ed.WriteMessage("\n" + fix);
                     return fp;
                 }
-                ed.WriteMessage($"\nUsing the median of {tot} printed dimension(s) the AI read " +
-                                $"({agree} agree within 5%): {estMm:0.###} mm/px." +
+                ed.WriteMessage($"\nUsing the median of {tot} printed dimension(s)/room size(s) " +
+                                $"the AI read ({agree} agree within 5%): {estMm:0.###} mm/px." +
                                 (fix != null ? " " + fix : ""));
                 return estMm;
             }
@@ -285,18 +287,40 @@ namespace CarsonCore
         }
 
         /// <summary>Install the dimension-driven rectifier on the pixel→world map: the printed
-        /// dimensions reshape the wobbly hand-drawn geometry onto a true-size rectilinear grid, and
-        /// because walls, rooms, openings, columns and labels all read the SAME map, they move onto
-        /// that grid together. Returns the dry-run notes describing what the printed dimensions did.</summary>
+        /// dimensions AND written room sizes reshape the wobbly hand-drawn geometry onto a
+        /// true-size rectilinear grid, and because walls, rooms, openings, columns and labels all
+        /// read the SAME map, they move onto that grid together. Also the modality's recovery
+        /// pass: wall runs the vision trace missed are drafted from the room boxes first, so a
+        /// busy sketch whose strokes defeat the trace still stages every room it names.
+        /// Returns the dry-run notes describing what was drafted and what the dimensions did.</summary>
         internal static List<string> InstallRectifier(ImagePlan.PxMap map, ImagePlan.PlanData data)
         {
+            // Pen wobble, corner undershoot and box-edge slop are REAL-WORLD distances, not pixel
+            // counts — a high-resolution photo has the same 300 mm undershoot spread over more
+            // pixels — so every tolerance here converts from mm at the calibrated scale.
+            double PxOf(double mm) => mm / Math.Max(1e-9, map.MmPerPx);
+
             // Square each near-axis stroke FIRST — clustering alone can put a wobbly wall's two
             // endpoints on different grid lines and let it build as a diagonal through the room.
             ImagePlan.SquareWalls(data, out int diagonals);
-            // Then close the junctions: hand-drawn corners/tees land a few pixels short of or
-            // past the wall they meet — an open corner never closes its room loop, an overshoot
-            // pokes a stub through it. ~15 px covers normal pen wobble at plan-photo scale.
-            ImagePlan.ExtendToMeet(data, tolPx: 15.0);
+            // Then close the junctions: hand-drawn corners/tees land short of or past the wall
+            // they meet — an open corner never closes its room loop, an overshoot pokes a stub
+            // through it. 300 mm covers normal pen wobble; a door gap is ≥500 mm, so no opening
+            // can be swallowed.
+            ImagePlan.ExtendToMeet(data, tolPx: PxOf(300.0));
+
+            // Every room the sketch names must survive: its name becomes a label (so the loop
+            // gets named and the coverage check counts it), and the wall runs its box implies
+            // but the trace missed are DRAFTED — deduped against the traced walls, door-sized
+            // holes left open for the network's bridge.
+            ImagePlan.AdoptRoomLabels(data);
+            int drafted = ImagePlan.SynthesizeWalls(data, tolPx: PxOf(200.0),
+                minOpenPx: SingleLineNetworkRule.MinGapMm / map.MmPerPx,
+                maxOpenPx: SingleLineNetworkRule.MaxGapMm / map.MmPerPx,
+                boxSnapPx: PxOf(500.0),
+                out int teesClosed);
+            if (drafted > 0)
+                ImagePlan.ExtendToMeet(data, tolPx: PxOf(300.0));   // close the new junctions too
 
             var walls = new List<(Point3d, Point3d)>();
             foreach (ImagePlan.AiWall w in data.Walls)
@@ -312,9 +336,56 @@ namespace CarsonCore
                 if (mm > 0)
                     dims.Add((map.ToWorld(d.X1, d.Y1), map.ToWorld(d.X2, d.Y2), mm));
             }
+            // The sizes WRITTEN in the rooms are wall-to-wall spans by construction now (the box
+            // edges snapped onto the wall grid above) — feed them to the solver so the mentioned
+            // sizes win over the sketch's proportions.
+            var sized = new List<(ImagePlan.AiRoom Rm, double AMm, double BMm)>();
+            foreach (ImagePlan.AiRoom rm in data.Rooms)
+            {
+                if (!rm.TrySize(out double aMm, out double bMm))
+                    continue;
+                double wPx = rm.X2 - rm.X1, hPx = rm.Y2 - rm.Y1;
+                if (wPx < 1 || hPx < 1)
+                    continue;
+                // "A x B" is usually written x-by-y; trust the box aspect when it clearly disagrees.
+                double wMm = wPx * map.MmPerPx, hMm = hPx * map.MmPerPx;
+                if (Math.Abs(aMm - wMm) + Math.Abs(bMm - hMm)
+                    > Math.Abs(bMm - wMm) + Math.Abs(aMm - hMm))
+                { double t = aMm; aMm = bMm; bMm = t; }
+                double xc = (rm.X1 + rm.X2) / 2, yc = (rm.Y1 + rm.Y2) / 2;
+                dims.Add((map.ToWorld(rm.X1, yc), map.ToWorld(rm.X2, yc), aMm));
+                dims.Add((map.ToWorld(xc, rm.Y1), map.ToWorld(xc, rm.Y2), bMm));
+                sized.Add((rm, aMm, bMm));
+            }
             PlanRectify.Result r = PlanRectify.Solve(walls, dims);
             map.RemapX = r.RemapX;
             map.RemapY = r.RemapY;
+            if (drafted > 0)
+                r.Notes.Insert(0, $"{drafted} wall run(s) the trace missed were DRAFTED from the " +
+                                  "room boxes read off the image — confirm them in review");
+            if (teesClosed > 0)
+                r.Notes.Add($"{teesClosed} hole(s) in a wall met a drafted wall junction and were " +
+                            "closed (an opening cannot sit across a T-junction) — any door there " +
+                            "survives as an AI-read opening candidate; check the openings in review");
+            if (sized.Count > 0)
+                r.Notes.Add($"{sized.Count} room size(s) written on the plan constrain the wall " +
+                            "grid (the mentioned sizes win over the sketch's proportions)");
+
+            // Verify each written size against the STAGED grid (through the remaps just
+            // installed) — a room the solver could not bring to its written size (a dropped or
+            // conflicting constraint, a mis-read box) must be flagged BY NAME in the dry run,
+            // never staged silently small (field failure: a quarter-size kitchen, no warning).
+            foreach ((ImagePlan.AiRoom rm, double aMm, double bMm) in sized)
+            {
+                double xc = (rm.X1 + rm.X2) / 2, yc = (rm.Y1 + rm.Y2) / 2;
+                double w = Math.Abs(map.ToWorld(rm.X2, yc).X - map.ToWorld(rm.X1, yc).X);
+                double h = Math.Abs(map.ToWorld(xc, rm.Y2).Y - map.ToWorld(xc, rm.Y1).Y);
+                if (Math.Abs(w - aMm) > 0.10 * aMm || Math.Abs(h - bMm) > 0.10 * bMm)
+                    r.Notes.Add($"ROOM SIZE MISMATCH: '{rm.Name}' is written {aMm:0}x{bMm:0} mm " +
+                                $"but staged {w:0}x{h:0} mm — the written size could not be " +
+                                "applied to the wall grid there; check that room's walls in " +
+                                "review before building");
+            }
             if (diagonals > 0)
                 r.Notes.Add($"{diagonals} traced wall run(s) are genuinely off-axis (steeper than " +
                             "the hand-wobble threshold) and were kept DIAGONAL — check them in review");
@@ -513,10 +584,11 @@ namespace CarsonCore
                 else if (pr.Status != PromptStatus.None)
                     return;
 
-                var pk = new PromptKeywordOptions("\nSample [Simple/Rectify] <Simple>: ")
+                var pk = new PromptKeywordOptions("\nSample [Simple/Rectify/Rooms] <Simple>: ")
                 { AllowNone = true };
                 pk.Keywords.Add("Simple");
                 pk.Keywords.Add("Rectify");
+                pk.Keywords.Add("Rooms");
                 pk.Keywords.Default = "Simple";
                 PromptResult kr = ed.GetKeywords(pk);
                 if (kr.Status == PromptStatus.OK)
@@ -524,19 +596,20 @@ namespace CarsonCore
             }
 
             bool rectify = string.Equals(which, "Rectify", StringComparison.OrdinalIgnoreCase);
-            string json = rectify ? ImageSample.SkewJson : ImageSample.Json;
-            double mmpx = rectify ? ImageSample.SkewMmPerPx : ImageSample.MmPerPx;
-            double hpx = rectify ? ImageSample.SkewHpx : ImageSample.ImageHpx;
+            bool rooms = string.Equals(which, "Rooms", StringComparison.OrdinalIgnoreCase);
+            string json = rectify ? ImageSample.SkewJson : rooms ? ImageSample.RoomsJson : ImageSample.Json;
+            double mmpx = rectify ? ImageSample.SkewMmPerPx : rooms ? ImageSample.RoomsMmPerPx : ImageSample.MmPerPx;
+            double hpx = rectify ? ImageSample.SkewHpx : rooms ? ImageSample.RoomsHpx : ImageSample.ImageHpx;
 
             ImagePlan.PlanData data = ImagePlan.Parse(json);
             var map = new ImagePlan.PxMap(basePt, mmpx, hpx);
-            List<string> notes = rectify ? InstallRectifier(map, data) : new List<string>();
+            List<string> notes = rectify || rooms ? InstallRectifier(map, data) : new List<string>();
             CandidateModel m = IngestClassifier.Classify(ImagePlan.ToShapes(data, map),
                 new Calibration { Factor = 1.0, Method = "image (canned)" },
                 new IIngestRule[] { new SingleLineNetworkRule(ExtDefaultMm, IntDefaultMm),
                                     new ImagePointsRule(data, map) });
-            m.SourceDesc = $"CCIMAGETEST {(rectify ? "SKEWED (rectified)" : "canned")} vision response " +
-                           $"@ {mmpx:0.#} mm/px, base {basePt.X:0},{basePt.Y:0}";
+            m.SourceDesc = $"CCIMAGETEST {(rectify ? "SKEWED (rectified)" : rooms ? "UNDER-TRACED (room boxes)" : "canned")} " +
+                           $"vision response @ {mmpx:0.#} mm/px, base {basePt.X:0},{basePt.Y:0}";
             m.Notes.InsertRange(0, notes);
             m.Notes.AddRange(ImagePlan.CoverageNotes(data, map, m));
             IngestSession.Current = m;

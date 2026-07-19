@@ -31,23 +31,68 @@ namespace CarsonCore
             if (pr.Status != PromptStatus.OK)
                 return;
 
-            Txn.Run((tr, db) =>
-            {
-                EraseOldSchedules(tr, db);
-                SetAnchor(tr, db, pr.Value);
-                BuildAll(tr, db, pr.Value);
-            });
-            ed.WriteMessage("\nSchedules generated. They auto-update when you add/edit/delete doors, windows or stairs.");
+            Txn.Run((tr, db) => Place(tr, db, pr.Value));
+            ed.WriteMessage("\nSchedules generated. They auto-update when you add/edit/delete doors, windows or stairs; erase the tables (or delete_objects kind:\"schedule\") to remove them for good.");
+        }
+
+        /// <summary>Place (or re-place) the schedule stack at <paramref name="anchor"/> — the one
+        /// entry point CCSCHED and tools share.</summary>
+        internal static void Place(Transaction tr, Database db, Point3d anchor)
+        {
+            EraseOldSchedules(tr, db);
+            SetAnchor(tr, db, anchor);
+            BuildAll(tr, db, anchor);
         }
 
         /// <summary>Re-tally and redraw the schedules in place. Called after model changes; no-op if
-        /// no schedule has been placed yet.</summary>
+        /// no schedule has been placed yet. Two field rules live here: (1) if the user ERASED the
+        /// tables, that was a deletion order, not a sync problem — forget the anchor so no later
+        /// heal resurrects them (CCSCHED re-places at will); (2) if the user MOVED the stack, the
+        /// topmost surviving table is the anchor now — redrawing at the stored point would snap the
+        /// schedule back under their cursor.</summary>
         public static void Refresh(Transaction tr, Database db)
         {
             if (!TryGetAnchor(tr, db, out Point3d anchor))
                 return;
+            List<Entity> existing = FindSchedules(tr, db);
+            if (existing.Count == 0)
+            {
+                ClearAnchor(tr, db);
+                return;
+            }
+            Point3d top = anchor;
+            double bestY = double.MinValue;
+            foreach (Entity ent in existing)
+            {
+                Point3d p;
+                if (ent is Table tb)
+                    p = tb.Position;
+                else
+                {
+                    try { Extents3d ex = ent.GeometricExtents; p = new Point3d(ex.MinPoint.X, ex.MaxPoint.Y, 0); }
+                    catch { continue; }
+                }
+                if (p.Y > bestY) { bestY = p.Y; top = p; }
+            }
+            if (!top.IsEqualTo(anchor))
+                SetAnchor(tr, db, top);
             EraseOldSchedules(tr, db);
-            BuildAll(tr, db, anchor);
+            BuildAll(tr, db, top);
+        }
+
+        /// <summary>Remove the schedule stack for good: erase every table AND clear the anchor, so
+        /// nothing re-creates them until the user places schedules again. Returns the table count
+        /// erased (0 = there was nothing to delete).</summary>
+        internal static int Delete(Transaction tr, Database db)
+        {
+            List<Entity> tabs = FindSchedules(tr, db);
+            foreach (Entity ent in tabs)
+            {
+                ent.UpgradeOpen();
+                ent.Erase();
+            }
+            ClearAnchor(tr, db);
+            return tabs.Count;
         }
 
         private static void BuildAll(Transaction tr, Database db, Point3d anchor)
@@ -99,12 +144,38 @@ namespace CarsonCore
             return true;
         }
 
+        /// <summary>Forget the placement: with no anchor, Refresh is a no-op — deleted schedules
+        /// STAY deleted through every later heal.</summary>
+        private static void ClearAnchor(Transaction tr, Database db)
+        {
+            var nod = (DBDictionary)tr.GetObject(db.NamedObjectsDictionaryId, OpenMode.ForRead);
+            if (!nod.Contains(AnchorDict))
+                return;
+            var dict = (DBDictionary)tr.GetObject(nod.GetAt(AnchorDict), OpenMode.ForWrite);
+            dict.Erase();
+        }
+
         // ---- door / window ----
 
         private static Point3d DrawDoorWindow(Transaction tr, Database db, Point3d at,
             List<OpeningRecord> openings, string family, string title, double h, double rowH, out int groups)
         {
-            // Tally identical (type, width) within the family.
+            List<string[]> rows = OpeningRows(openings, family, out groups);
+            BuildTable(tr, db, at, title, OpeningHeaders, rows, h, rowH);
+            return new Point3d(at.X, at.Y - (rows.Count + 2) * rowH - rowH, 0); // gap below
+        }
+
+        // ---- shared tally primitives (the SHEET SET engine renders these same schedules into a
+        // sheet file's paper space, so the tallies must stay pure over the records) ----
+
+        internal static readonly string[] OpeningHeaders = { "Mark", "Type", "Width", "Qty" };
+        internal static readonly string[] StairHeaders = { "Mark", "Risers", "R", "T", "Width", "FtF", "Qty" };
+        internal static readonly string[] RoomHeaders = { "Mark", "Name", "Type", "Area m²" };
+
+        /// <summary>Tally identical (type, width) within the family into schedule rows —
+        /// D1/W1-style marks, one row per distinct group, "(none)" placeholder when empty.</summary>
+        internal static List<string[]> OpeningRows(List<OpeningRecord> openings, string family, out int groups)
+        {
             var order = new List<string>();
             var tally = new Dictionary<string, (string type, double width, int count)>();
             foreach (OpeningRecord o in openings)
@@ -128,18 +199,46 @@ namespace CarsonCore
                 var g = tally[key];
                 rows.Add(new[] { mark + (++n), g.type, g.width.ToString("0", CultureInfo.InvariantCulture), g.count.ToString() });
             }
+            groups = order.Count;
             if (rows.Count == 0)
                 rows.Add(new[] { "—", "(none)", "", "0" });
+            return rows;
+        }
 
-            groups = order.Count;
-            BuildTable(tr, db, at, title, new[] { "Mark", "Type", "Width", "Qty" }, rows, h, rowH);
-            return new Point3d(at.X, at.Y - (rows.Count + 2) * rowH - rowH, 0); // gap below
+        /// <summary>One row per room (rooms are individuals, never grouped): mark, stored name and
+        /// type, boundary area in m². Ordered by name so the schedule reads alphabetically.</summary>
+        internal static List<string[]> RoomRows(List<RoomRecord> rooms)
+        {
+            var sorted = new List<RoomRecord>(rooms);
+            sorted.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
+            var rows = new List<string[]>();
+            int n = 0;
+            foreach (RoomRecord rm in sorted)
+                rows.Add(new[]
+                {
+                    "R" + (++n),
+                    string.IsNullOrEmpty(rm.Name) ? "(unnamed)" : rm.Name,
+                    rm.Type ?? "",
+                    (rm.Area / 1e6).ToString("0.0", CultureInfo.InvariantCulture),
+                });
+            if (rows.Count == 0)
+                rows.Add(new[] { "—", "(none)", "", "" });
+            return rows;
         }
 
         // ---- stairs ----
 
         private static Point3d DrawStairs(Transaction tr, Database db, Point3d at,
             List<StairRecord> stairRecs, double h, double rowH, out int groups)
+        {
+            List<string[]> rows = StairRows(stairRecs, out groups);
+            BuildTable(tr, db, at, "STAIR SCHEDULE", StairHeaders, rows, h, rowH);
+            return at;
+        }
+
+        /// <summary>Tally identical (risers, width, height) stairs into schedule rows with the
+        /// riser/going geometry of each group.</summary>
+        internal static List<string[]> StairRows(List<StairRecord> stairRecs, out int groups)
         {
             var order = new List<string>();
             var tally = new Dictionary<string, (int n, double r, double t, double w, double ht, int count)>();
@@ -170,19 +269,31 @@ namespace CarsonCore
                     g.count.ToString(),
                 });
             }
+            groups = order.Count;
             if (rows.Count == 0)
                 rows.Add(new[] { "—", "0", "", "", "", "", "0" });
-
-            groups = order.Count;
-            BuildTable(tr, db, at, "STAIR SCHEDULE",
-                new[] { "Mark", "Risers", "R", "T", "Width", "FtF", "Qty" }, rows, h, rowH);
-            return at;
+            return rows;
         }
 
         // ---- table ----
 
         private static void BuildTable(Transaction tr, Database db, Point3d pos, string title,
             string[] headers, List<string[]> rows, double h, double rowH)
+        {
+            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+            var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+            Table tb = BuildTableInto(tr, db, ms, pos, title, headers, rows, h, rowH, h * 7.0);
+            // Model-space schedules carry the marker so Refresh() can erase-and-redraw them.
+            WallXData.EnsureRegApp(tr, db);
+            tb.XData = WallXData.IdXData(WallXData.SchedMarker, Guid.NewGuid());
+        }
+
+        /// <summary>Render one schedule table into <paramref name="owner"/> (model space here,
+        /// a sheet layout's paper space in the SHEET SET engine — heights/widths are in the
+        /// owner block's units: model mm vs paper mm).</summary>
+        internal static Table BuildTableInto(Transaction tr, Database db, BlockTableRecord owner,
+            Point3d pos, string title, string[] headers, List<string[]> rows, double h, double rowH,
+            double colW)
         {
             int cols = headers.Length;
             int numRows = 2 + rows.Count; // title + header + data
@@ -192,7 +303,7 @@ namespace CarsonCore
             tb.SetSize(numRows, cols);
             tb.Position = pos;
             tb.SetRowHeight(rowH);
-            tb.SetColumnWidth(h * 7.0);
+            tb.SetColumnWidth(colW);
 
             tb.Cells[0, 0].TextString = title;
             tb.Cells[0, 0].TextHeight = h * 1.25;
@@ -212,25 +323,31 @@ namespace CarsonCore
 
             try { tb.GenerateLayout(); } catch { }
 
-            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
-            var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
-            ms.AppendEntity(tb);
+            owner.AppendEntity(tb);
             tr.AddNewlyCreatedDBObject(tb, true);
-            WallXData.EnsureRegApp(tr, db);
-            tb.XData = WallXData.IdXData(WallXData.SchedMarker, Guid.NewGuid());
+            return tb;
+        }
+
+        /// <summary>Every live schedule table (SCHED marker) in model space, opened ForRead.</summary>
+        private static List<Entity> FindSchedules(Transaction tr, Database db)
+        {
+            var found = new List<Entity>();
+            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+            var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+            foreach (ObjectId oid in ms)
+                if (tr.GetObject(oid, OpenMode.ForRead) is Entity ent && !ent.IsErased
+                    && WallXData.TryReadId(ent, WallXData.SchedMarker, out _))
+                    found.Add(ent);
+            return found;
         }
 
         private static void EraseOldSchedules(Transaction tr, Database db)
         {
-            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
-            var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
-            var toErase = new List<ObjectId>();
-            foreach (ObjectId oid in ms)
-                if (tr.GetObject(oid, OpenMode.ForRead) is Entity ent
-                    && WallXData.TryReadId(ent, WallXData.SchedMarker, out _))
-                    toErase.Add(oid);
-            foreach (ObjectId oid in toErase)
-                ((Entity)tr.GetObject(oid, OpenMode.ForWrite)).Erase();
+            foreach (Entity ent in FindSchedules(tr, db))
+            {
+                ent.UpgradeOpen();
+                ent.Erase();
+            }
         }
     }
 }

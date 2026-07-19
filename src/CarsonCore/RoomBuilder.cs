@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.EditorInput;
@@ -8,10 +9,12 @@ using Autodesk.AutoCAD.Geometry;
 namespace CarsonCore
 {
     /// <summary>
-    /// Detects, draws and refreshes Room objects. The boundary is traced from the wall network with
-    /// the same boundary tracer CCHATCH uses (the smallest closed loop around the seed point), the
-    /// boundary polyline is drawn on A-AREA, and the name/type/area tag goes on A-ANNO. Both are
-    /// derived/regenerated, so a wall move just re-traces and redraws.
+    /// Detects, draws and refreshes Room objects. The boundary comes from the wall network:
+    /// interactive CCROOM still uses the on-screen tracer (the smallest closed loop around the
+    /// picked point), while every non-interactive path — the AI tools and the post-heal refresh —
+    /// walks the stored centerline graph instead (RoomDetect), which needs no view and can never
+    /// pop the boundary-error dialog. The boundary polyline is drawn on A-AREA, the name/type/area
+    /// tag on A-ANNO; both are derived/regenerated, so a wall move just re-derives and redraws.
     /// </summary>
     public static class RoomBuilder
     {
@@ -19,39 +22,6 @@ namespace CarsonCore
 
         /// <summary>Door-to-boundary tolerance (an opening centre sits ~½ wall off the inner face).</summary>
         private const double DoorTol = 450.0;
-
-        /// <summary>Run <paramref name="attempt"/>; if the result fails <paramref name="ok"/>, zoom the
-        /// view to a window around <paramref name="pt"/>, retry, and RESTORE the user's view.
-        /// <see cref="Detect"/> (Editor.TraceBoundary) only sees entities visible on screen — this
-        /// covers both the first trace (create_room / hatch_area) and the post-heal re-trace in
-        /// <see cref="Refresh"/>, so a wall edit made off-screen doesn't leave the room boundary
-        /// silently stale.</summary>
-        internal static T ZoomedRetry<T>(Point3d pt, Func<T> attempt, Func<T, bool> ok)
-        {
-            T result = attempt();
-            if (ok(result))
-                return result;
-            Editor ed = Application.DocumentManager.MdiActiveDocument.Editor;
-            ViewTableRecord saved = null;
-            try
-            {
-                saved = ed.GetCurrentView();
-                var v = (ViewTableRecord)saved.Clone();
-                double aspect = saved.Width > 1e-6 && saved.Height > 1e-6 ? saved.Width / saved.Height : 1.5;
-                v.CenterPoint = new Point2d(pt.X, pt.Y);
-                v.Height = 30000.0;
-                v.Width = 30000.0 * aspect;
-                ed.SetCurrentView(v);
-                result = attempt();
-            }
-            catch { }
-            finally
-            {
-                if (saved != null)
-                    try { ed.SetCurrentView(saved); } catch { }
-            }
-            return result;
-        }
 
         /// <summary>Trace the closed loop around <paramref name="seed"/>; smallest positive area wins.
         /// Must be called OUTSIDE a transaction (mirrors CCHATCH). Returns null if nothing encloses it.</summary>
@@ -266,40 +236,114 @@ namespace CarsonCore
                 ((Entity)tr.GetObject(oid, OpenMode.ForWrite)).Erase();
         }
 
-        /// <summary>Re-trace every room from its seed and redraw boundary + tag (called after a heal,
-        /// with the reactor suspended). Tracing runs outside the transaction.</summary>
+        /// <summary>Re-derive every room's boundary from the WALL GRAPH and redraw boundary + tag
+        /// (called after a heal, with the reactor suspended). This used to re-trace each seed with
+        /// Editor.TraceBoundary — view-dependent, and every trace that failed mid-edit popped
+        /// AutoCAD's modal "Boundary Definition Error" dialog, once per room per heal (the field
+        /// user saw it "many times" while the agent drew). The centerline face walk gives the same
+        /// loop from stored data: no view, no dialog, no zoom flicker.</summary>
         public static void Refresh(Document doc)
         {
             if (doc == null)
                 return;
-            Database db = doc.Database;
+            Txn.Run((tr, d) => RefreshDb(tr, d));
+        }
 
-            List<RoomRecord> rooms = null;
-            Txn.Run((tr, _) => rooms = RoomStore.LoadAll(tr, db));
-            if (rooms == null || rooms.Count == 0)
+        /// <summary>The database-scoped refresh — usable inside an EditFloor lambda, so a wall
+        /// edited in a floor FILE re-syncs that floor's rooms too (before this, only the active
+        /// document refreshed and a routed wall edit left the floor's area lines stale).
+        ///
+        /// Matching: each room follows the loop that best CONTINUES its OLD boundary (greedy on
+        /// the overlap score, best pair first — one loop per room, one room per loop), with seed
+        /// containment only as the fallback for a room whose old boundary overlaps nothing. The
+        /// old seed-first rule failed exactly when a wall SHIFTED past a room's seed: the seed
+        /// then sat in the NEIGHBOUR's new loop (adopting the wrong shape) or inside the moved
+        /// wall itself (no loop — the room kept redrawing its STALE boundary, so the old area
+        /// lines never left; field failure). After a match the seed (and an out-of-room tag) is
+        /// re-anchored inside the new shape. A room whose loop truly vanished (walls deleted/
+        /// opened) keeps its old boundary, straightened at openings, exactly as the failed
+        /// trace used to.</summary>
+        public static void RefreshDb(Transaction tr, Database d)
+        {
+            List<RoomRecord> rooms = RoomStore.LoadAll(tr, d);
+            if (rooms.Count == 0)
                 return;
+            // Pointed threshold: a room's loop can be legitimately tiny (a 1.3 m² WC), so it
+            // must keep refreshing like any other.
+            List<List<Point3d>> loops = RoomDetect.LoopBoundaries(tr, d, RoomDetect.MinPointedLoopMm2);
 
-            // Re-trace each room from its seed (must be outside a transaction). Zoom-retry: a wall
-            // move that lands outside the current viewport otherwise makes TraceBoundary fail
-            // silently, leaving the room's OLD boundary redrawn as if nothing changed.
-            foreach (RoomRecord r in rooms)
+            // Greedy best-pair-first assignment on the succession score.
+            var pairs = new List<(int Room, int Loop, double Score)>();
+            for (int i = 0; i < rooms.Count; i++)
+                for (int k = 0; k < loops.Count; k++)
+                {
+                    double s = SuccessorScore(loops[k], rooms[i].Boundary);
+                    if (s > 0)
+                        pairs.Add((i, k, s));
+                }
+            pairs.Sort((a, b) =>
             {
-                List<Point3d> b = ZoomedRetry(r.Seed, () => Detect(doc.Editor, r.Seed),
-                    res => res != null && res.Count >= 3);
-                if (b != null && b.Count >= 3)
-                    r.Boundary = b;
+                int c = b.Score.CompareTo(a.Score);
+                if (c != 0) return c;
+                c = a.Room.CompareTo(b.Room);
+                return c != 0 ? c : a.Loop.CompareTo(b.Loop);
+            });
+            var chosen = new List<Point3d>[rooms.Count];
+            var claimed = new HashSet<int>();
+            foreach ((int i, int k, double _) in pairs)
+            {
+                if (chosen[i] != null || claimed.Contains(k))
+                    continue;
+                chosen[i] = loops[k];
+                claimed.Add(k);
+            }
+            // Fallback: a room with no boundary succession (fresh/degenerate) matches by seed.
+            for (int i = 0; i < rooms.Count; i++)
+            {
+                if (chosen[i] != null)
+                    continue;
+                int k = loops.FindIndex(x => RoomGeometry.Contains(x, rooms[i].Seed));
+                if (k >= 0 && !claimed.Contains(k)) { chosen[i] = loops[k]; claimed.Add(k); }
             }
 
-            Txn.Run((tr, d) =>
+            for (int i = 0; i < rooms.Count; i++)
             {
-                foreach (RoomRecord r in rooms)
+                RoomRecord r = rooms[i];
+                List<Point3d> b = chosen[i];
+                // A graph loop is built from centerlines — it never dents into door leaves,
+                // so only a kept-as-was boundary needs the opening straightener.
+                r.Boundary = b != null && b.Count >= 3 ? b : RectifyAtOpenings(tr, d, r.Boundary);
+                if (r.Boundary == null || r.Boundary.Count < 3)
+                    continue;   // never persist (or draw) a degenerate boundary
+                if (b != null && !RoomGeometry.Contains(r.Boundary, r.Seed))
                 {
-                    r.Boundary = RectifyAtOpenings(tr, d, r.Boundary);   // straighten door detours
-                    r.Doors = FindBoundaryDoors(tr, d, r.Boundary);
-                    RoomStore.Save(tr, d, r);
-                    Draw(tr, d, r);
+                    Point3d c = RoomGeometry.Centroid(r.Boundary);
+                    r.Seed = c;
+                    if (r.HasTag && !RoomGeometry.Contains(r.Boundary, r.TagLoc))
+                        r.TagLoc = c;
                 }
-            });
+                r.Doors = FindBoundaryDoors(tr, d, r.Boundary);
+                RoomStore.Save(tr, d, r);
+                Draw(tr, d, r);
+            }
+        }
+
+        /// <summary>How strongly a wall loop reads as the SUCCESSOR of a room's old boundary:
+        /// zero unless one contains the other's centroid (so loops from another plan in the same
+        /// drawing can never be adopted); then the overlap area of their bounding boxes ranks the
+        /// candidates, because bare containment cannot split ties between nested loops.</summary>
+        private static double SuccessorScore(List<Point3d> loop, List<Point3d> oldB)
+        {
+            if (oldB == null || oldB.Count < 3)
+                return 0;
+            if (!RoomGeometry.Contains(loop, RoomGeometry.Centroid(oldB))
+                && !RoomGeometry.Contains(oldB, RoomGeometry.Centroid(loop)))
+                return 0;
+            double w = Math.Min(loop.Max(p => p.X), oldB.Max(p => p.X))
+                       - Math.Max(loop.Min(p => p.X), oldB.Min(p => p.X));
+            double h = Math.Min(loop.Max(p => p.Y), oldB.Max(p => p.Y))
+                       - Math.Max(loop.Min(p => p.Y), oldB.Min(p => p.Y));
+            return w > 0 && h > 0 ? w * h : 0;
         }
     }
 }

@@ -69,7 +69,25 @@ namespace CarsonCore
             }
         }
 
-        internal static string ProviderName => UseSubscription ? "subscription" : "api";
+        /// <summary>GATEWAY mode (ship path): when CARSON_GATEWAY_URL (env) or
+        /// HKCU\Software\CarsonCore\GatewayUrl is set, every turn goes to the Carson Gateway
+        /// (server/) authenticated by Google Sign-In — this machine holds NO Anthropic
+        /// credentials. Unset = the direct dev connection below.</summary>
+        internal static string? GatewayUrl
+        {
+            get
+            {
+                string? url = Environment.GetEnvironmentVariable("CARSON_GATEWAY_URL");
+                if (string.IsNullOrWhiteSpace(url))
+                    url = ReadReg("GatewayUrl");
+                return string.IsNullOrWhiteSpace(url) ? null : url!.Trim().TrimEnd('/');
+            }
+        }
+
+        internal static bool UseGateway => GatewayUrl != null;
+
+        internal static string ProviderName =>
+            UseGateway ? "gateway" : UseSubscription ? "subscription" : "api";
 
         /// <summary>Persist the provider choice ("subscription" | "api") — the palette toggle.</summary>
         internal static void SetProvider(string provider)
@@ -94,6 +112,21 @@ namespace CarsonCore
         // True when the active provider has usable credentials; otherwise 'error' explains the fix.
         internal static bool CredentialsAvailable(out string error)
         {
+            if (UseGateway)
+            {
+                // Gateway mode: the only credential this machine needs is a Google session.
+                if (!GoogleAuth.Configured(out error))
+                    return false;
+                if (GoogleAuth.SignedIn)
+                {
+                    error = string.Empty;
+                    return true;
+                }
+                error = "not signed in — click SIGN IN in the palette header to sign in with " +
+                        "Google (gateway: " + GatewayUrl + ")";
+                return false;
+            }
+
             if (UseSubscription)
             {
                 try

@@ -156,6 +156,29 @@ namespace CarsonCore
 
         // ---- confirm -> act: the executor handoff ----
 
+        /// <summary>Deterministic stair footprint: the caller's width is kept, but the run DEPTH
+        /// is raised to what the solved flight actually needs — the field AI proposed 1000x3000
+        /// at H3000, the engine placed 11/16 treads, and the "successful" stair reached nowhere.
+        /// Non-stair elements pass through untouched. Returns the corrected size + a note when
+        /// the depth changed (prepend it to the brief so the model learns the real number).</summary>
+        internal static (double W, double D, string Note) StairFootprint(string element, double w, double d)
+        {
+            if (!string.Equals(element, "stair", StringComparison.OrdinalIgnoreCase))
+                return (w, d, "");
+            if (w <= 0) w = 1000;
+            StairSolution sol = StairSolver.Solve(Config.FloorToFloorHeight, 0, w, "straight");
+            if (!sol.Ok)
+                return (w, d, "");
+            // Straight-run length for every tread to land: the treads plus one going of slack
+            // (StairPath drops treads within 0.4·going of either end).
+            double need = (sol.Treads + 1) * sol.Going;
+            if (d >= need)
+                return (w, d, "");
+            return (w, need, $"NOTE: stair depth raised {d:0} -> {need:0} mm — a straight flight " +
+                             $"for H {Config.FloorToFloorHeight:0} needs {sol.Treads} treads of " +
+                             $"{sol.Going:0} mm; a shorter footprint places only part of the stair.\n");
+        }
+
         /// <summary>Place the picked option through the deterministic engine (stair/column today).
         /// Gated three ways: a session must exist, the option must be one of its numbers, and
         /// confirm must be true — the model is told to set it only after the user's explicit pick.
@@ -181,13 +204,29 @@ namespace CarsonCore
             {
                 case "stair":
                 {
-                    // The flight runs along the footprint's long axis through its centre — the
-                    // exact ghost the user approved, converted to the stair engine's walk line.
+                    // The built body must FILL the approved ghost rect exactly: the corner path
+                    // is the rect's long EDGE and the side is chosen so the walk centerline lands
+                    // on the rect's centre axis. (Running the path through the centre — the old
+                    // way — offset the body half a width past the ghost, so a wall-hugging pick
+                    // either spilled into the wall or was refused as free-standing.) No shape is
+                    // passed: the U-default belongs to draw_stair, where "the user named no
+                    // shape" is knowable; here the user confirmed THIS footprint. The engine's
+                    // site rules (wall-cross / containment / entry / free-standing) still gate it.
                     double len = Math.Max(pick.W, pick.D), width = Math.Min(pick.W, pick.D);
                     Vector3d u = pick.W >= pick.D ? Vector3d.XAxis : Vector3d.YAxis;
-                    var path = new List<Point3d> { pick.At - u * (len / 2), pick.At + u * (len / 2) };
+                    var perp = new Vector3d(-u.Y, u.X, 0);
+                    var path = new List<Point3d>
+                    {
+                        pick.At - u * (len / 2) - perp * (width / 2),
+                        pick.At + u * (len / 2) - perp * (width / 2),
+                    };
+                    List<Point3d> clPlus = StairPath.Centerline(path, width, 1);
+                    Point3d midPlus = clPlus[0] + (clPlus[clPlus.Count - 1] - clPlus[0]) * 0.5;
+                    List<Point3d> clMinus = StairPath.Centerline(path, width, -1);
+                    Point3d midMinus = clMinus[0] + (clMinus[clMinus.Count - 1] - clMinus[0]) * 0.5;
+                    int side = midPlus.DistanceTo(pick.At) <= midMinus.DistanceTo(pick.At) ? 1 : -1;
                     msg = InFloor(s.Target, (t, d) =>
-                        StairCommands.CreateStair(t, d, path, Config.FloorToFloorHeight, width, 0));
+                        StairCommands.CreateStair(t, d, path, Config.FloorToFloorHeight, width, side));
                     break;
                 }
                 case "column":

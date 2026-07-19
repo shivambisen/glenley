@@ -29,6 +29,8 @@ namespace CarsonCore
             "what the image does not show:\n" +
             "{\n" +
             "  \"walls\":      [{\"x1\":0,\"y1\":0,\"x2\":0,\"y2\":0,\"thickness_px\":0}],\n" +
+            "  \"rooms\":      [{\"x1\":0,\"y1\":0,\"x2\":0,\"y2\":0,\"name\":\"BED ROOM\"," +
+            "\"size_text\":\"9'-4\\\" x 10'-6\\\"\"}],\n" +
             "  \"openings\":   [{\"x\":0,\"y\":0,\"width_px\":0,\"kind\":\"door\"," +
             "\"hinge_x\":0,\"hinge_y\":0,\"swing_x\":0,\"swing_y\":0}],\n" +
             "  \"columns\":    [{\"x\":0,\"y\":0,\"size_px\":0}],\n" +
@@ -41,6 +43,11 @@ namespace CarsonCore
             "- walls: the CENTERLINE of every wall as straight runs (merge collinear pieces, break " +
             "at corners). Include thickness_px where the double line is legible. Leave a GAP in the " +
             "centerline where a door or window interrupts the wall.\n" +
+            "- rooms: EVERY named room/space as its axis-aligned floor rectangle x1,y1 (top-left) to " +
+            "x2,y2 (bottom-right), hugging the inside faces of its walls. Copy the room's name and, " +
+            "when a size is written in or by the room (e.g. \"9'-4\\\" x 10'-6\\\"\"), copy that size " +
+            "string VERBATIM into size_text (the tool parses it itself). List every room even when " +
+            "some of its walls are hard to trace — the rectangle is used to recover missed walls.\n" +
             "- openings: the centre of each door/window symbol and its clear width in pixels; kind " +
             "is \"door\" or \"window\". A door is drawn as a LEAF line + a quarter-circle SWING arc; a " +
             "window is a thin gap in the wall, often with a straight glazing line and a 'W' tick — " +
@@ -60,7 +67,41 @@ namespace CarsonCore
 
         // ---- parsed response ----
 
-        internal sealed class AiWall { public double X1, Y1, X2, Y2, ThickPx; }
+        internal sealed class AiWall
+        {
+            public double X1, Y1, X2, Y2, ThickPx;
+            public bool Synth;   // drafted from a room box, not traced by the vision pass
+        }
+
+        /// <summary>A named room read as its floor rectangle plus the size string written in it —
+        /// the sketch's own statement of what the room measures. The box recovers walls the trace
+        /// missed; the parsed size becomes a rectifier constraint so the mentioned sizes WIN.</summary>
+        internal sealed class AiRoom
+        {
+            public double X1, Y1, X2, Y2;
+            public string Name = "", SizeText = "";
+
+            /// <summary>The printed size parsed in code ("9'-4\" x 10'-6\"" → mm pair, wider px span
+            /// first is NOT assumed — A maps to the box's x span, B to its y span only when both
+            /// parse). False when no usable size was written.</summary>
+            public bool TrySize(out double aMm, out double bMm)
+                => TryParseSizePair(SizeText, out aMm, out bMm);
+        }
+
+        /// <summary>Parse a written room size "A x B" ("9'-4\" x 10'-6\"", "3.5m × 4m", "4000x3000")
+        /// into two millimetre lengths — deterministically, via <see cref="Calibration.TryParseDistance"/>
+        /// on each half; never the LLM's arithmetic.</summary>
+        internal static bool TryParseSizePair(string text, out double aMm, out double bMm)
+        {
+            aMm = 0; bMm = 0;
+            if (string.IsNullOrWhiteSpace(text))
+                return false;
+            string[] halves = text.Split(new[] { 'x', 'X', '×', '*' }, 2);
+            if (halves.Length != 2)
+                return false;
+            return Calibration.TryParseDistance(halves[0].Trim(), out aMm) && aMm > 0
+                   && Calibration.TryParseDistance(halves[1].Trim(), out bMm) && bMm > 0;
+        }
         internal sealed class AiOpening
         {
             public double X, Y, WidthPx;
@@ -85,6 +126,7 @@ namespace CarsonCore
         internal sealed class PlanData
         {
             public List<AiWall> Walls = new List<AiWall>();
+            public List<AiRoom> Rooms = new List<AiRoom>();
             public List<AiOpening> Openings = new List<AiOpening>();
             public List<AiColumn> Columns = new List<AiColumn>();
             public List<AiLabel> Labels = new List<AiLabel>();
@@ -169,6 +211,329 @@ namespace CarsonCore
                 if (s2 is double b && Math.Abs(b - w.Y2) > 1e-9) { w.Y2 = b; moved++; }
             }
             return moved;
+        }
+
+        /// <summary>Every room name the vision read must survive as a label: a room box with no
+        /// label inside it gains one at the box centre, so the network rule can NAME the loop and
+        /// the coverage check counts the room (sketches write each name once, and the vision pass
+        /// often reports it under rooms only).</summary>
+        internal static int AdoptRoomLabels(PlanData data)
+        {
+            int added = 0;
+            foreach (AiRoom r in data.Rooms)
+            {
+                string name = (r.Name ?? "").Trim();
+                if (name.Length < 3)
+                    continue;
+                bool have = data.Labels.Any(l => !string.IsNullOrWhiteSpace(l.Text)
+                                                 && l.X >= r.X1 && l.X <= r.X2
+                                                 && l.Y >= r.Y1 && l.Y <= r.Y2);
+                if (have)
+                    continue;
+                data.Labels.Add(new AiLabel { X = (r.X1 + r.X2) / 2, Y = (r.Y1 + r.Y2) / 2,
+                                              Text = name });
+                added++;
+            }
+            return added;
+        }
+
+        /// <summary>Draft the wall runs the vision trace MISSED from the room boxes (pixel coords,
+        /// after <see cref="SquareWalls"/>/<see cref="ExtendToMeet"/>). The field failure this
+        /// repairs: a busy hand-drawn photo defeats the wall trace, whole rooms never close, and
+        /// the staged plan comes out "completely different" from the sketch — yet the sketch
+        /// STATES every room as a name + extent (+ written size). So each box edge becomes a wall
+        /// claim, the claims are deduped against the traced walls (interval subtraction along the
+        /// shared grid line — "draw every wall mentioned, then drop the ones already there"), a
+        /// door-sized hole adjacent to traced wall is left OPEN for the network's gap-bridge, and
+        /// only the genuinely missing runs are added, flagged <see cref="AiWall.Synth"/> so review
+        /// sees them at reduced confidence. Returns how many runs were drafted.</summary>
+        internal static int SynthesizeWalls(PlanData data, double tolPx, double minOpenPx,
+                                            double maxOpenPx, double boxSnapPx, out int teesClosed)
+        {
+            int drafted = SynthAxis(data, vertical: true, tolPx, minOpenPx, maxOpenPx, boxSnapPx)
+                        + SynthAxis(data, vertical: false, tolPx, minOpenPx, maxOpenPx, boxSnapPx);
+            teesClosed = drafted > 0 ? CloseSynthTees(data, tolPx, maxOpenPx) : 0;
+            return drafted;
+        }
+
+        /// <summary>Connect every drafted wall's endpoints into the perpendicular wall they meet.
+        /// The network splits T-touches and snaps nodes, so an endpoint ON material is fine — but
+        /// an endpoint landing in a door HOLE of the perpendicular run is not: the gap-bridge
+        /// refuses ends that are junctions (both hole ends must stay plain), so the tee would
+        /// dangle and the face walk would leak the two rooms into one. The repair is to CLOSE
+        /// that hole with a drafted run — the door is not lost, it survives as the AI-read
+        /// opening candidate on the now-continuous wall. An endpoint just past the end of the
+        /// perpendicular run gets a short extension instead. Returns how many holes/extensions
+        /// were closed.</summary>
+        private static int CloseSynthTees(PlanData data, double tol, double maxOpen)
+        {
+            int closed = 0;
+            foreach (AiWall w in data.Walls.Where(x => x.Synth).ToList())
+            {
+                bool horiz = Math.Abs(w.Y2 - w.Y1) <= 1e-9 && Math.Abs(w.X2 - w.X1) > 1e-9;
+                bool vert = Math.Abs(w.X2 - w.X1) <= 1e-9 && Math.Abs(w.Y2 - w.Y1) > 1e-9;
+                if (!horiz && !vert)
+                    continue;
+                for (int end = 0; end < 2; end++)
+                {
+                    double ex = end == 0 ? w.X1 : w.X2;
+                    double ey = end == 0 ? w.Y1 : w.Y2;
+                    double lineCoord = horiz ? ex : ey;   // where the perpendicular line should be
+
+                    // The nearest perpendicular wall line within tol, then everything on it.
+                    double lineC = double.NaN, bd = tol;
+                    foreach (AiWall p in data.Walls)
+                    {
+                        if (ReferenceEquals(p, w) || !IsPerp(p, horiz))
+                            continue;
+                        double c = horiz ? p.X1 : p.Y1;
+                        double d = Math.Abs(c - lineCoord);
+                        if (d <= bd) { bd = d; lineC = c; }
+                    }
+                    if (double.IsNaN(lineC))
+                        continue;   // nothing to meet — review will show the open end
+                    var spans = new List<(double Lo, double Hi)>();
+                    foreach (AiWall p in data.Walls)
+                    {
+                        if (ReferenceEquals(p, w) || !IsPerp(p, horiz)
+                            || Math.Abs((horiz ? p.X1 : p.Y1) - lineC) > tol)
+                            continue;
+                        spans.Add(horiz ? (Math.Min(p.Y1, p.Y2), Math.Max(p.Y1, p.Y2))
+                                        : (Math.Min(p.X1, p.X2), Math.Max(p.X1, p.X2)));
+                    }
+                    spans = UnionSpans(spans);
+
+                    // Straighten the endpoint onto the line (moves it along the wall's own axis).
+                    if (horiz) { if (end == 0) w.X1 = lineC; else w.X2 = lineC; }
+                    else { if (end == 0) w.Y1 = lineC; else w.Y2 = lineC; }
+
+                    double along = horiz ? ey : ex;
+                    if (spans.Any(s => along >= s.Lo - 1e-6 && along <= s.Hi + 1e-6))
+                        continue;   // lands ON material — the network's T-split connects it
+                    double belowHi = double.NaN, aboveLo = double.NaN;
+                    foreach ((double lo, double hi) in spans)
+                    {
+                        if (hi <= along && (double.IsNaN(belowHi) || hi > belowHi)) belowHi = hi;
+                        if (lo >= along && (double.IsNaN(aboveLo) || lo < aboveLo)) aboveLo = lo;
+                    }
+                    double fillLo = double.NaN, fillHi = double.NaN;
+                    if (!double.IsNaN(belowHi) && !double.IsNaN(aboveLo))
+                    { fillLo = belowHi; fillHi = aboveLo; }              // a hole — close it whole
+                    else if (!double.IsNaN(belowHi) && along - belowHi <= maxOpen)
+                    { fillLo = belowHi; fillHi = along; }                // just past the run's end
+                    else if (!double.IsNaN(aboveLo) && aboveLo - along <= maxOpen)
+                    { fillLo = along; fillHi = aboveLo; }
+                    if (double.IsNaN(fillLo) || fillHi - fillLo < 1e-6)
+                        continue;
+                    data.Walls.Add(horiz
+                        ? new AiWall { X1 = lineC, Y1 = fillLo, X2 = lineC, Y2 = fillHi, Synth = true }
+                        : new AiWall { X1 = fillLo, Y1 = lineC, X2 = fillHi, Y2 = lineC, Synth = true });
+                    closed++;
+                }
+            }
+            return closed;
+        }
+
+        /// <summary>Is <paramref name="p"/> axis-parallel and PERPENDICULAR to a wall whose own
+        /// orientation is <paramref name="horiz"/>?</summary>
+        private static bool IsPerp(AiWall p, bool horiz)
+        {
+            bool pv = Math.Abs(p.X2 - p.X1) <= 1e-9 && Math.Abs(p.Y2 - p.Y1) > 1e-9;
+            bool ph = Math.Abs(p.Y2 - p.Y1) <= 1e-9 && Math.Abs(p.X2 - p.X1) > 1e-9;
+            return horiz ? pv : ph;
+        }
+
+        /// <summary>One wall claim on a grid line: a traced run or a room-box edge (Room set;
+        /// FirstEdge = the box's low-coordinate edge, for writing the snapped line back;
+        /// Snapped = the edge landed on a traced wall line and must not move again).</summary>
+        private sealed class LineClaim
+        {
+            public double C, Lo, Hi;
+            public bool Traced;
+            public AiRoom Room;
+            public bool FirstEdge;
+            public bool Snapped;
+        }
+
+        private static int SynthAxis(PlanData data, bool vertical, double tol, double minOpen,
+                                     double maxOpen, double boxSnap)
+        {
+            var claims = new List<LineClaim>();
+            foreach (AiWall w in data.Walls)
+            {
+                double dx = Math.Abs(w.X2 - w.X1), dy = Math.Abs(w.Y2 - w.Y1);
+                if (vertical && dx <= 1e-9 && dy > 1e-9)
+                    claims.Add(new LineClaim { C = w.X1, Lo = Math.Min(w.Y1, w.Y2),
+                                               Hi = Math.Max(w.Y1, w.Y2), Traced = true });
+                else if (!vertical && dy <= 1e-9 && dx > 1e-9)
+                    claims.Add(new LineClaim { C = w.Y1, Lo = Math.Min(w.X1, w.X2),
+                                               Hi = Math.Max(w.X1, w.X2), Traced = true });
+            }
+            foreach (AiRoom r in data.Rooms)
+            {
+                if (r.X2 - r.X1 < 2 * tol || r.Y2 - r.Y1 < 2 * tol)
+                    continue;   // a degenerate box is a bad read, not a room
+                if (vertical)
+                {
+                    claims.Add(new LineClaim { C = r.X1, Lo = r.Y1, Hi = r.Y2, Room = r, FirstEdge = true });
+                    claims.Add(new LineClaim { C = r.X2, Lo = r.Y1, Hi = r.Y2, Room = r });
+                }
+                else
+                {
+                    claims.Add(new LineClaim { C = r.Y1, Lo = r.X1, Hi = r.X2, Room = r, FirstEdge = true });
+                    claims.Add(new LineClaim { C = r.Y2, Lo = r.X1, Hi = r.X2, Room = r });
+                }
+            }
+            if (claims.Count == 0)
+                return 0;
+
+            // A box hugs the room's INSIDE faces (or the label's text extents), so its edge sits
+            // HUNDREDS of mm off the wall line the trace found — snap box edges onto the nearest
+            // traced line BEFORE clustering, or the same wall splits into two parallel lines and
+            // fences a sliver room the sketch never had (field failure: a 1.2 m² "kitchen"). The
+            // snap reach is boxSnap (≈500 mm real), but never more than 30% of the room's own
+            // span on this axis, so a genuinely narrow room cannot be collapsed by the snap.
+            double CapOf(LineClaim c) => Math.Min(boxSnap,
+                0.3 * (vertical ? c.Room.X2 - c.Room.X1 : c.Room.Y2 - c.Room.Y1));
+
+            List<LineClaim> tracedAll = claims.Where(c => c.Traced).ToList();
+            foreach (LineClaim bc in claims.Where(c => c.Room != null))
+            {
+                double best = double.NaN, bd = CapOf(bc);
+                foreach (LineClaim t in tracedAll)
+                {
+                    double d = Math.Abs(t.C - bc.C);
+                    if (d <= bd) { bd = d; best = t.C; }
+                }
+                if (!double.IsNaN(best)) { bc.C = best; bc.Snapped = true; }
+            }
+
+            // Merge near-coincident BOX edges: two rooms' SHARED wall is often read twice, a few
+            // hundred mm apart — drafting both walls builds the overlapping double wall the field
+            // user saw. A group containing a traced-snapped edge collapses onto that wall line;
+            // a free group collapses onto its mean.
+            List<LineClaim> boxes = claims.Where(c => c.Room != null).OrderBy(c => c.C).ToList();
+            int gi = 0;
+            while (gi < boxes.Count)
+            {
+                int gj = gi + 1;
+                while (gj < boxes.Count
+                       && boxes[gj].C - boxes[gj - 1].C
+                          <= Math.Min(CapOf(boxes[gj]), CapOf(boxes[gj - 1])))
+                    gj++;
+                List<LineClaim> grp = boxes.GetRange(gi, gj - gi);
+                gi = gj;
+                if (grp.Count < 2)
+                    continue;
+                LineClaim anchor = grp.FirstOrDefault(c => c.Snapped);
+                double target = anchor != null ? anchor.C : grp.Average(c => c.C);
+                foreach (LineClaim c in grp.Where(c => !c.Snapped))
+                    c.C = target;
+            }
+
+            claims.Sort((a, b) => a.C.CompareTo(b.C));
+            int drafted = 0;
+            int i = 0;
+            while (i < claims.Count)
+            {
+                int j = i + 1;
+                while (j < claims.Count && claims[j].C - claims[j - 1].C <= tol)
+                    j++;
+                List<LineClaim> line = claims.GetRange(i, j - i);
+                i = j;
+
+                List<LineClaim> traced = line.Where(c => c.Traced).ToList();
+                double rep = traced.Count > 0 ? traced.Average(c => c.C) : line.Average(c => c.C);
+                foreach (LineClaim bc in line.Where(c => c.Room != null))
+                {
+                    // The box rides the wall grid from here on — the rectifier's room-size
+                    // constraints need edges that ARE grid lines.
+                    if (vertical) { if (bc.FirstEdge) bc.Room.X1 = rep; else bc.Room.X2 = rep; }
+                    else { if (bc.FirstEdge) bc.Room.Y1 = rep; else bc.Room.Y2 = rep; }
+                }
+
+                List<(double Lo, double Hi)> boxIv =
+                    UnionSpans(line.Where(c => c.Room != null).Select(c => (c.Lo, c.Hi)));
+                if (boxIv.Count == 0)
+                    continue;
+                List<(double Lo, double Hi)> cover = UnionSpans(traced.Select(c => (c.Lo, c.Hi)));
+                foreach ((double lo, double hi) in SubtractSpans(boxIv, cover))
+                {
+                    double len = hi - lo;
+                    if (len < tol / 2)
+                        continue;   // junction noise where box meets trace
+                    bool besideTrace = cover.Any(cv => Math.Abs(cv.Hi - lo) <= tol)
+                                       || cover.Any(cv => Math.Abs(cv.Lo - hi) <= tol);
+                    if (besideTrace && len >= minOpen && len <= maxOpen)
+                        continue;   // a door/window hole in a traced wall — the network bridges it
+                    // A run that SHADOWS a traced wall on a parallel line just beyond the snap
+                    // reach is still that wall (no real room is that narrow) — drafting it would
+                    // fence a sliver room between the pair. Suppress it; if a room really never
+                    // closes here, the coverage note names it.
+                    double dup = boxSnap * 1.2;
+                    bool shadowed = tracedAll.Any(t =>
+                    {
+                        double d = Math.Abs(t.C - rep);
+                        if (d <= tol || d > dup)
+                            return false;
+                        return Math.Min(hi, t.Hi) - Math.Max(lo, t.Lo) >= 0.6 * len;
+                    });
+                    if (shadowed)
+                        continue;
+                    if (vertical)
+                        data.Walls.Add(new AiWall { X1 = rep, Y1 = lo, X2 = rep, Y2 = hi, Synth = true });
+                    else
+                        data.Walls.Add(new AiWall { X1 = lo, Y1 = rep, X2 = hi, Y2 = rep, Synth = true });
+                    drafted++;
+                }
+            }
+            return drafted;
+        }
+
+        /// <summary>Merge overlapping 1-D spans (sorted result).</summary>
+        private static List<(double Lo, double Hi)> UnionSpans(IEnumerable<(double Lo, double Hi)> spans)
+        {
+            List<(double Lo, double Hi)> s = spans.Where(v => v.Hi > v.Lo).OrderBy(v => v.Lo).ToList();
+            var merged = new List<(double Lo, double Hi)>();
+            foreach ((double Lo, double Hi) v in s)
+            {
+                if (merged.Count > 0 && v.Lo <= merged[merged.Count - 1].Hi)
+                {
+                    (double lo, double hi) = merged[merged.Count - 1];
+                    if (v.Hi > hi)
+                        merged[merged.Count - 1] = (lo, v.Hi);
+                }
+                else
+                {
+                    merged.Add(v);
+                }
+            }
+            return merged;
+        }
+
+        /// <summary>The parts of <paramref name="spans"/> not covered by <paramref name="cover"/>
+        /// (both sorted, non-overlapping — i.e. <see cref="UnionSpans"/> output).</summary>
+        private static List<(double Lo, double Hi)> SubtractSpans(
+            List<(double Lo, double Hi)> spans, List<(double Lo, double Hi)> cover)
+        {
+            var gaps = new List<(double Lo, double Hi)>();
+            foreach ((double Lo, double Hi) s in spans)
+            {
+                double at = s.Lo;
+                foreach ((double Lo, double Hi) c in cover)
+                {
+                    if (c.Hi <= at || c.Lo >= s.Hi)
+                        continue;
+                    if (c.Lo > at)
+                        gaps.Add((at, c.Lo));
+                    at = Math.Max(at, c.Hi);
+                    if (at >= s.Hi)
+                        break;
+                }
+                if (at < s.Hi)
+                    gaps.Add((at, s.Hi));
+            }
+            return gaps;
         }
 
         /// <summary>Cross-check the dimension-derived scale against the traced OUTER-WALL
@@ -318,6 +683,15 @@ namespace CarsonCore
                 d.Walls.Add(new AiWall { X1 = Num(o, "x1"), Y1 = Num(o, "y1"),
                                          X2 = Num(o, "x2"), Y2 = Num(o, "y2"),
                                          ThickPx = Num(o, "thickness_px") });
+            foreach (JsonObject o in Arr(root, "rooms"))
+            {
+                var rm = new AiRoom { X1 = Num(o, "x1"), Y1 = Num(o, "y1"),
+                                      X2 = Num(o, "x2"), Y2 = Num(o, "y2"),
+                                      Name = Str(o, "name", ""), SizeText = Str(o, "size_text", "") };
+                if (rm.X2 < rm.X1) { double t = rm.X1; rm.X1 = rm.X2; rm.X2 = t; }
+                if (rm.Y2 < rm.Y1) { double t = rm.Y1; rm.Y1 = rm.Y2; rm.Y2 = t; }
+                d.Rooms.Add(rm);
+            }
             foreach (JsonObject o in Arr(root, "openings"))
             {
                 var op = new AiOpening { X = Num(o, "x"), Y = Num(o, "y"),
@@ -341,9 +715,9 @@ namespace CarsonCore
                 d.Furniture.Add(new AiFurniture { X = Num(o, "x"), Y = Num(o, "y"),
                                                   Role = Str(o, "role", "") });
 
-            if (d.Walls.Count == 0 && d.Labels.Count == 0 && d.Dims.Count == 0)
+            if (d.Walls.Count == 0 && d.Rooms.Count == 0 && d.Labels.Count == 0 && d.Dims.Count == 0)
                 throw new InvalidOperationException(
-                    "the vision model found no plan in the image (no walls, labels or dimensions)");
+                    "the vision model found no plan in the image (no walls, rooms, labels or dimensions)");
             return d;
         }
 
@@ -397,11 +771,13 @@ namespace CarsonCore
             }
         }
 
-        /// <summary>Robust scale (mm per pixel) from EVERY printed dimension: the median of each
-        /// dimension's real-mm ÷ pixel-span. The median shrugs off one mislabelled or mis-traced
-        /// dimension (the old "use the single longest" rule let one bad label poison the whole
-        /// drawing). Returns false when nothing usable was read. <paramref name="agreeing"/>/<paramref
-        /// name="total"/> report how many dimensions fell within 5% of the chosen scale.</summary>
+        /// <summary>Robust scale (mm per pixel) from EVERY printed dimension AND every written room
+        /// size against its box span: the median of all the real-mm ÷ pixel-span ratios. The median
+        /// shrugs off one mislabelled or mis-traced dimension (the old "use the single longest" rule
+        /// let one bad label poison the whole drawing), and the room-size ratios anchor better than
+        /// dimension traces (a box span is wall-to-wall by construction; a dim trace often runs
+        /// arrowhead-to-text). Returns false when nothing usable was read. <paramref
+        /// name="agreeing"/>/<paramref name="total"/> report how many fell within 5% of the median.</summary>
         internal static bool EstimateScale(PlanData d, out double mmPerPx, out int agreeing, out int total)
         {
             mmPerPx = 0; agreeing = 0; total = 0;
@@ -413,6 +789,19 @@ namespace CarsonCore
                                         + (dim.Y2 - dim.Y1) * (dim.Y2 - dim.Y1));
                 if (mm > 0 && span >= 1)
                     ratios.Add(mm / span);
+            }
+            foreach (AiRoom rm in d.Rooms)
+            {
+                if (!rm.TrySize(out double aMm, out double bMm))
+                    continue;
+                double wPx = rm.X2 - rm.X1, hPx = rm.Y2 - rm.Y1;
+                // "A x B" is usually written x-by-y; trust the box aspect when it clearly disagrees.
+                if ((aMm >= bMm) != (wPx >= hPx))
+                { double t = aMm; aMm = bMm; bMm = t; }
+                if (wPx >= 10)
+                    ratios.Add(aMm / wPx);
+                if (hPx >= 10)
+                    ratios.Add(bMm / hPx);
             }
             if (ratios.Count == 0)
                 return false;
@@ -438,7 +827,10 @@ namespace CarsonCore
                     continue;
                 shapes.Add(new SourceShape
                 {
-                    Id = $"aiw{++n}", Kind = "line", Layer = "AI-WALL",
+                    // Synth runs keep a distinct id prefix so the point rule can find the wall
+                    // candidates that contain them and mark them for review.
+                    Id = w.Synth ? $"aiws{++n}" : $"aiw{++n}",
+                    Kind = "line", Layer = "AI-WALL",
                     Pts = { a, b },
                     Anchor = new Point3d((a.X + b.X) / 2, (a.Y + b.Y) / 2, 0),
                 });
@@ -510,6 +902,17 @@ namespace CarsonCore
                     if (!best.Note.Contains("thickness read off the image"))
                         best.Note += $" · thickness read off the image ({mm:0} mm)";
                 }
+            }
+
+            // Walls that include a run DRAFTED from a room box were never traced in the image —
+            // they must not ride the network's traced-centerline confidence into the build.
+            foreach (Candidate c in ctx.Model.Items.Where(c => c.Kind == CandidateKind.Wall
+                         && c.SourceIds.Any(id => id.StartsWith("aiws", StringComparison.Ordinal))))
+            {
+                c.Confidence = Math.Min(c.Confidence, 0.65);
+                if (!c.Note.Contains("drafted from the room box"))
+                    c.Note += " · includes run(s) drafted from the room box the vision read, not " +
+                              "traced — confirm in review";
             }
 
             foreach (ImagePlan.AiOpening o in data.Openings)
@@ -643,6 +1046,44 @@ namespace CarsonCore
             "    {\"x1\":10,\"y1\":395,\"x2\":590,\"y2\":395,\"text\":\"6000\",\"value_mm\":5750},\n" +
             "    {\"x1\":5,\"y1\":390,\"x2\":5,\"y2\":15,\"text\":\"4000\",\"value_mm\":3700}\n" +
             "  ]\n" +
+            "}";
+
+        // ---- an UNDER-TRACED plan whose room boxes must recover the missing wall ----
+
+        internal const double RoomsMmPerPx = 10.0;
+        internal const double RoomsHpx = 800.0;
+
+        /// <summary>The field failure in miniature (a busy sketch defeats the wall trace): the
+        /// vision pass traced the shell and one interior wall (with a 900 mm door hole) but MISSED
+        /// the wall between BED ROOM and KITCHEN — yet it read all three room boxes with their
+        /// written sizes. The synthesizer must draft exactly the missing run (never re-draw the
+        /// walls that exist, never fill the door hole), the written sizes must pull the interior
+        /// wall from its sloppily-traced x=520 onto the true 4000 mm grid line, and KITCHEN —
+        /// named only by its room box — must still come out a named room.</summary>
+        internal const string RoomsJson = "{\n" +
+            "  \"walls\": [\n" +
+            "    {\"x1\":100,\"y1\":100,\"x2\":900,\"y2\":100},\n" +
+            "    {\"x1\":900,\"y1\":100,\"x2\":900,\"y2\":700},\n" +
+            "    {\"x1\":900,\"y1\":700,\"x2\":100,\"y2\":700},\n" +
+            "    {\"x1\":100,\"y1\":700,\"x2\":100,\"y2\":100},\n" +
+            "    {\"x1\":520,\"y1\":100,\"x2\":520,\"y2\":380},\n" +
+            "    {\"x1\":520,\"y1\":470,\"x2\":520,\"y2\":700}\n" +
+            "  ],\n" +
+            "  \"rooms\": [\n" +
+            "    {\"x1\":100,\"y1\":100,\"x2\":520,\"y2\":700,\"name\":\"LIVING\"," +
+            "\"size_text\":\"4000 x 6000\"},\n" +
+            "    {\"x1\":520,\"y1\":100,\"x2\":900,\"y2\":400,\"name\":\"BED ROOM\"," +
+            "\"size_text\":\"4000 x 3000\"},\n" +
+            "    {\"x1\":520,\"y1\":400,\"x2\":900,\"y2\":700,\"name\":\"KITCHEN\"," +
+            "\"size_text\":\"4000 x 3000\"}\n" +
+            "  ],\n" +
+            "  \"openings\": [{\"x\":520,\"y\":425,\"width_px\":90,\"kind\":\"door\"}],\n" +
+            "  \"labels\": [\n" +
+            "    {\"x\":300,\"y\":400,\"text\":\"LIVING\"},\n" +
+            "    {\"x\":700,\"y\":250,\"text\":\"BED ROOM\"}\n" +
+            "  ],\n" +
+            "  \"dimensions\": [{\"x1\":100,\"y1\":700,\"x2\":900,\"y2\":700,\"text\":\"8000\"," +
+            "\"value_mm\":8000}]\n" +
             "}";
     }
 }

@@ -54,6 +54,9 @@ Working rules:
   require inventing coordinates. ASSUME — stating the assumption — when exactly one candidate
   matches, when a plural covers all matches, or when the user supplied explicit
   coordinates/handles. NEVER fabricate geometry and NEVER pick a target by guesswork.
+  When you ASK and the answers are enumerable (which room, which of the matched candidates,
+  yes/no, a size choice), call ask_user — the question renders with CLICKABLE option buttons;
+  ask in prose only for open-ended input. One ask_user call per turn, then end the turn.
 - The 'Drawing state after this step' / SELF-TEST lines are your verification — report from them.
 - Moving, extending, shortening or reshaping an EXISTING wall is edit_wall (at=[[x,y]] a point on
   its current centerline, points=[[x,y],...] its new centerline) — NOT the LISP-editorial path.
@@ -90,7 +93,26 @@ Working rules:
   rooms; reject wrong low-confidence openings); show the user the final set; and only after
   their explicit go-ahead call ingest_build confirm=true. The user can also review
   interactively with CCINGESTREVIEW / CCINGESTBUILD.
-- HATCHING: hatch_area with a point inside a ROOM fills the room's stored boundary (any floor,
+- DESIGNING A PLAN FROM SCRATCH ('draw/design a house / 2BHK / office…') — work in THIS order,
+  verifying between steps with read_drawing (it lists the walls' real coordinates even in a
+  plain drawing — never read .lsp regions just to see geometry):
+  (0) PLAN THE FILE/FLOOR STRUCTURE first: for a multi-storey building (or when the user names
+      floors) call setup_project with the floor count/names — it creates the host manifest,
+      levels and one DWG per floor, xref'd side by side; then design FLOOR BY FLOOR over each
+      xref spot (the tools route geometry into the right file). Unsaved drawing -> setup_project
+      says so: ask the user to save, or (single-floor sketch) draw directly in the host;
+  (1) the exterior shell as ONE closed draw_wall loop sized to the requested footprint;
+  (2) internal walls that leave a real CIRCULATION SPINE — a hall/corridor at least 1000 wide
+      connecting the entrance side to every room group; never a layout where rooms are only
+      reachable through other rooms (toilets attach to the corridor or their own bedroom);
+  (3) add_door: the main entrance (900+) plus a door for EVERY room off its corridor/hall;
+  (4) detect_rooms — it turns the enclosed wall loops into real room records (corridor-shaped
+      loops are typed corridor); rooms are what all later analysis and furnishing read;
+  (5) analyze_circulation and FIX what it flags (unreachable rooms, under-width corridors)
+      before reporting; (6) only then stairs, furnishing, tags and dimensions. A stair is a
+      folded U by default (just give draw_stair the entry point + first-flight direction) and
+      belongs inside the plan with one long side on an EXTERIOR wall — the engine refuses a
+      free-standing or wall-crossing stair, so plan its spot from read_drawing coordinates.
   any zoom) and takes an optional color (e.g. yellow); for a non-room region pass explicit
   corners. 'Hatch all rooms' = one hatch_area call per room centre.
 - furnish_room REPLACES a furnished room's furniture in place — an unchanged entity count after
@@ -170,6 +192,11 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
                     "CarsonCore", "WebView2");
                 CoreWebView2Environment env = await CoreWebView2Environment.CreateAsync(null, userDataFolder);
                 await view.EnsureCoreWebView2Async(env);
+                // FIELD UX — the palette is a fixed-scale UI: user zoom (Ctrl+wheel/pinch) only
+                // ever mangled the layout, so it is disabled, and the default scale is 80% (the
+                // chat reads better beside a drawing than full-size browser text).
+                view.CoreWebView2.Settings.IsZoomControlEnabled = false;
+                view.ZoomFactor = 0.8;
                 view.CoreWebView2.WebMessageReceived += (_, args) => HandleWebMessage(args.WebMessageAsJson);
                 view.CoreWebView2.NavigateToString(LoadHtml());
             }
@@ -248,6 +275,14 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
                     case "restore":
                         RestoreCheckpoint();
                         break;
+                    case "login":
+                        StartGoogleSignIn();
+                        break;
+                    case "logout":
+                        GoogleAuth.SignOut();
+                        Push(new JsonObject { ["type"] = "note", ["text"] = "Signed out of the Carson gateway." });
+                        PushStatus();
+                        break;
                     case "pickpt":
                     case "pickrect":
                     case "picksel":
@@ -257,12 +292,59 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
                             type == "pickpt" ? "CCPICKPT " : type == "pickrect" ? "CCPICKRECT " : "CCPICKSEL ",
                             true, false, false);
                         break;
+                    case "command":
+                        RunToolboxCommand(msg?["name"]?.GetValue<string>() ?? string.Empty);
+                        break;
                 }
             }
             catch (Exception ex)
             {
                 Push(new JsonObject { ["type"] = "error", ["error"] = ex.Message });
             }
+        }
+
+        /// <summary>The manual-toolbox commands the page's left rail may launch. A fixed
+        /// allowlist — the page can only run vetted interactive CC commands, never an arbitrary
+        /// string (fail closed, same posture as the tool registry).</summary>
+        private static readonly System.Collections.Generic.HashSet<string> ToolboxCommands =
+            new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "CCWALL", "CCDOOR", "CCWINDOW", "CCCOL", "CCSTAIR", "CCGRID",
+                "CCSECTION", "CCELEVATION", "CCSECTIONUPDATE",
+                "CCDETECTROOMS", "CCROOM", "CCFURNISH", "CCHATCH",
+                "CCDIM", "CCTAG", "CCSCHED",
+                "CCWALLHEAL", "CCCHECKPOINT", "CCRESTORE",
+            };
+
+        /// <summary>Launch a toolbox command from the palette's left rail. Same pattern as the
+        /// pick buttons: prompts need a real command context, so the name is queued on the active
+        /// document (activate = true hands focus to the editor for the picks; echo = true so the
+        /// user sees which command started). Refused while an AI turn is running — a manual edit
+        /// interleaved with the executor's steps would invalidate its verification reads.</summary>
+        private static void RunToolboxCommand(string name)
+        {
+            name = (name ?? string.Empty).Trim();
+            if (!ToolboxCommands.Contains(name))
+            {
+                Push(new JsonObject { ["type"] = "error", ["error"] = "unknown toolbox command: " + name });
+                return;
+            }
+            if (busy)
+            {
+                Push(new JsonObject
+                {
+                    ["type"] = "error",
+                    ["error"] = "Carson is mid-turn — wait for it to finish before drafting manually",
+                });
+                return;
+            }
+            Document? doc = AcadApp.DocumentManager.MdiActiveDocument;
+            if (doc == null)
+            {
+                Push(new JsonObject { ["type"] = "error", ["error"] = "no drawing is open" });
+                return;
+            }
+            doc.SendStringToExecute(name + " ", true, false, true);
         }
 
         /// <summary>The image most recently attached in chat, saved to a temp file so tools
@@ -647,9 +729,74 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
                 ["model"] = LlmClient.Model,
                 ["mode"] = LlmClient.Mode,
                 ["brain"] = ArchitectBrain.Enabled,
+                ["gateway"] = LlmAuth.UseGateway,
+                ["account"] = LlmAuth.UseGateway && GoogleAuth.SignedIn ? GoogleAuth.Email : string.Empty,
                 ["credentials_ok"] = ok,
                 ["credentials_error"] = ok ? string.Empty : err,
             });
+        }
+
+        /// <summary>Gateway mode sign-in (the palette's account chip): opens the system browser
+        /// on Google's consent page and completes on a loopback redirect — all off the UI thread;
+        /// the outcome lands in the chat as a note and the account chip updates via status.</summary>
+        private static void StartGoogleSignIn()
+        {
+            if (!GoogleAuth.Configured(out string cfgErr))
+            {
+                Push(new JsonObject { ["type"] = "error", ["error"] = cfgErr });
+                return;
+            }
+            Push(new JsonObject
+            {
+                ["type"] = "note",
+                ["text"] = "Opening the browser to sign in with Google — finish the consent page there.",
+            });
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    string email = await GoogleAuth.SignInAsync();
+                    Push(new JsonObject { ["type"] = "note", ["text"] = "Signed in as " + email + "." });
+                }
+                catch (Exception ex)
+                {
+                    Push(new JsonObject { ["type"] = "error", ["error"] = "Google sign-in failed: " + ex.Message });
+                }
+                PushStatus();
+            });
+        }
+
+        /// <summary>The ask_user tool's UI half: the question renders in the chat with clickable
+        /// option buttons (a click sends that option as the user's next message). Also plays the
+        /// attention chime — the user asked to HEAR when Carson needs them.</summary>
+        internal static void ShowAskOptions(string question,
+            System.Collections.Generic.IEnumerable<string> options)
+        {
+            var arr = new JsonArray();
+            foreach (string o in options)
+                arr.Add(o);
+            askedThisTurn = true;
+            Push(new JsonObject { ["type"] = "ask", ["question"] = question, ["options"] = arr });
+            Chime(question: true);
+        }
+
+        // FIELD UX — audible signals: the user works in the drawing, not staring at the palette,
+        // so a finished turn chimes once and a question/pending-decision chimes differently.
+        // A turn that ASKED already chimed; its 'done' stays silent (no double chime).
+        private static bool askedThisTurn;
+
+        private static void Chime(bool question)
+        {
+            if (CarsonApp.Headless)
+                return;
+            try
+            {
+                if (question)
+                    System.Media.SystemSounds.Exclamation.Play();
+                else
+                    System.Media.SystemSounds.Asterisk.Play();
+            }
+            catch { /* no audio device — never break the turn over a sound */ }
         }
 
         /// <summary>Push an event into the page. Safe from any thread — marshals to the UI
@@ -659,6 +806,17 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
             WebView2? view = webView;
             if (view == null)
                 return;
+            string type = evt["type"]?.GetValue<string>() ?? "";
+            if (type == "done")
+            {
+                if (!askedThisTurn)
+                    Chime(question: false);
+                askedThisTurn = false;
+            }
+            else if (type == "plan")
+            {
+                Chime(question: true);   // a pending Apply/Reject needs the user's eyes too
+            }
             string js = "window.onBridge(" + evt.ToJsonString() + ")";
             try
             {

@@ -153,6 +153,15 @@ namespace CarsonCore
 
         public static void Save(Transaction tr, Database db, RoomRecord r)
         {
+            // FAIL CLOSED: a room without a real polygon is invisible to every reader
+            // (FloorReader skips Boundary.Count < 3), so persisting one is silent data loss —
+            // the field session "lost" four rooms that were still in the store but degenerate.
+            // Whatever path produces such a record must surface as an error, not vanish.
+            if (r.Boundary == null || r.Boundary.Count < 3)
+                throw new InvalidOperationException(
+                    $"room '{r.Name ?? ""}' has a degenerate boundary ({r.Boundary?.Count ?? 0} " +
+                    "point(s)) — refusing to save an invisible room record; supply the loop polygon");
+
             DBDictionary dict = GetDict(tr, db, true);
             var rb = new ResultBuffer(
                 new TypedValue((int)DxfCode.Text, r.Id.ToString("N")),

@@ -83,6 +83,19 @@ Everything is `namespace CarsonCore` (flat, one assembly — `internal` is freel
 - `Checkpoints.Take(label)` / `RestoreLast()` — file snapshots + host handle sets.
 - `DryRunHighlight` — transient ghost markers (the pattern for any overlay).
 
+**Gateway** (`server/CarsonGateway/`, net8.0 + Docker — the ship path's backend)
+- The plugin's LLM traffic routes through here when `CARSON_GATEWAY_URL` is set (env or HKCU
+  `GatewayUrl`); unset = direct Anthropic (dev). `LlmClient.SendAsync` is the single switch
+  point; the gateway relays Anthropic SSE verbatim so the client parser never changes.
+- Client identity is Google Sign-In (`Ai/GoogleAuth.cs`, loopback PKCE, tokens in
+  `%LOCALAPPDATA%\CarsonCore\google-auth.json`); the server verifies against GOOGLE_CLIENT_ID +
+  ALLOWED_EMAILS (fails closed). Upstream is CARSON_UPSTREAM=subscription (Claude Code creds
+  mounted at /claude, dev only) or =api (ANTHROPIC_API_KEY, launch). Every request is logged:
+  SQLite summary + full JSONL bodies under server/data/. Runbook: `server/README.md`.
+- The gateway is a separate dotnet project — build it with
+  `dotnet build server\CarsonGateway\CarsonGateway.csproj` when touching it; the client build
+  and the eval do not cover it.
+
 **Ingestion** (`src/CarsonCore/Ingest/`, Stages 21–23)
 - Pipeline: `SourceShape` (pure snapshot; `SourceShape.From(tr, ent)` returns null for
   Carson-tagged entities) → `IngestClassifier.Classify(shapes, cal, modalityRules)` (modality
@@ -138,8 +151,13 @@ Everything is `namespace CarsonCore` (flat, one assembly — `internal` is freel
 - Sample/test geometry goes in ONE shared coordinate table (`SingleLineSample`, `ImageSample`)
   used by both the interactive `CC…TEST` command and the eval — so they can never drift apart.
 - Eval build cases place geometry at far offsets (Stage 21 at x≈20000, Stage 22 at x≈40000,
-  Stage 24 at x≈60000, edit_wall at x≈15000/80000, Stage 26 at x≈100000, Stage 28 at x≈120000;
-  next free slot x≈140000) so they coexist with the synthetic model in one throwaway drawing.
+  Stage 24 at x≈60000, edit_wall at x≈15000/80000, Stage 26 at x≈100000, Stage 28 at x≈120000,
+  detect_rooms at x≈140000, stair-site guard at x≈160000, wall-graph rooms + stair-form rules
+  + room-store integrity at x≈180000–190500, delete_objects kind=wall at x≈190600–196600,
+  room-follow wall-shift at x≈200000–208000, schedule delete round-trip at x≈210000; next free
+  slot x≈215000) so they coexist with the
+  synthetic model in one throwaway drawing. Cases needing a CLEAN plan (e.g. the stair default
+  placement) use a side `new Database` instead of an offset.
 
 ## Reference docs in the repo
 

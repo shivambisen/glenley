@@ -293,6 +293,8 @@ namespace CarsonCore
                 }
                 foreach (RoomRecord r in g.Rooms)
                 {
+                    if (r.Boundary.Count < 3)
+                        continue;   // never propagate a degenerate room record into a floor file
                     r.Seed -= g.Offset;
                     r.TagLoc -= g.Offset;
                     for (int i = 0; i < r.Boundary.Count; i++) r.Boundary[i] = r.Boundary[i] - g.Offset;

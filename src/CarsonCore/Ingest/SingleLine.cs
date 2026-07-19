@@ -34,7 +34,9 @@ namespace CarsonCore
         }
 
         private const double SnapMm = 30.0;                          // node/junction snap
-        private const double MinGapMm = 500.0, MaxGapMm = 2600.0;    // openable gap range
+        /// <summary>Openable gap range — shared with the image modality's wall synthesizer so a
+        /// hole it leaves for a door is exactly a hole this rule will bridge.</summary>
+        internal const double MinGapMm = 500.0, MaxGapMm = 2600.0;
         private const double MinRoomAreaMm2 = 1.5e6;                 // 1.5 m²
 
         public void Run(ClassifyContext ctx)

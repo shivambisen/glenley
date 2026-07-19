@@ -50,6 +50,9 @@ namespace CarsonCore
         private static readonly HashSet<string> StagingTools = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "ingest_image_plan",
+            // export_sheets writes a NEW dwg beside the drawing and leaves the drawing itself
+            // untouched — its success never moves a count in the self-test's metrics.
+            "export_sheets",
         };
 
         internal static bool StagesOnly(string name) => StagingTools.Contains(name);
@@ -210,20 +213,26 @@ namespace CarsonCore
 
                 Def("delete_objects",
                     "Delete Carson objects near each [x,y] point: stairs (block + record + schedules), components/" +
-                    "furniture, beams/slabs/plinths/parapets, columns, or AI-editorial geometry (deleting one entity " +
-                    "of an editorial region removes the WHOLE region). Searches the host drawing AND the floor file " +
-                    "under each point; walls re-heal. This is the tool for 'remove that stair / that furniture / " +
-                    "that hatch / the edited geometry' — never try to empty a .lsp region instead.",
-                    PropsWithPoints("points", "Points at/near the objects to delete [[x,y],…].",
+                    "furniture, beams/slabs/plinths/parapets, columns, walls, or AI-editorial geometry (deleting one " +
+                    "entity of an editorial region removes the WHOLE region). Searches the host drawing AND the " +
+                    "floor file under each point; walls re-heal. This is the tool for 'remove that stair / that " +
+                    "furniture / that hatch / that wall / the schedule tables / the edited geometry' — never try to " +
+                    "empty a .lsp region instead, and never edit_wall a wall down to nothing to fake a delete.",
+                    PropsWithPoints("points", "Points at/near the objects to delete [[x,y],…] — for wall, a point " +
+                        "near its CENTERLINE (from read_drawing/resolve_target). Required for every kind except " +
+                        "schedule (the schedule stack is one object at one anchor — no points needed).",
                         ("kind", "string", "Restrict what may be deleted: stair, component (alias: furniture, " +
                             "fixture), column, beam, slab, plinth, parapet, section (alias: view, elevation — one " +
                             "entity of a stored view takes the WHOLE view + its record; use for a view misplaced " +
                             "into a floor file), editorial, hatch (a hatch fill near the point), room (the room " +
-                            "definition + label + floor tile; walls and furniture stay), plain (alias: sketch, " +
-                            "line — hand-drawn untagged geometry; NEVER fake-delete by collapsing .lsp regions), " +
-                            "or any (default — hatch, room and plain only match when named explicitly)."),
-                        ("tolerance", "number", "Search radius in mm around each point; default 1000.")),
-                    "points"),
+                            "definition + label + floor tile; walls and furniture stay), wall (its centerline " +
+                            "master — the derived double-line faces and any hosted doors/windows go with it; " +
+                            "MUST be named explicitly, never implied by 'any'), schedule (alias: table — the whole " +
+                            "CCSCHED table stack; deletion also stops its auto-refresh so it stays gone), plain " +
+                            "(alias: sketch, line — hand-drawn untagged geometry; NEVER fake-delete by collapsing " +
+                            ".lsp regions), or any (default — hatch, room, wall, schedule and plain only match " +
+                            "when named explicitly)."),
+                        ("tolerance", "number", "Search radius in mm around each point; default 1000."))),
 
                 Def("draw_grid",
                     "Draw a structural grid (numbered vertical + lettered horizontal lines with bubbles). PREFER " +
@@ -310,11 +319,45 @@ namespace CarsonCore
                           ("y", "number", "Point near the opening, Y.")),
                     "x", "y"),
 
+                // NOTE for draw_stair callers: the stair engine now validates the SITE — the body
+                // (walk path ± width/2) must stay clear of every wall face, inside the room it
+                // starts in, and the first riser must be approachable. Impossible placements are
+                // refused with the fix; plan the footprint against read_drawing's coordinates.
+                Def("setup_project",
+                    "Set up the PROJECT / FILE / FLOOR STRUCTURE before drawing a building (Stage 13, non-" +
+                    "interactive): creates the project manifest, the stacked levels, ONE DWG FILE PER FLOOR " +
+                    "and xrefs them side by side into this host drawing. Do this FIRST for any multi-storey " +
+                    "design (or when the user names floors) — then draw each floor's plan over its xref spot " +
+                    "and the drawing tools route the geometry into that floor's file automatically. Requires " +
+                    "the host drawing to be SAVED (the files live next to it); idempotent — re-running adds " +
+                    "only missing floors. A quick single-floor sketch in an unsaved drawing can skip this and " +
+                    "draw in the host directly.",
+                    Props(("project", "string", "Project name; default: the DWG file name."),
+                          ("floors", "number", "Number of storeys (1..50); default 1."),
+                          ("names", "string", "Optional comma-separated floor names ('Ground,First,Terrace'); " +
+                                              "default Ground / Level N."),
+                          ("height", "number", "Floor-to-floor height in mm; default from Config (3000)."),
+                          ("base_x", "number", "X of floor 0's xref insert in the host; default 0."),
+                          ("base_y", "number", "Y of the xref row; default 0."),
+                          ("spacing", "number", "X gap between floor xrefs; default 40000."))),
+
+                Def("detect_rooms",
+                    "Create ROOMS from the walls already drawn: walks the CC wall centerline graph (view-" +
+                    "independent, exact), finds every enclosed loop of 1.5 m2 or more that has no room yet, and " +
+                    "creates each as a room record with boundary + area tag + its boundary doors. Corridor-shaped " +
+                    "loops are typed 'corridor' (a stated default — retype if wrong); others get placeholder " +
+                    "names to be set with create_room or by asking the user. Idempotent (existing rooms are " +
+                    "skipped). ALWAYS call this after drawing a wall layout — rooms are what the circulation/" +
+                    "adjacency analyses and furnishing read; never invent room corners yourself when the walls " +
+                    "already enclose them.",
+                    Props(("floor", "string", "Optional floor spec (index, 'ground', 'L2', file fragment); " +
+                                              "omit for the active/host drawing."))),
+
                 Def("create_room",
-                    "Create a Room from the closed wall loop around the point [x,y] (like CCROOM): traces the " +
-                    "boundary, straightens door detours, records boundary doors. Over a floor xref the room is " +
-                    "written into the floor file. If tracing fails (walls don't close), pass corners to define " +
-                    "the boundary polygon explicitly.",
+                    "Create a Room from the closed wall loop around the point [x,y]: walks the CC wall " +
+                    "centerline graph (view-independent, exact) for the enclosing loop and records boundary " +
+                    "doors. Over a floor xref the room is written into the floor file. If the walls don't " +
+                    "close around the point, pass corners to define the boundary polygon explicitly.",
                     PropsWithPoints("corners",
                         "Optional explicit room boundary polygon [[x,y],…] in host coords — use when boundary " +
                         "tracing fails or the exact shape is known.",
@@ -343,21 +386,30 @@ namespace CarsonCore
                     "x", "y"),
 
                 Def("draw_stair",
-                    "Draw a staircase along a corner path (the footprint edge, start to end, a corner point at each " +
-                    "turn). Riser/tread solve from the floor height (2R+T rule); landings at turns; plan block + " +
-                    "record + schedules update. The section system reads the same record. For a FOLDED (180° " +
-                    "switchback / dog-leg) stair pass the WALK path: flight-1 start -> turn corner -> corner shifted " +
-                    "sideways by >= one stair width (the landing) -> back ALONGSIDE flight 1 to the end; the fold is " +
-                    "auto-detected, the corners are then read as the walk centerline, and a return flight closer " +
-                    "than one width is refused (the flights would overlap). The result reports the profile " +
-                    "(Flight -> Landing -> Flight) — check it matches the intended shape.",
-                    PropsWithPoints("corners", "Corner points [[x,y],…] of the footprint edge, at least two.",
+                    "Draw a staircase. DEFAULT SHAPE IS A FOLDED U (dog-leg switchback — the standard house " +
+                    "stair). When the user gave NO location, OMIT corners entirely — the engine places the " +
+                    "stair itself at the fixed default spot (a U whose first flight runs along an EXTERIOR " +
+                    "wall) and reports where; NEVER invent corner coordinates. With a location: pass TWO " +
+                    "corner points (the entry point and a point along the first flight's direction) and the " +
+                    "engine builds the balanced U itself, folding to whichever side fits the room. SITE RULES " +
+                    "are enforced by the engine, not optional: the body must stay inside its room, clear of " +
+                    "every wall face, the entry approachable, and one long side must run along a wall (an " +
+                    "EXTERIOR wall preferred) — impossible placements are refused with nothing drawn. " +
+                    "Riser/tread solve from the floor height (2R+T rule); landings at turns; plan block + " +
+                    "record + schedules update; the section system reads the same record. The result reports " +
+                    "the profile (Flight -> Landing -> Flight) — check it matches the intent.",
+                    PropsWithPoints("corners", "Corner points [[x,y],…]. OMIT when the user named no " +
+                        "location (the engine picks the default exterior-wall spot). Two points = entry + " +
+                        "first-flight direction (shaped per 'shape'); three or more = the explicit " +
+                        "footprint-edge path with a corner at each turn (your geometry is used as given).",
+                        ("shape", "string", "'U' (default — used whenever the user did NOT name a shape) or " +
+                            "'straight'. Pass 'straight' ONLY when the user explicitly asked for a straight " +
+                            "flight; for an L or custom shape pass 3+ corners instead."),
                         ("floor_height", "number", "Floor-to-floor height H in mm; default from Config."),
                         ("width", "number", "Stair width in mm; default 1000."),
                         ("side", "integer", "Which side of the corner path the body extends: 1 or -1. OMIT for " +
                             "AUTO (recommended) — the body extends away from the wall nearest the first corner, " +
-                            "so the stair stays inside the stairwell.")),
-                    "corners"),
+                            "so the stair stays inside the stairwell."))),
 
                 Def("draw_beam",
                     "Draw a beam along a path with level + width/depth XData so sections derive its true elevation.",
@@ -453,6 +505,57 @@ namespace CarsonCore
                           ("confirm", "boolean", "Must be true, and only after the user approved the shown diff.")),
                     "block_id", "diff", "confirm"),
 
+                Def("ask_user",
+                    "Ask the user ONE question with 2-4 short answer OPTIONS — rendered in the chat as " +
+                    "clickable choice buttons (the free-text box stays available too). Use this INSTEAD of " +
+                    "asking in prose whenever a decision is needed to proceed and the answers are enumerable " +
+                    "(ambiguous target candidates, which room, yes/no, a size choice). After the call, END " +
+                    "your turn with one short sentence pointing at the question — the user's click arrives " +
+                    "as their next message. Do not repeat the options in prose.",
+                    Props(("question", "string", "The complete question, ending with a question mark."),
+                          ("options", "string", "2-4 short options separated by '|', e.g. \"Yes|No\" or " +
+                                                "\"Kitchen|Bed Room 2|Somewhere else\".")),
+                    "question", "options"),
+
+                Def("create_drawing",
+                    "Create a WORK FILE on disk: make the folder if it does not exist, create a fresh .dwg " +
+                    "inside it and SWITCH to it as the active drawing — use when the user wants the work in " +
+                    "its own project file/folder instead of the current general drawing. Never overwrites: " +
+                    "an existing file is refused (switch_drawing opens it instead). All further tools act on " +
+                    "the new drawing.",
+                    Props(("folder", "string", "Absolute folder path — created if missing, e.g. " +
+                                               "C:\\Projects\\Sharma-House."),
+                          ("name", "string", "The new drawing's file name, with or without .dwg.")),
+                    "folder", "name"),
+
+                Def("switch_drawing",
+                    "Switch the active drawing TAB: pass a fragment of an open tab's file name to activate " +
+                    "it, or the full path of an existing .dwg to open it in a new tab. When nothing matches, " +
+                    "the error lists the open tabs. All further tools act on the activated drawing.",
+                    Props(("name", "string", "Open-tab file-name fragment, or a full .dwg path to open.")),
+                    "name"),
+
+                Def("export_sheets",
+                    "EXPORT/PUBLISH the drawing as a plot-ready SHEET SET: creates a NEW dwg beside the " +
+                    "drawing containing a cover sheet (project title + sheet index), one titled plan sheet " +
+                    "per floor (the plan XREF'd in through a locked viewport at a standard scale) and a " +
+                    "schedules sheet (door/window/stair/room tables tallied from the real objects). Every " +
+                    "title-block field (PROJECT, CLIENT, SCALE, DATE, DRAWN BY, SHEET NO) is an editable " +
+                    "text placeholder — pass the values you know. Use when the user asks to 'export', " +
+                    "'make sheets', 'prepare for print/PDF' or similar. The drawing must be SAVED (the " +
+                    "sheets reference it by xref). Re-running REPLACES a previous Carson-generated sheet " +
+                    "file; any other existing file is refused, never overwritten. The current drawing is " +
+                    "NOT modified.",
+                    Props(("file", "string", "Output file name, with or without .dwg (default " +
+                                             "'<drawing>-sheets.dwg', created beside the drawing)."),
+                          ("paper", "string", "Sheet size: A1 (default), A2 or A3 — landscape."),
+                          ("scale", "number", "Plan scale denominator, e.g. 100 for 1:100 " +
+                                              "(default: auto-fit per sheet from the plan extents)."),
+                          ("project", "string", "Project name for the title block (default: project " +
+                                                "manifest name, else the drawing name)."),
+                          ("client", "string", "Client name for the title block (default: placeholder)."),
+                          ("drawn_by", "string", "Author name/initials for the title block."))),
+
                 Def("ingest_review",
                     "Review the STAGED ingest candidates (the ghost overlay from ingest_image_plan / CCINGEST / " +
                     "CCTRACE / CCADOPT): list them, accept/reject one by its label, bulk-accept, or fix a " +
@@ -500,15 +603,18 @@ namespace CarsonCore
                     "the image as an underlay at (base_x, base_y), vectorizes it with AI vision, calibrates the " +
                     "scale, rescales the underlay to true millimetres and shows ghost candidates + a listing. " +
                     "Uses the image the user most recently ATTACHED IN CHAT unless 'path' names a file. The tool " +
-                    "parses printed dimensions ITSELF (feet-and-inches like 27'-0\" included) and takes the MEDIAN " +
-                    "of every dimension as the scale, then RESHAPES the wobbly hand-drawn geometry onto a " +
-                    "rectilinear grid so the built spans equal the PRINTED dimensions (the printed numbers win over " +
-                    "the traced pixels) — so you do NOT need to convert feet yourself. Scale is MANDATORY: pass " +
-                    "mm_per_px only when the user gave a known distance and the drawing has no printed dimensions " +
-                    "(real mm of a span ÷ its pixel length); otherwise the printed dimensions set it; with neither, " +
-                    "the call fails — ask the user for a known distance. NOTHING is built: the user reviews with " +
-                    "CCINGESTREVIEW and builds with CCINGESTBUILD — always tell them that, and surface any " +
-                    "DIMENSION CONFLICT notes so they can fix a mislabelled dimension before building.",
+                    "parses printed dimensions AND written room sizes (\"9'-4\\\" x 10'-6\\\"\") ITSELF and takes " +
+                    "their MEDIAN as the scale, DRAFTS the wall runs the vision trace missed from the room boxes " +
+                    "(deduped against the traced walls, flagged 'drafted' for review), then RESHAPES the wobbly " +
+                    "hand-drawn geometry onto a rectilinear grid so the built spans equal the WRITTEN sizes (the " +
+                    "written numbers win over the traced pixels) — so you do NOT need to convert feet yourself. " +
+                    "Scale is MANDATORY: pass mm_per_px only when the user gave a known distance and the drawing " +
+                    "has no printed dimensions or room sizes (real mm of a span ÷ its pixel length); otherwise the " +
+                    "written numbers set it; with neither, the call fails — ask the user for a known distance. " +
+                    "NOTHING is built: the user reviews with CCINGESTREVIEW and builds with CCINGESTBUILD — always " +
+                    "tell them that, and surface any DIMENSION CONFLICT / DRAFTED / ROOM SIZE MISMATCH / IMAGE " +
+                    "COVERAGE notes so they can fix a mislabelled dimension, a mis-sized room or an unconfirmed " +
+                    "drafted wall before building.",
                     Props(("path", "string", "Optional image file path; omit to use the image attached in chat."),
                           ("base_x", "number", "Underlay base point X (host mm); default 0."),
                           ("base_y", "number", "Underlay base point Y (host mm); default 0."),
@@ -530,14 +636,21 @@ namespace CarsonCore
                 case "check_adjacency": return DesignRunner.RunAdjacency(Str(a, "floor"), Str(a, "building"));
                 case "check_clearances": return DesignRunner.RunClearances(Str(a, "floor"));
                 case "score_placement":
+                {
                     List<Point3d> cand = Pts(a, "points");
-                    return DesignRunner.RunPlacement(Str(a, "floor"),
-                        Str(a, "element", "stair"), Num(a, "width", 1000), Num(a, "depth", 2000),
-                        cand.Count > 0 ? cand : null);
+                    (double sw, double sd, string sNote) = Advisor.StairFootprint(
+                        Str(a, "element", "stair"), Num(a, "width", 1000), Num(a, "depth", 2000));
+                    return sNote + DesignRunner.RunPlacement(Str(a, "floor"),
+                        Str(a, "element", "stair"), sw, sd, cand.Count > 0 ? cand : null);
+                }
                 case "propose_placements":
+                {
                     List<Point3d> prop = Pts(a, "points");
-                    return Advisor.Propose(Str(a, "floor"), Str(a, "element", "stair"),
-                        Num(a, "width", 1000), Num(a, "depth", 2000), prop.Count > 0 ? prop : null);
+                    (double pw, double pd, string pNote) = Advisor.StairFootprint(
+                        Str(a, "element", "stair"), Num(a, "width", 1000), Num(a, "depth", 2000));
+                    return pNote + Advisor.Propose(Str(a, "floor"), Str(a, "element", "stair"),
+                        pw, pd, prop.Count > 0 ? prop : null);
+                }
                 case "place_proposal":
                     return Advisor.Place(Int(a, "option", 0), Bool(a, "confirm", false));
                 case "draw_wall": return DrawWall(a);
@@ -553,6 +666,13 @@ namespace CarsonCore
                 case "add_window": return PlaceOpening("window", a);
                 case "swap_opening": return EditOpening(a, delete: false);
                 case "delete_opening": return EditOpening(a, delete: true);
+                case "setup_project":
+                    return ProjectScaffold.Run(
+                        a.ContainsKey("project") ? Str(a, "project") : null,
+                        Int(a, "floors", 1), a.ContainsKey("names") ? Str(a, "names") : null,
+                        Num(a, "height", 0), Num(a, "base_x", 0), Num(a, "base_y", 0),
+                        Num(a, "spacing", 40000));
+                case "detect_rooms": return DetectRooms(a);
                 case "create_room": return CreateRoom(a);
                 case "tag_room_areas": return TagRoomAreas(a);
                 case "furnish_room": return FurnishRoom(a);
@@ -572,6 +692,10 @@ namespace CarsonCore
                         a.ContainsKey("path") ? Str(a, "path") : AgentPalette.LastChatImagePath,
                         new Point3d(Num(a, "base_x", 0), Num(a, "base_y", 0), 0),
                         a.ContainsKey("mm_per_px") ? Num(a, "mm_per_px", 0) : (double?)null);
+                case "ask_user": return AskUser(a);
+                case "create_drawing": return CreateDrawing(a);
+                case "switch_drawing": return SwitchDrawing(a);
+                case "export_sheets": return ExportSheets(a);
                 case "ingest_review": return IngestReview(a);
                 case "ingest_stage": return IngestStage(a);
                 case "ingest_build": return IngestBuild(a);
@@ -632,6 +756,7 @@ namespace CarsonCore
                 {
                     WallBuilder.CreateAxis(t, d, filePts, width, role, hatch);
                     WallHealer.HealAll(t, d);
+                    RoomBuilder.RefreshDb(t, d);   // the floor's rooms follow its walls
                 });
                 return ok
                     ? $"wall drawn into {hit.File} ({role}, w {width:0.#}, {pts.Count} points); the xref reloads automatically"
@@ -676,7 +801,10 @@ namespace CarsonCore
                 {
                     error = SetWallCenterline(t, d, filePick, filePts, newWidth);
                     if (error == null)
+                    {
                         WallHealer.HealAll(t, d);
+                        RoomBuilder.RefreshDb(t, d);   // the floor's rooms follow the shifted wall
+                    }
                 });
                 if (!ok)
                     return $"error: wall edit in {hit.File} failed";
@@ -896,9 +1024,6 @@ namespace CarsonCore
 
         private static string DeleteObjects(JsonObject a)
         {
-            List<Point3d> pts = Pts(a, "points");
-            if (pts.Count == 0)
-                return "error: no [x,y] points given";
             string kind = Str(a, "kind", "any").ToLowerInvariant();
             if (kind == "furniture" || kind == "fixture")
                 kind = "component";   // furniture/fixtures ARE components (ComponentStore records)
@@ -906,6 +1031,25 @@ namespace CarsonCore
                 kind = "section";     // one kind for stored section/elevation views
             if (kind == "sketch" || kind == "line" || kind == "untagged")
                 kind = "plain";       // hand-drawn geometry with no Carson identity
+            if (kind == "sched" || kind == "schedule" || kind == "schedules"
+                || kind == "table" || kind == "tables")
+            {
+                // The schedule stack is ONE object at one anchor — no points needed; deleting it
+                // also clears the anchor so no later heal re-creates it (field bug: erased
+                // tables resurrected on the next model change).
+                int n = 0;
+                WallReactor.Suspend();
+                try { Txn.Run((tr, db) => n = Schedules.Delete(tr, db)); }
+                finally { WallReactor.Resume(); }
+                WallReactor.Start();
+                return n > 0
+                    ? $"{n} schedule table(s) deleted and their auto-refresh anchor cleared — " +
+                      "nothing will re-create them until CCSCHED places schedules again"
+                    : "error: no schedule tables exist — the user places them with CCSCHED";
+            }
+            List<Point3d> pts = Pts(a, "points");
+            if (pts.Count == 0)
+                return "error: no [x,y] points given";
             double tol = Num(a, "tolerance", 1000.0);
 
             int erased = 0;
@@ -938,7 +1082,10 @@ namespace CarsonCore
                 {
                     n = EraseObjectsNear(t, fdb, kv.Value.FilePts, tol, kind, what);
                     if (n > 0)
+                    {
                         WallHealer.HealAll(t, fdb);
+                        RoomBuilder.RefreshDb(t, fdb);   // the floor's rooms follow the removal
+                    }
                 });
                 erased += n;
             }
@@ -964,9 +1111,86 @@ namespace CarsonCore
             finally { LayerStandards.SetLocked(tr, db, RoomBuilder.BoundaryLayer, true); }
         }
 
+        /// <summary>Erase the wall(s) whose CENTERLINE runs within tolerance of any point (distance
+        /// to the axis, not bbox-centre — a long wall's bbox centre is rarely near the click). The
+        /// AXIS master lives on CENTERLINE, which is never locked, so no lock juggling is needed;
+        /// EXT/INT-WALLS unlock only around the caller's own WallHealer.Heal/HealAll regen. Openings
+        /// hosted on a deleted wall silently orphan on the next heal (WallHealer just skips them),
+        /// so their STORE RECORDS are removed here too — otherwise they linger invisibly forever.</summary>
+        private static int EraseWallsNear(Transaction tr, Database db, List<Point3d> pts, double tol,
+            List<string> what)
+        {
+            var bt0 = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+            var ms0 = (BlockTableRecord)tr.GetObject(bt0[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+            var toErase = new List<ObjectId>();
+            var wallIds = new HashSet<Guid>();
+            foreach (ObjectId oid in ms0)
+            {
+                if (!(tr.GetObject(oid, OpenMode.ForRead) is Entity ent) || ent.IsErased
+                    || WallXData.Marker(ent) != WallXData.AxisMarker)
+                    continue;
+                if (!WallXData.ReadAxis(ent, out Guid id, out _, out double width, out _))
+                    continue;
+                List<Point3d> cl = WallXData.ReadCenterline(ent);
+                if (cl.Count < 2)
+                    continue;
+                bool hit = false;
+                foreach (Point3d p in pts)
+                {
+                    WallBuilder.ClosestAlong(cl, p, out _, out double perp);
+                    if (perp <= Math.Max(width / 2 + tol, tol))
+                    { hit = true; break; }
+                }
+                if (!hit)
+                    continue;
+                toErase.Add(oid);
+                wallIds.Add(id);
+            }
+            if (toErase.Count == 0)
+                return 0;
+
+            foreach (ObjectId oid in toErase)
+                ((Entity)tr.GetObject(oid, OpenMode.ForWrite)).Erase();
+
+            var goneOpenings = new HashSet<Guid>();
+            foreach (OpeningRecord o in OpeningStore.LoadAll(tr, db))
+                if (wallIds.Contains(o.HostId))
+                {
+                    OpeningStore.Remove(tr, db, o.Id);
+                    goneOpenings.Add(o.Id);
+                }
+
+            // The symbol entity must go too, in the SAME pass: WallHealer's next heal runs
+            // BackfillMissingOpenings BEFORE erasing symbols — its whole job is resurrecting a
+            // record from a symbol that outlived it (protects against undo-desync), so a still-
+            // present door/window symbol would silently re-create the very record just removed.
+            if (goneOpenings.Count > 0)
+                foreach (ObjectId oid in ms0)
+                {
+                    if (!(tr.GetObject(oid, OpenMode.ForRead) is Entity ent) || ent.IsErased
+                        || WallXData.Marker(ent) != WallXData.SymMarker
+                        || !WallXData.TryReadSymbolId(ent, out Guid sid) || !goneOpenings.Contains(sid))
+                        continue;
+                    ent.UpgradeOpen();
+                    ent.Erase();
+                }
+
+            what.Add(goneOpenings.Count > 0 ? $"wall (+ {goneOpenings.Count} hosted opening(s))" : "wall");
+            return toErase.Count;
+        }
+
         private static int EraseObjectsNearCore(Transaction tr, Database db, List<Point3d> pts, double tol,
             string kind, List<string> what)
         {
+            // FIELD FIX — there was NO way to delete a wall: AxisMarker/FaceMarker were absent
+            // from the kind map below, so "any" (and every other kind) always skipped them, and
+            // the user's delete silently did nothing while the wall sat there looking "locked".
+            // Wall deletion is opt-in (kind:"wall", like hatch/room/plain) since it's structural —
+            // and it needs a CENTERLINE-distance match, not the generic bbox-centre test every
+            // other kind uses below (a long wall's bbox centre is rarely near the click point).
+            if (kind == "wall")
+                return EraseWallsNear(tr, db, pts, tol, what);
+
             var kinds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
                 { WallXData.StairMarker, "stair" },
@@ -1616,29 +1840,66 @@ namespace CarsonCore
 
         // ---- rooms / furnishing ----
 
+        /// <summary>detect_rooms: rooms from the wall graph (RoomDetect), routed into the named
+        /// floor's FILE when one is given — same Stage-13 discipline as every drawing tool.</summary>
+        private static string DetectRooms(JsonObject a)
+        {
+            string floor = Str(a, "floor");
+            if (floor.Length == 0)
+                return Txn.Run((tr, db) => RoomDetect.Run(tr, db));
+
+            FloorTarget? t = null;
+            string err = "";
+            Txn.Run((tr, db) => t = FloorReader.Resolve(tr, db, floor, out err));
+            if (t == null)
+                return "error: " + err;
+            if (t.File.Length == 0)
+                return Txn.Run((tr, db) => RoomDetect.Run(tr, db));
+            string msg = "";
+            bool ok = ProjectEdit.EditFloor(t.AbsPath, (tr, db) => msg = RoomDetect.Run(tr, db));
+            return ok
+                ? msg + $" — in {t.File}; the xref reloads automatically"
+                : $"error: room detection in {t.File} failed";
+        }
+
         private static string CreateRoom(JsonObject a)
         {
             var pt = new Point3d(Num(a, "x", 0), Num(a, "y", 0), 0);
-            Editor ed = AcadApp.DocumentManager.MdiActiveDocument.Editor;
 
-            // Explicit corners beat tracing: deterministic, view-independent, and the only way in
-            // when the wall network genuinely doesn't close. The seed/routing point becomes the
-            // polygon's centroid so the record and the floor routing stay consistent. Explicit
-            // corners are ALREADY the room's true shape, so they are used verbatim — only a traced
-            // boundary (which dents into door leaves) is rectified at openings below.
+            // Explicit corners beat detection: deterministic and the only way in when the wall
+            // network genuinely doesn't close. The seed/routing point becomes the polygon's
+            // centroid so the record and the floor routing stay consistent. Without corners the
+            // boundary is the enclosed WALL-GRAPH loop around the point (RoomDetect.FaceAt) —
+            // the view TraceBoundary is gone from this path: every failed trace popped AutoCAD's
+            // modal "Boundary Definition Error" dialog, twice per attempt with the zoom-retry.
+            // Both sources give the room's true shape (a graph loop never dents into door
+            // leaves), so the boundary is always used verbatim, no opening rectification.
             List<Point3d> boundary = Pts(a, "corners");
-            bool traced = boundary.Count < 3;
-            if (!traced)
+            if (boundary.Count >= 3)
             {
                 pt = RoomGeometry.Centroid(boundary);
             }
             else
             {
-                // Trace the enclosing wall loop (outside any transaction — same as CCROOM).
-                // TraceBoundary only sees what is on screen, so retry zoomed to the point.
-                boundary = RoomBuilder.ZoomedRetry(pt, () => RoomBuilder.Detect(ed, pt),
-                                        b => b != null && b.Count >= 3);
-                if (boundary == null || boundary.Count < 3)
+                // The wall masters live in the floor FILE when the point sits over an xref —
+                // route first, walk the graph in the right database, then convert back to host
+                // coords so the shared save path below re-offsets exactly once.
+                ProjectEdit.FloorHit? fh = null;
+                Txn.Run((tr, db) => fh = ProjectEdit.HitTest(tr, db, pt));
+                if (fh != null)
+                {
+                    Point3d fp = pt - fh.Offset;
+                    List<Point3d>? fb = null;
+                    ProjectEdit.ReadFloor(fh.AbsPath, (t, d) => fb = RoomDetect.FaceAt(t, d, fp));
+                    boundary = fb?.Select(p => p + fh.Offset).ToList() ?? new List<Point3d>();
+                }
+                else
+                {
+                    List<Point3d>? hb = null;
+                    Txn.Run((tr, db) => hb = RoomDetect.FaceAt(tr, db, pt));
+                    boundary = hb ?? new List<Point3d>();
+                }
+                if (boundary.Count < 3)
                     return "error: no enclosed wall loop found around that point — the walls may not " +
                            "close there. Pass corners:[[x,y],…] (the room's boundary polygon, host " +
                            "coords) to create the room explicitly";
@@ -1662,31 +1923,83 @@ namespace CarsonCore
                 ProjectEdit.FloorHit hit = hitOrNull;
                 rec.Seed = pt - hit.Offset;
                 List<Point3d> fileB = boundary.Select(p => p - hit.Offset).ToList();
+                string? replacedFile = null;
+                string? coverErrFile = null;
                 bool ok = ProjectEdit.EditFloor(hit.AbsPath, (t, d) =>
                 {
-                    rec.Boundary = traced ? RoomBuilder.RectifyAtOpenings(t, d, fileB) : fileB;
+                    rec.Boundary = fileB;
                     rec.TagLoc = RoomGeometry.Centroid(rec.Boundary);
                     rec.Doors = RoomBuilder.FindBoundaryDoors(t, d, rec.Boundary);
+                    replacedFile = ReplaceCoveredRoom(t, d, rec, out coverErrFile);
+                    if (coverErrFile != null)
+                        return;
                     RoomStore.Save(t, d, rec);
                     RoomBuilder.Draw(t, d, rec);
                 });
+                if (coverErrFile != null)
+                    return coverErrFile;
                 return ok
                     ? $"room '{rec.Name}' ({rec.Type}) created in {hit.File}: {rec.Area / 1.0e6:0.00} m2, " +
-                      $"{rec.Doors.Count} boundary opening(s)"
+                      $"{rec.Doors.Count} boundary opening(s)" +
+                      (replacedFile != null ? $" — replaced the existing '{replacedFile}' record in place (no duplicate)" : "")
                     : $"error: room creation in {hit.File} failed";
             }
 
+            string? replaced = null;
+            string? coverErr = null;
             Txn.Run((tr, db) =>
             {
-                rec.Boundary = traced ? RoomBuilder.RectifyAtOpenings(tr, db, boundary) : boundary;
+                rec.Boundary = boundary;
                 rec.TagLoc = RoomGeometry.Centroid(rec.Boundary);
                 rec.Doors = RoomBuilder.FindBoundaryDoors(tr, db, rec.Boundary);
+                replaced = ReplaceCoveredRoom(tr, db, rec, out coverErr);
+                if (coverErr != null)
+                    return;
                 RoomStore.Save(tr, db, rec);
                 RoomBuilder.Draw(tr, db, rec);
             });
             WallReactor.Start();
+            if (coverErr != null)
+                return coverErr;
             return $"room '{rec.Name}' ({rec.Type}) created: {rec.Area / 1.0e6:0.00} m2, " +
-                   $"{rec.Doors.Count} boundary opening(s)";
+                   $"{rec.Doors.Count} boundary opening(s)" +
+                   (replaced != null ? $" — replaced the existing '{replaced}' record in place (no duplicate)" : "");
+        }
+
+        /// <summary>FIELD FIX — create_room over a loop that already had a room used to STACK a
+        /// second record (a detect_rooms placeholder + its renamed copy at the same spot), and the
+        /// point-based delete clean-up then destroyed the REAL rooms too (the field session lost
+        /// Living/Kitchen/Toilet twice). When the new boundary covers an existing room's centroid
+        /// (or vice versa), REUSE that record's id: RoomStore keys by id and Draw erases the old
+        /// graphics, so the create becomes a true in-place rename/retype. Returns the replaced
+        /// room's display name, null when this is a genuinely new room.
+        /// SECOND FIELD FIX — a boundary that covers SEVERAL rooms is garbage input, never a
+        /// replace: the field AI passed the whole 75.6 m² footprint as every room's corners and
+        /// the old FirstOrDefault silently renamed a different room each call, round-robin,
+        /// until the plan's room structure was destroyed. That now fails closed via
+        /// <paramref name="error"/> and nothing is saved.</summary>
+        private static string? ReplaceCoveredRoom(Transaction tr, Database db, RoomRecord rec,
+            out string? error)
+        {
+            error = null;
+            Point3d newCen = RoomGeometry.Centroid(rec.Boundary);
+            List<RoomRecord> covered = RoomStore.LoadAll(tr, db).Where(x => x.Boundary.Count >= 3
+                && (RoomGeometry.Contains(x.Boundary, newCen)
+                    || RoomGeometry.Contains(rec.Boundary, RoomGeometry.Centroid(x.Boundary)))).ToList();
+            if (covered.Count == 0)
+                return null;
+            if (covered.Count > 1)
+            {
+                error = $"error: those corners cover {covered.Count} existing rooms (" +
+                        string.Join(", ", covered.Select(x =>
+                            "'" + (string.IsNullOrWhiteSpace(x.Name) ? "(unnamed)" : x.Name) + "'")) +
+                        ") — a room maps to ONE wall loop. Pass the single room's own boundary, or " +
+                        "just a seed point [x,y] inside it (the wall graph supplies the exact " +
+                        "boundary). Nothing was changed.";
+                return null;
+            }
+            rec.Id = covered[0].Id;
+            return string.IsNullOrWhiteSpace(covered[0].Name) ? "(unnamed)" : covered[0].Name;
         }
 
         private static string TagRoomAreas(JsonObject a)
@@ -1739,6 +2052,8 @@ namespace CarsonCore
             {
                 foreach (RoomRecord r in RoomStore.LoadAll(tr, db))
                 {
+                    if (r.Boundary.Count < 3)
+                        continue;   // a degenerate legacy record can't be tagged (or re-saved)
                     r.HasTag = true;
                     r.TagLoc = RoomGeometry.Centroid(r.Boundary);
                     RoomStore.Save(tr, db, r);
@@ -1761,6 +2076,8 @@ namespace CarsonCore
                 {
                     foreach (RoomRecord r in RoomStore.LoadAll(t, d))
                     {
+                        if (r.Boundary.Count < 3)
+                            continue;   // a degenerate legacy record can't be tagged (or re-saved)
                         r.HasTag = true;
                         r.TagLoc = RoomGeometry.Centroid(r.Boundary);
                         RoomStore.Save(t, d, r);
@@ -1872,11 +2189,31 @@ namespace CarsonCore
         private static string DrawStair(JsonObject a)
         {
             List<Point3d> corners = Pts(a, "corners");
+            if (corners.Count == 0)
+            {
+                // No location given — the engine decides (field rule): a U along an EXTERIOR
+                // wall at the deterministic default spot. The model must never invent corners.
+                double ah = Num(a, "floor_height", Config.FloorToFloorHeight);
+                double aw = Num(a, "width", 1000.0);
+                string auto = "";
+                WallReactor.Suspend();
+                try { Txn.Run((tr, db) => auto = StairCommands.CreateStairAuto(tr, db, ah, aw)); }
+                finally { WallReactor.Resume(); }
+                return auto;
+            }
             if (corners.Count < 2)
-                return "error: need at least two corner points";
+                return "error: need at least two corner points — or omit corners entirely to " +
+                       "place the default U stair along an exterior wall";
             double h = Num(a, "floor_height", Config.FloorToFloorHeight);
             double w = Num(a, "width", 1000.0);
             int side = Int(a, "side", 0);   // 0 = auto: away from the wall nearest the first corner
+            // FIELD RULE — a house stair is a folded U unless the user explicitly asked for
+            // another shape. The tool boundary is where "the user didn't mention a shape" is
+            // knowable, so the default is applied HERE; direct engine callers (eval, advisor's
+            // user-approved ghost footprints) keep the as-given contract by passing no shape.
+            string shape = Str(a, "shape");
+            if (shape.Length == 0)
+                shape = "U";
 
             // Stage 13 routing — a stair drawn over a floor xref belongs in the floor FILE (its
             // record, block, schedules and sections all live with that floor's walls).
@@ -1888,7 +2225,7 @@ namespace CarsonCore
                 List<Point3d> fileCorners = corners.Select(p => p - hit.Offset).ToList();
                 string msg = "";
                 bool ok = ProjectEdit.EditFloor(hit.AbsPath, (t, d) =>
-                    msg = StairCommands.CreateStair(t, d, fileCorners, h, w, side));
+                    msg = StairCommands.CreateStair(t, d, fileCorners, h, w, side, shape));
                 if (!ok)
                     return $"error: stair creation in {hit.File} failed";
                 return msg.StartsWith("error", StringComparison.OrdinalIgnoreCase)
@@ -1897,7 +2234,7 @@ namespace CarsonCore
             }
 
             string result = "";
-            Txn.Run((tr, db) => result = StairCommands.CreateStair(tr, db, corners, h, w, side));
+            Txn.Run((tr, db) => result = StairCommands.CreateStair(tr, db, corners, h, w, side, shape));
             return result;
         }
 
@@ -1985,26 +2322,40 @@ namespace CarsonCore
                     return $"hatched room '{roomName}' with {pattern}{colorNote} in {fh.File}";
             }
 
-            // 3) Fallback — trace like CCHATCH. TraceBoundary only sees what is ON SCREEN, so if
-            //    the first attempt finds nothing the view is briefly zoomed to the point and restored.
-            Editor ed = AcadApp.DocumentManager.MdiActiveDocument.Editor;
-            DBObjectCollection? bounds = RoomBuilder.ZoomedRetry(pt, () =>
+            // 3) Fallback — the enclosed WALL-GRAPH loop around the point, floor-routed like the
+            //    room path above. This replaces the on-screen TraceBoundary retry: every failed
+            //    trace popped AutoCAD's modal "Boundary Definition Error" dialog (twice with the
+            //    zoom-retry), which the field user hit repeatedly while the agent worked.
+            if (fhOrNull != null)
             {
-                try { return ed.TraceBoundary(pt, false); }
-                catch { return null; }
-            }, b => b != null && b.Count > 0);
-            if (bounds == null || bounds.Count == 0)
-                return $"error: ({pt.X:0},{pt.Y:0}) is not inside a room and no closed boundary could be " +
-                       "traced around it — pass corners:[[x,y],…] to hatch an explicit polygon, or " +
-                       "create_room first and hatch the room";
-
-            int traced = 0;
-            Txn.Run((tr, db) => traced = Hatching.HatchBounds(tr, db, bounds, pattern, scale, color));
-            foreach (DBObject o in bounds)
-                o.Dispose();
-            return traced > 0
-                ? $"hatched with {pattern}{colorNote} at scale {scale:0.#} on {Hatching.Layer}"
-                : "error: boundary traced but the hatch could not be built";
+                ProjectEdit.FloorHit fh = fhOrNull;
+                Point3d fp = pt - fh.Offset;
+                int made = 0;
+                ProjectEdit.EditFloor(fh.AbsPath, (t, d) =>
+                {
+                    List<Point3d>? loop = RoomDetect.FaceAt(t, d, fp);
+                    if (loop != null)
+                        made = Hatching.HatchLoop(t, d, loop, pattern, scale, color);
+                });
+                if (made > 0)
+                    return $"hatched the enclosed wall loop with {pattern}{colorNote} in {fh.File}";
+            }
+            else
+            {
+                int made = 0;
+                Txn.Run((tr, db) =>
+                {
+                    List<Point3d>? loop = RoomDetect.FaceAt(tr, db, pt);
+                    if (loop != null)
+                        made = Hatching.HatchLoop(tr, db, loop, pattern, scale, color);
+                });
+                if (made > 0)
+                    return $"hatched the enclosed wall loop with {pattern}{colorNote} at scale {scale:0.#} " +
+                           $"on {Hatching.Layer}";
+            }
+            return $"error: ({pt.X:0},{pt.Y:0}) is not inside a room and the walls enclose no loop " +
+                   "around it — pass corners:[[x,y],…] to hatch an explicit polygon, or " +
+                   "create_room first and hatch the room";
         }
 
         private static string PlaceComponent(JsonObject a)
@@ -2195,6 +2546,195 @@ namespace CarsonCore
 
         // ---- staged-ingest tools: the review loop the agent runs on the candidate session.
         // Session-only except ingest_build — the drawing database is never touched before it. ----
+
+        /// <summary>ask_user — the structured question channel (field ask: "like Claude"): the
+        /// question renders in the palette with clickable option buttons and an attention chime;
+        /// the click comes back as the user's next message. Pure UI — nothing in the drawing.</summary>
+        private static string AskUser(JsonObject a)
+        {
+            string q = Str(a, "question").Trim();
+            List<string> opts = Str(a, "options").Split('|').Select(s => s.Trim())
+                .Where(s => s.Length > 0).Distinct().Take(4).ToList();
+            if (q.Length == 0 || opts.Count < 2)
+                return "error: pass question plus 2-4 options separated by '|' (e.g. options:\"Yes|No\")";
+            AgentPalette.ShowAskOptions(q, opts);
+            return "the question is on screen with its option buttons — END your turn now with one " +
+                   "short sentence pointing at it; the user's choice arrives as the next message. " +
+                   "Do not list the options again in prose.";
+        }
+
+        /// <summary>create_drawing — the "give Carson the file system" field ask: make the work
+        /// folder if missing, create a FRESH dwg there and switch to it, so a session that began
+        /// in some general drawing moves into a proper project file. Fail closed: an existing
+        /// file is never overwritten (switch_drawing opens it instead).
+        /// The document-manager work lives in a separate NON-INLINED method: JIT-compiling those
+        /// UI-assembly tokens inside accoreconsole KILLS the process before the headless gate can
+        /// run (the eval died with zero output) — the gate must sit in a method that never
+        /// references them.</summary>
+        private static string CreateDrawing(JsonObject a)
+        {
+            if (CarsonApp.Headless)
+                return "error: create_drawing needs interactive AutoCAD (it opens a new drawing tab)";
+            return CreateDrawingUi(a);
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(
+            System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static string CreateDrawingUi(JsonObject a)
+        {
+            string folder = Str(a, "folder").Trim();
+            string name = Str(a, "name").Trim();
+            if (folder.Length == 0 || name.Length == 0)
+                return "error: pass folder (absolute path — created if missing) and name (the new " +
+                       ".dwg file name)";
+            if (!name.EndsWith(".dwg", StringComparison.OrdinalIgnoreCase))
+                name += ".dwg";
+            string path;
+            try
+            {
+                System.IO.Directory.CreateDirectory(folder);
+                path = System.IO.Path.Combine(folder, name);
+            }
+            catch (System.Exception ex)
+            {
+                return "error: could not create the folder: " + ex.Message;
+            }
+            if (System.IO.File.Exists(path))
+                return $"error: {path} already exists and is never overwritten — use switch_drawing " +
+                       $"name:\"{name}\" to open and work in it";
+            try
+            {
+                using (var db = new Database(true, true))
+                    db.SaveAs(path, DwgVersion.Current);
+                Autodesk.AutoCAD.ApplicationServices.Document doc =
+                    Autodesk.AutoCAD.ApplicationServices.DocumentCollectionExtension.Open(
+                        AcadApp.DocumentManager, path, false);
+                AcadApp.DocumentManager.MdiActiveDocument = doc;
+            }
+            catch (System.Exception ex)
+            {
+                return "error: the drawing could not be created/opened: " + ex.Message;
+            }
+            return $"created {path} and switched to it — this tab is now the ACTIVE drawing; all " +
+                   "further work lands here";
+        }
+
+        /// <summary>switch_drawing — activate an open tab by file-name fragment, or open an
+        /// existing .dwg path in a new tab (field ask: Carson can change tabs on request).
+        /// Ambiguity and misses fail closed, always listing the open tabs. Split like
+        /// create_drawing: the tab work JITs only when interactive (headless JIT of the
+        /// document-manager tokens kills accoreconsole).</summary>
+        private static string SwitchDrawing(JsonObject a)
+        {
+            if (CarsonApp.Headless)
+                return "error: switch_drawing needs interactive AutoCAD (it changes the active tab)";
+            return SwitchDrawingUi(a);
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(
+            System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static string SwitchDrawingUi(JsonObject a)
+        {
+            string name = Str(a, "name").Trim();
+            Autodesk.AutoCAD.ApplicationServices.DocumentCollection dm = AcadApp.DocumentManager;
+            var open = new List<Autodesk.AutoCAD.ApplicationServices.Document>();
+            foreach (Autodesk.AutoCAD.ApplicationServices.Document d in dm)
+                open.Add(d);
+            string tabs = string.Join(", ", open.Select(d => System.IO.Path.GetFileName(d.Name)));
+            if (name.Length == 0)
+                return "error: pass name — a fragment of an open tab's file name, or a full .dwg " +
+                       "path to open. Open tabs: " + tabs;
+            List<Autodesk.AutoCAD.ApplicationServices.Document> hits = open
+                .Where(d => System.IO.Path.GetFileName(d.Name)
+                    .IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0)
+                .ToList();
+            if (hits.Count == 1)
+            {
+                dm.MdiActiveDocument = hits[0];
+                return $"switched to {System.IO.Path.GetFileName(hits[0].Name)} — it is now the " +
+                       "ACTIVE drawing; all further work lands here";
+            }
+            if (hits.Count > 1)
+                return "error: several open tabs match '" + name + "': " +
+                       string.Join(", ", hits.Select(d => System.IO.Path.GetFileName(d.Name))) +
+                       " — pass a longer fragment";
+            if (System.IO.File.Exists(name)
+                && name.EndsWith(".dwg", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    Autodesk.AutoCAD.ApplicationServices.Document doc =
+                        Autodesk.AutoCAD.ApplicationServices.DocumentCollectionExtension.Open(
+                            dm, name, false);
+                    dm.MdiActiveDocument = doc;
+                    return $"opened {System.IO.Path.GetFileName(name)} in a new tab — it is now " +
+                           "the ACTIVE drawing";
+                }
+                catch (System.Exception ex)
+                {
+                    return "error: could not open " + name + ": " + ex.Message;
+                }
+            }
+            return "error: no open tab matches '" + name + "' and it is not an existing .dwg path. " +
+                   "Open tabs: " + tabs;
+        }
+
+        /// <summary>export_sheets — the "make it print-ready" field ask: wrap the SheetSet engine
+        /// (cover + plan sheets + schedules in a NEW dwg; the drawing is untouched). Interactive
+        /// AutoCAD additionally opens the result in a background tab so the user can review and
+        /// plot; the ACTIVE drawing does not change — later tools keep acting on the plan.</summary>
+        private static string ExportSheets(JsonObject a)
+        {
+            var opts = new SheetOptions
+            {
+                FileName = Str(a, "file"),
+                Paper = Str(a, "paper", "A1"),
+                Scale = Num(a, "scale", 0),
+                Project = Str(a, "project"),
+                Client = Str(a, "client"),
+                DrawnBy = Str(a, "drawn_by"),
+            };
+            if (opts.Scale < 0 || (opts.Scale > 0 && opts.Scale < 1))
+                return "error: scale is the 1:N denominator — pass e.g. scale:100 for 1:100, or " +
+                       "omit it to auto-fit";
+            string report;
+            try { report = SheetSet.Generate(opts); }
+            catch (InvalidOperationException ex) { return ex.Message; }
+            if (!CarsonApp.Headless)
+                report += OpenSheetTab(report);
+            return report;
+        }
+
+        /// <summary>Document-manager work in a NON-INLINED method, same reason as create_drawing:
+        /// JIT-compiling UI-assembly tokens inside accoreconsole kills the process before any
+        /// headless gate can run.</summary>
+        [System.Runtime.CompilerServices.MethodImpl(
+            System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static string OpenSheetTab(string report)
+        {
+            // The engine's report leads with "sheet set created: <path> — …"; recover the path.
+            int at = report.IndexOf(": ", StringComparison.Ordinal);
+            int end = report.IndexOf(" — ", StringComparison.Ordinal);
+            if (at < 0 || end <= at)
+                return "";
+            string path = report.Substring(at + 2, end - at - 2).Trim();
+            int paren = path.IndexOf(" (", StringComparison.Ordinal);
+            if (paren > 0)
+                path = path.Substring(0, paren);
+            if (!System.IO.File.Exists(path))
+                return "";
+            try
+            {
+                foreach (Autodesk.AutoCAD.ApplicationServices.Document d in AcadApp.DocumentManager)
+                    if (string.Equals(d.Name, path, StringComparison.OrdinalIgnoreCase))
+                        return ". The sheet file is already open in a tab — switch to it to review";
+                Autodesk.AutoCAD.ApplicationServices.DocumentCollectionExtension.Open(
+                    AcadApp.DocumentManager, path, false);
+                return ". Opened in a background tab — switch to it to review and plot (the ACTIVE " +
+                       "drawing is unchanged)";
+            }
+            catch { return ""; }
+        }
 
         private static string IngestReview(JsonObject a)
         {

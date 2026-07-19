@@ -210,8 +210,9 @@ namespace CarsonCore
                 WallReactor.Resume();
             }
 
-            // 7) Rooms with NO boundary (text-label seeds): trace against the freshly built wall
-            //    network — Stage-9 detection proper. TraceBoundary needs an interactive view.
+            // 7) Rooms with NO boundary (text-label seeds): resolve against the freshly built
+            //    wall network via the centerline face walk — view-independent, works headless,
+            //    and never pops the boundary-error dialog a failed screen trace raises.
             List<Candidate> seedRooms = plan.Where(c => c.Kind == CandidateKind.Room
                                                         && c.Path.Count < 3).ToList();
             if (seedRooms.Count > 0)
@@ -225,25 +226,19 @@ namespace CarsonCore
 
         private static void TraceSeedRooms(List<Candidate> rooms, Func<Point3d, Point3d> S)
         {
-            Document doc = Application.DocumentManager.MdiActiveDocument;
-            if (doc == null || CarsonApp.Headless)
-            {
-                foreach (Candidate c in rooms)
-                    c.BuildError = "boundary not traced (no interactive view) — CCROOM at the label";
-                return;
-            }
             foreach (Candidate c in rooms)
             {
                 Point3d seed = S(c.Center);
-                List<Point3d> b = RoomBuilder.Detect(doc.Editor, seed);   // outside any transaction
-                if (b == null || b.Count < 3)
-                {
-                    c.BuildError = "walls do not enclose the label — fix walls, then CCROOM there";
-                    continue;
-                }
                 Txn.Run((tr, db) =>
                 {
-                    List<Point3d> boundary = RoomBuilder.RectifyAtOpenings(tr, db, b);
+                    // Graph loops are centerline-derived — they never dent into door leaves, so
+                    // the boundary is used verbatim (no opening rectification needed).
+                    List<Point3d> boundary = RoomDetect.FaceAt(tr, db, seed);
+                    if (boundary == null || boundary.Count < 3)
+                    {
+                        c.BuildError = "walls do not enclose the label — fix walls, then CCROOM there";
+                        return;
+                    }
                     var rec = new RoomRecord
                     {
                         Id = Guid.NewGuid(),

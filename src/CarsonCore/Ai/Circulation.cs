@@ -491,7 +491,15 @@ namespace CarsonCore
             Txn.Run((tr, db) =>
             {
                 var targets = new List<FloorTarget>();
-                if (!string.IsNullOrWhiteSpace(floorSpec))
+                if (!string.IsNullOrWhiteSpace(floorSpec) && FloorReader.All(tr, db).Count == 0)
+                {
+                    // A floor spec in a NON-project drawing can only mean the plan on screen —
+                    // analyze the host instead of bouncing to CCLEVEL (field: the first
+                    // analyze_circulation of a fresh design errored; the retry without the
+                    // spec worked, so the tool should have made that hop itself).
+                    targets.Add(new FloorTarget());
+                }
+                else if (!string.IsNullOrWhiteSpace(floorSpec))
                 {
                     FloorTarget? t = FloorReader.Resolve(tr, db, floorSpec, out string err);
                     if (t == null)

@@ -39,13 +39,16 @@ namespace CarsonCore
         private static bool globalDirty;
 
         /// <summary>Markers whose own movement must NOT trigger a wall heal — derived geometry we
-        /// regenerate, plus structural objects (beams/slabs/…) that don't affect wall junctions.</summary>
+        /// regenerate, plus structural objects (beams/slabs/…) that don't affect wall junctions.
+        /// SCHED is here for a field bug: a moved/erased schedule table triggered a heal, whose
+        /// Schedules.Refresh redrew the stack from the stored anchor — the user could neither
+        /// move nor delete the tables (they snapped back on the next idle).</summary>
         private static bool IsDerived(string marker)
             => marker == WallXData.CompMarker || marker == WallXData.RoomMarker
                || marker == WallXData.RoomTagMarker || marker == WallXData.FurnishMarker
                || marker == WallXData.BeamMarker || marker == WallXData.SlabMarker
                || marker == WallXData.PlinthMarker || marker == WallXData.ParapetMarker
-               || marker == WallXData.SectionMarker;
+               || marker == WallXData.SectionMarker || marker == WallXData.SchedMarker;
 
         /// <summary>True while a heal is in progress; events are ignored during this window.</summary>
         public static bool Suspended => suspendDepth > 0;
@@ -234,6 +237,10 @@ namespace CarsonCore
             try
             {
                 if (!e.Erased || !(e.DBObject is Entity ent) || !WallXData.IsOurs(ent))
+                    return;
+                // Erasing a schedule table is an ORDER to remove it, never a reason to heal —
+                // the heal's Refresh used to resurrect the stack instantly (field bug).
+                if (WallXData.Marker(ent) == WallXData.SchedMarker)
                     return;
                 // Delete key on a door/window symbol -> delete the opening; on a stair -> the stair;
                 // on a component -> its record.

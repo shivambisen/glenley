@@ -28,10 +28,11 @@
   body {
     background: var(--bg); color: var(--ink);
     font: 13.5px/1.5 "IBM Plex Mono", "SF Mono", Consolas, monospace;
-    display: flex; flex-direction: column;
+    display: flex; flex-direction: row;   /* toolbox rail on the left | chat column */
     overflow-x: hidden;   /* a dockable palette is narrow — never let anything scroll sideways */
     transition: background .2s, color .2s;
   }
+  #main { flex: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; }
   .pixel { font-family: "Silkscreen", "IBM Plex Mono", Consolas, monospace; letter-spacing: 1px; }
 
   @keyframes blink { 50% { opacity: 0; } }
@@ -130,6 +131,22 @@
   .toolchip.bad { border-left-color: var(--reject-border); color: var(--reject); }
   .cursor::after { content: "▌"; animation: blink 1s step-start infinite; color: var(--faint); }
 
+  /* ---- ask: a question with clickable answer options (ask_user tool) ---- */
+  .askbox {
+    border: 1px solid var(--card-border); border-left: 2px solid var(--accent);
+    background: var(--panel); padding: 10px 12px; max-width: 96%;
+  }
+  .askq { color: var(--ink); font-size: 13.5px; margin-bottom: 9px; white-space: pre-wrap; }
+  .askopts { display: flex; gap: 8px; flex-wrap: wrap; }
+  .askopt {
+    background: var(--chip-bg); border: 1px solid var(--card-border); box-shadow: 2px 2px 0 var(--border);
+    padding: 8px 12px; font-size: 12.5px; color: var(--ink); cursor: pointer; text-align: left;
+    font-family: "IBM Plex Mono", Consolas, monospace;
+  }
+  .askopt:hover:enabled { border-color: var(--ink); }
+  .askopt:disabled { opacity: .45; cursor: default; }
+  .askopt.chosen { border-color: var(--ok-border); color: var(--accent); opacity: 1; }
+
   /* ---- empty state ---- */
   #empty {
     flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
@@ -211,12 +228,148 @@
   .hint span { font-size: 10.5px; color: var(--faint); }
   .hint .disclaim { flex: 1; text-align: center; }
 
+  /* ---- left toolbox: manual drafting rail (Field UX) ----
+     One click = one interactive CC command on the AutoCAD command line — the manual twin of the
+     AI tools, for when drawing it yourself is faster than describing it. Collapsed it is a 44px
+     icon rail; the chevron slides it open to show labels. Grouped: draw / views / rooms /
+     annotate / safety. Buttons grey out while an AI turn owns the drawing. */
+  #toolbox {
+    width: 44px; flex-shrink: 0; display: flex; flex-direction: column;
+    border-right: 1px solid var(--border); background: var(--panel);
+    overflow-y: auto; overflow-x: hidden;
+    -webkit-user-select: none; user-select: none;
+    transition: width .15s ease;
+  }
+  #toolbox.open { width: 150px; }
+  #toolbox::-webkit-scrollbar { width: 4px; }
+  #toolbox::-webkit-scrollbar-thumb { background: var(--scroll); }
+  .tgrp { border-top: 1px solid var(--border); padding: 5px 0 3px; }
+  .tgrp:first-of-type { border-top: none; }
+  .tlbl {
+    display: none; font: 400 7px/1 "Silkscreen", Consolas, monospace; letter-spacing: .8px;
+    color: var(--faint); padding: 3px 0 5px 10px; white-space: nowrap;
+  }
+  #toolbox.open .tlbl { display: block; }
+  .tbtn {
+    display: flex; align-items: center; gap: 9px; width: 100%;
+    padding: 8px 4px 8px 14px; background: none; border: none; border-left: 2px solid transparent;
+    color: var(--muted); cursor: pointer; white-space: nowrap;
+    font: 400 8px/1 "Silkscreen", Consolas, monospace; letter-spacing: .5px;
+  }
+  .tbtn:hover { color: var(--ink); background: var(--chip-bg); border-left-color: var(--accent); }
+  .tbtn svg { flex-shrink: 0; }
+  .tbtn span { display: none; }
+  #toolbox.open .tbtn span { display: inline; }
+  #toolbox.open #tbToggle svg { transform: rotate(180deg); }
+  body.busy .tbtn { opacity: .35; cursor: default; }
+  body.busy .tbtn:hover { color: var(--muted); background: none; border-left-color: transparent; }
+
   .carson-scroll::-webkit-scrollbar, #log::-webkit-scrollbar { width: 7px; }
   .carson-scroll::-webkit-scrollbar-thumb, #log::-webkit-scrollbar-thumb { background: var(--scroll); }
   ::-webkit-scrollbar-track { background: transparent; }
 </style>
 </head>
 <body>
+  <nav id="toolbox">
+    <div class="tgrp">
+      <button class="tbtn" id="tbToggle" title="Expand / collapse the toolbox">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M6 5l6 7-6 7M13 5l6 7-6 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+        <span>TOOLS</span>
+      </button>
+    </div>
+    <div class="tgrp">
+      <div class="tlbl">DRAW</div>
+      <button class="tbtn" data-cmd="CCWALL" title="CCWALL — draw a wall: pick centerline points (options Width / Exterior / Interior / Hatch), Enter finishes; the double-line faces regenerate automatically">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><rect x="3" y="5" width="18" height="14" stroke="currentColor" stroke-width="1.5"></rect><path d="M3 9.7h18M3 14.3h18M9 5v4.7M15 9.7v4.6M9 14.3V19" stroke="currentColor" stroke-width="1.2"></path></svg>
+        <span>WALL</span>
+      </button>
+      <button class="tbtn" data-cmd="CCDOOR" title="CCDOOR — place a door: pick a point on a wall; the wall break and swing symbol regenerate automatically">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M4 20h16" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"></path><path d="M7 20V6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"></path><path d="M7 6a13.5 13.5 0 0 1 12 13.4" stroke="currentColor" stroke-width="1.3" stroke-dasharray="2.4 2.2"></path></svg>
+        <span>DOOR</span>
+      </button>
+      <button class="tbtn" data-cmd="CCWINDOW" title="CCWINDOW — place a window: pick a point on a wall">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><rect x="3" y="9" width="18" height="6" stroke="currentColor" stroke-width="1.5"></rect><path d="M3 12h18" stroke="currentColor" stroke-width="1.2"></path></svg>
+        <span>WINDOW</span>
+      </button>
+      <button class="tbtn" data-cmd="CCCOL" title="CCCOL — place a structural column (rectangular or round); walls de-clash around it automatically">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><rect x="4" y="4" width="16" height="16" stroke="currentColor" stroke-width="1.3" stroke-dasharray="2.2 2"></rect><rect x="8" y="8" width="8" height="8" fill="currentColor"></rect></svg>
+        <span>COLUMN</span>
+      </button>
+      <button class="tbtn" data-cmd="CCSTAIR" title="CCSTAIR — draw a staircase: click the footprint corners; riser/tread solve from the floor height with a live ghost preview">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M3 21h5v-5h5v-5h5V6h3" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"></path></svg>
+        <span>STAIR</span>
+      </button>
+      <button class="tbtn" data-cmd="CCGRID" title="CCGRID — draw a structural grid (column lines + bubbles)">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M9 4v17M17 4v17M3 10h18M3 17h18" stroke="currentColor" stroke-width="1.3" stroke-dasharray="3 2"></path><circle cx="9" cy="4" r="2.2" stroke="currentColor" stroke-width="1.2"></circle></svg>
+        <span>GRID</span>
+      </button>
+    </div>
+    <div class="tgrp">
+      <div class="tlbl">VIEWS</div>
+      <button class="tbtn" data-cmd="CCSECTION" title="CCSECTION — cut a section: pick the cut line in a plan, a viewing direction and a placement point; the view stays live as the model changes">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M12 3v18" stroke="currentColor" stroke-width="1.5" stroke-dasharray="4 2.4"></path><path d="M12 7.5 7 10.2v-5.4z M12 16.5 7 19.2v-5.4z" fill="currentColor"></path></svg>
+        <span>SECTION</span>
+      </button>
+      <button class="tbtn" data-cmd="CCELEVATION" title="CCELEVATION — draw an elevation: choose which face (North/South/East/West) and a placement point; drawn across all building levels">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M3.5 11 12 4.5 20.5 11" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"></path><path d="M6 11v9h12v-9" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"></path><rect x="10.4" y="14" width="3.2" height="6" stroke="currentColor" stroke-width="1.2"></rect></svg>
+        <span>ELEVATION</span>
+      </button>
+      <button class="tbtn" data-cmd="CCSECTIONUPDATE" title="CCSECTIONUPDATE — rebuild every stored section / elevation view from the current model now">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M20 12a8 8 0 1 1-2.4-5.7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"></path><path d="M20.5 2.5v4.6h-4.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+        <span>UPDATE</span>
+      </button>
+    </div>
+    <div class="tgrp">
+      <div class="tlbl">ROOMS</div>
+      <button class="tbtn" data-cmd="CCDETECTROOMS" title="CCDETECTROOMS — create room records from every enclosed wall loop in the drawing">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><rect x="3" y="3" width="13" height="13" stroke="currentColor" stroke-width="1.5"></rect><circle cx="15.5" cy="15.5" r="4" stroke="currentColor" stroke-width="1.5"></circle><path d="M18.5 18.5 22 22" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"></path></svg>
+        <span>DETECT</span>
+      </button>
+      <button class="tbtn" data-cmd="CCROOM" title="CCROOM — define one room: pick a point inside a closed wall loop, then name / type it">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><rect x="4" y="4" width="16" height="16" stroke="currentColor" stroke-width="1.5"></rect><path d="M8 12h8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"></path><path d="M8 15.5h5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"></path></svg>
+        <span>ROOM</span>
+      </button>
+      <button class="tbtn" data-cmd="CCFURNISH" title="CCFURNISH — furnish a room beautifully: pick inside a room; its template is solved to fit (no collisions), ghost-previewed with arrangement cycling, Accept commits">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><rect x="4" y="4" width="16" height="16" stroke="currentColor" stroke-width="1.5"></rect><rect x="7" y="7" width="10" height="6" stroke="currentColor" stroke-width="1.3"></rect><path d="M7 16.5h4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"></path></svg>
+        <span>FURNISH</span>
+      </button>
+      <button class="tbtn" data-cmd="CCHATCH" title="CCHATCH — hatch an area: pick an internal point (boundary is traced), choose pattern + scale">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><rect x="4" y="4" width="16" height="16" stroke="currentColor" stroke-width="1.5"></rect><path d="M4 13.5 13.5 4M4 19 19 4M9.5 20 20 9.5" stroke="currentColor" stroke-width="1.2"></path></svg>
+        <span>HATCH</span>
+      </button>
+    </div>
+    <div class="tgrp">
+      <div class="tlbl">ANNOTATE</div>
+      <button class="tbtn" data-cmd="CCDIM" title="CCDIM — aligned / continuous dimensions">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M4 5v14M20 5v14" stroke="currentColor" stroke-width="1.5"></path><path d="M4 12h16" stroke="currentColor" stroke-width="1.3"></path><path d="M8 9.5 4.7 12 8 14.5M16 9.5l3.3 2.5-3.3 2.5" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"></path></svg>
+        <span>DIM</span>
+      </button>
+      <button class="tbtn" data-cmd="CCTAG" title="CCTAG — leader + text tag">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M4 20l7-7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"></path><circle cx="4" cy="20" r="1.4" fill="currentColor"></circle><path d="M11 13h9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"></path></svg>
+        <span>TAG</span>
+      </button>
+      <button class="tbtn" data-cmd="CCSCHED" title="CCSCHED — door / window / stair schedules, scanned from the model and drawn as tables (re-run to refresh)">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><rect x="3" y="5" width="18" height="14" stroke="currentColor" stroke-width="1.5"></rect><path d="M3 10h18M9.5 5v14M15.5 5v14" stroke="currentColor" stroke-width="1.2"></path></svg>
+        <span>SCHEDULE</span>
+      </button>
+    </div>
+    <div class="tgrp">
+      <div class="tlbl">SAFETY</div>
+      <button class="tbtn" data-cmd="CCWALLHEAL" title="CCWALLHEAL — re-heal all walls: regenerate faces, junction cleanup, column de-clash, opening cuts">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.5"></circle><path d="M12 8v8M8 12h8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"></path></svg>
+        <span>HEAL</span>
+      </button>
+      <button class="tbtn" data-cmd="CCCHECKPOINT" title="CCCHECKPOINT — snapshot the drawing now, so RESTORE can bring it back">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M6 21V4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"></path><path d="M6 5h11l-2.6 3.5L17 12H6" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"></path></svg>
+        <span>CHECKPOINT</span>
+      </button>
+      <button class="tbtn" data-cmd="CCRESTORE" title="CCRESTORE — restore the last checkpoint (undoes the most recent checkpointed change)">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M8 5 4 9l4 4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M4 9h10a6 6 0 1 1 0 12h-3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"></path></svg>
+        <span>RESTORE</span>
+      </button>
+    </div>
+  </nav>
+  <div id="main">
   <header>
     <span class="brand">
       <svg class="mark" width="22" height="22" viewBox="0 0 120 120" aria-hidden="true">
@@ -237,6 +390,7 @@
         <option value="quick">QUICK</option>
         <option value="thinking">THINKING</option>
       </select>
+      <button class="chip" id="acct" style="display:none" title="Carson gateway account — click to sign in with Google / sign out">SIGN IN</button>
       <button class="icon-btn" id="theme" title="Toggle light / dark">
         <svg class="icon-moon" width="13" height="13" viewBox="0 0 24 24" fill="none"><path d="M21 12.5A8.5 8.5 0 1 1 11.5 3 7 7 0 0 0 21 12.5z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"></path></svg>
         <svg class="icon-sun" width="13" height="13" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="4.5" stroke="currentColor" stroke-width="1.6"></circle><path d="M12 2v2.5M12 19.5V22M4.2 4.2l1.8 1.8M18 18l1.8 1.8M2 12h2.5M19.5 12H22M4.2 19.8 6 18M18 6l1.8-1.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"></path></svg>
@@ -301,6 +455,7 @@
       <span id="ctx"></span>
     </div>
   </footer>
+  </div>
 
 <script>
 (function () {
@@ -331,10 +486,22 @@
   var emptyEl = document.getElementById('empty');
   var thinkingEl = document.getElementById('thinking');
 
+  var acctBtn = document.getElementById('acct');
+  var gatewayOn = false;
+  var acctEmail = '';
+  acctBtn.addEventListener('click', function () {
+    if (busy) return;
+    post({ type: acctEmail ? 'logout' : 'login' });
+  });
+
   var brainBtn = document.getElementById('brainBtn');
   var brainOn = false;   // authoritative state comes back in the status event
   brainBtn.addEventListener('click', function () {
-    post({ type: 'brain', value: !brainOn });
+    // Optimistic: flip the icon NOW so the click visibly lands (the field double-toggle came
+    // from clicking again while the round-trip was pending); the status event still wins.
+    brainOn = !brainOn;
+    brainBtn.classList.toggle('on', brainOn);
+    post({ type: 'brain', value: brainOn });
   });
 
   var provider = 'subscription';
@@ -411,6 +578,7 @@
     busy = b;
     input.disabled = b;
     sendBtn.disabled = b;
+    document.body.classList.toggle('busy', b);   // greys the toolbox — the AI turn owns the drawing
     if (!b) { hideThinking(); input.focus(); }
   }
 
@@ -511,7 +679,18 @@
         provider = evt.provider;
         provBtn.textContent = provider === 'api' ? 'API' : 'SUB';
         provBtn.classList.toggle('on', provider === 'api');
-        modelEl.textContent = evt.model;
+        // Gateway mode: the account chip replaces the SUB/API toggle (upstream is the
+        // server's choice); the chip shows who is signed in, or invites sign-in.
+        gatewayOn = !!evt.gateway;
+        acctEmail = evt.account || '';
+        acctBtn.style.display = gatewayOn ? '' : 'none';
+        provBtn.style.display = gatewayOn ? 'none' : '';
+        acctBtn.textContent = acctEmail ? acctEmail.split('@')[0].toUpperCase() : 'SIGN IN';
+        acctBtn.classList.toggle('on', !!acctEmail);
+        acctBtn.title = acctEmail
+          ? 'Signed in to the Carson gateway as ' + acctEmail + ' — click to sign out'
+          : 'Carson gateway — click to sign in with Google';
+        modelEl.textContent = (gatewayOn ? 'gateway · ' : '') + evt.model;
         modeSel.value = evt.mode === 'thinking' ? 'thinking' : 'quick';
         brainOn = !!evt.brain;
         brainBtn.classList.toggle('on', brainOn);
@@ -550,6 +729,39 @@
         // Checkpoint / self-test / restore lines (19e) — in the chat and the log panel.
         addNote(evt.text || '');
         logLine('note', evt.text || '');
+        break;
+      case 'ask':
+        // ask_user tool: the question renders with clickable answer options; a click sends
+        // the option text as the user's next message (free-text stays available in the box).
+        if (current) {
+          current.bubble.classList.remove('cursor');
+          if (!current.text) current.root.remove();
+          current = null;
+        }
+        var am = el('div', 'msg ask', log);
+        var ab = el('div', 'askbox', am);
+        el('div', 'askq', ab).textContent = evt.question || '';
+        var ao = el('div', 'askopts', ab);
+        (evt.options || []).forEach(function (opt) {
+          var ob = el('button', 'askopt', ao);
+          ob.textContent = opt;
+          ob.addEventListener('click', function () {
+            if (busy || ab.classList.contains('answered')) return;
+            ab.classList.add('answered');
+            ob.classList.add('chosen');
+            var bs = ab.querySelectorAll('button');
+            for (var bi = 0; bi < bs.length; bi++) bs[bi].disabled = true;
+            hidePlan();
+            addUser(opt);
+            beginAssistant();
+            setBusy(true);
+            showThinking();
+            post({ type: 'chat', text: opt });
+          });
+        });
+        logLine('note', '? ' + (evt.question || ''));
+        refreshEmpty();
+        scroll();
         break;
       case 'token_usage':
         usage = evt;
@@ -632,6 +844,20 @@
   document.getElementById('pickPt').addEventListener('click', function () { post({ type: 'pickpt' }); });
   document.getElementById('pickRect').addEventListener('click', function () { post({ type: 'pickrect' }); });
   document.getElementById('pickSel').addEventListener('click', function () { post({ type: 'picksel' }); });
+
+  // ---- left toolbox: one click = one manual CC command in AutoCAD ----
+  document.getElementById('tbToggle').addEventListener('click', function () {
+    document.getElementById('toolbox').classList.toggle('open');
+  });
+  var tbtns = document.querySelectorAll('.tbtn[data-cmd]');
+  for (var t = 0; t < tbtns.length; t++) {
+    tbtns[t].addEventListener('click', function () {
+      if (busy) return;   // a running AI turn owns the drawing — the buttons are greyed too
+      var cmd = this.getAttribute('data-cmd');
+      logLine('', '▶ ' + cmd + ' — follow the prompts on the AutoCAD command line');
+      post({ type: 'command', name: cmd });
+    });
+  }
 
   // suggestion chips fill the box and send straight away
   var sugs = document.querySelectorAll('#empty .sug');

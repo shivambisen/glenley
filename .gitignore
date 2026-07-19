@@ -12,3 +12,7 @@ load/
 # NuGet
 packages/
 *.nupkg
+
+# Carson Gateway (server/)
+server/.env
+server/data/

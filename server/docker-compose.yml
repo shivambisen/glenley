@@ -1,0 +1,18 @@
+# Carson Gateway — dev deployment on EC2.
+#   1. copy .env.example to .env and fill it in
+#   2. docker compose up -d --build
+services:
+  carson-gateway:
+    build: .
+    container_name: carson-gateway
+    ports:
+      # 80 → the plain domain URL (http://www.glenley.in); 8080 kept for direct-IP testing.
+      - "80:8080"
+      - "8080:8080"
+    env_file: .env
+    volumes:
+      # The Claude Code login on this box — the subscription upstream reads AND refreshes it.
+      - ${HOME}/.claude:/claude
+      # Request logs: SQLite summary DB + per-day JSONL with full request bodies.
+      - ./data:/data
+    restart: unless-stopped

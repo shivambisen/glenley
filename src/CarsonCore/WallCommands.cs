@@ -149,6 +149,7 @@ namespace CarsonCore
                     {
                         fid = WallBuilder.CreateAxis(t, d, filePts, width, role, fill);
                         WallHealer.HealAll(t, d);
+                        RoomBuilder.RefreshDb(t, d);   // the floor's rooms follow its walls
                     });
                     if (ok)
                         ed.WriteMessage($"\nWall {fid:N} drawn into {hit.File} ({role}, w {width:0.#}) — " +

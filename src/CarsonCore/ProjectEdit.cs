@@ -70,19 +70,42 @@ namespace CarsonCore
                 string full;
                 try { full = Path.GetFullPath(p); } catch { continue; }
                 if (!floorByPath.TryGetValue(full, out string rel)) continue;
+                // FIELD FIX — an EMPTY floor xref (freshly scaffolded, nothing drawn yet) has no
+                // usable extents, so it was skipped and the first walls "drawn on the new floor"
+                // silently landed in the HOST instead of the floor file. Until real geometry
+                // exists (or while it is still tiny), the floor claims a working square around
+                // its insertion point — draw over the xref's spot and it routes correctly.
+                const double emptyClaim = 12000.0;
+                bool contains;
+                double area;
                 try
                 {
                     Extents3d ex = br.GeometricExtents;
-                    if (pick.X < ex.MinPoint.X - margin || pick.X > ex.MaxPoint.X + margin
-                        || pick.Y < ex.MinPoint.Y - margin || pick.Y > ex.MaxPoint.Y + margin) continue;
-                    double area = (ex.MaxPoint.X - ex.MinPoint.X) * (ex.MaxPoint.Y - ex.MinPoint.Y);
-                    if (area < bestArea)
+                    double w = ex.MaxPoint.X - ex.MinPoint.X, h = ex.MaxPoint.Y - ex.MinPoint.Y;
+                    if (w >= 2000 || h >= 2000)
                     {
-                        bestArea = area;
-                        best = new FloorHit { File = rel, AbsPath = full, Offset = br.Position.GetAsVector() };
+                        contains = pick.X >= ex.MinPoint.X - margin && pick.X <= ex.MaxPoint.X + margin
+                                && pick.Y >= ex.MinPoint.Y - margin && pick.Y <= ex.MaxPoint.Y + margin;
+                        area = w * h;
+                    }
+                    else
+                    {
+                        contains = Math.Abs(pick.X - br.Position.X) <= emptyClaim
+                                && Math.Abs(pick.Y - br.Position.Y) <= emptyClaim;
+                        area = 4 * emptyClaim * emptyClaim;
                     }
                 }
-                catch { /* an unloaded/empty xref has no extents — skip */ }
+                catch
+                {
+                    contains = Math.Abs(pick.X - br.Position.X) <= emptyClaim
+                            && Math.Abs(pick.Y - br.Position.Y) <= emptyClaim;
+                    area = 4 * emptyClaim * emptyClaim;
+                }
+                if (contains && area < bestArea)
+                {
+                    bestArea = area;
+                    best = new FloorHit { File = rel, AbsPath = full, Offset = br.Position.GetAsVector() };
+                }
             }
             return best;
         }

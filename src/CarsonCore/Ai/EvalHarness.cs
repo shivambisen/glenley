@@ -55,6 +55,9 @@ namespace CarsonCore
             CirculationPureCases(r);
             PlacementPureCases(r);
             AdvisorPureCases(r);
+            FieldFixPureCases(r);
+            SheetCases(r);      // side databases + temp files only — needs no synthetic model
+            SchedCases(r);      // side database only — schedule delete/move semantics
             bool synthetic = ModelCases(r);
             if (synthetic)
             {
@@ -64,6 +67,7 @@ namespace CarsonCore
                 IngestToolCases(r);
                 CirculationBuildCase(r);
                 AdvisorBuildCase(r);
+                FieldFixCases(r);   // LAST: detect_rooms fills every roomless loop in the drawing
             }
             else
             {
@@ -162,6 +166,20 @@ namespace CarsonCore
                     "unknown tool did not refuse: " + Trunc(res));
             });
 
+            Case(r, "registry: ask_user needs options; file/tab tools are headless-gated", () =>
+            {
+                string ask = ToolRegistry.Execute("ask_user",
+                    new JsonObject { ["question"] = "Which room?" });
+                string create = ToolRegistry.Execute("create_drawing", new JsonObject());
+                string sw = ToolRegistry.Execute("switch_drawing",
+                    new JsonObject { ["name"] = "zzz-not-a-tab" });
+                return Expect(ask.StartsWith("error", StringComparison.OrdinalIgnoreCase)
+                              && ask.Contains("options")
+                              && create.StartsWith("error", StringComparison.OrdinalIgnoreCase)
+                              && sw.StartsWith("error", StringComparison.OrdinalIgnoreCase),
+                    $"ask='{Trunc(ask)}' create='{Trunc(create)}' switch='{Trunc(sw)}'");
+            });
+
             Case(r, "registry: apply_lsp_edit is confirm-gated", () =>
             {
                 string res = ToolRegistry.Execute("apply_lsp_edit",
@@ -184,7 +202,9 @@ namespace CarsonCore
                        && !ToolRegistry.IsMutating("ingest_stage")       // session-only
                        && ToolRegistry.IsMutating("ingest_build")        // materializes
                        && ToolRegistry.StagesOnly("ingest_image_plan")   // self-test exempt
-                       && !ToolRegistry.StagesOnly("draw_wall");
+                       && !ToolRegistry.StagesOnly("draw_wall")
+                       && ToolRegistry.IsMutating("export_sheets")       // writes a file (checkpointed)
+                       && ToolRegistry.StagesOnly("export_sheets");      // …but moves no drawing count
                 return Expect(ok, "a tool is classified on the wrong side of the mutation gate");
             });
 
@@ -722,6 +742,144 @@ namespace CarsonCore
                               && noteStr.Contains("printed dimensions drive"),
                     $"walls={walls.Count} square={square} extX={exX:0} extY={exY:0} " +
                     $"room={(room == null ? "none" : room.Name)} notes='{Trunc(noteStr)}'");
+            });
+
+            Case(r, "vision: room boxes parse; written sizes parsed by the tool (feet-inches)", () =>
+            {
+                ImagePlan.PlanData d = ImagePlan.Parse(ImageSample.RoomsJson);
+                if (d.Rooms.Count != 3 || d.Rooms[2].Name != "KITCHEN"
+                    || d.Rooms[2].SizeText != "4000 x 3000")
+                    return $"rooms={d.Rooms.Count}";
+                if (!ImagePlan.TryParseSizePair("9'-4\" x 10'-6\"", out double a, out double b))
+                    return "the feet-inches size pair did not parse";
+                if (Math.Abs(a - 2844.8) > 0.5 || Math.Abs(b - 3200.4) > 0.5)
+                    return $"a={a:0.#} b={b:0.#}";
+                if (ImagePlan.TryParseSizePair("no size here", out _, out _))
+                    return "garbage was accepted as a size pair (must fail closed)";
+                return null;
+            });
+
+            Case(r, "vision: a wall the trace MISSED is drafted from the room box; door hole stays open", () =>
+            {
+                // The field failure: a busy sketch defeats the wall trace, rooms never close, and
+                // the staged plan comes out unlike the photo — yet the sketch names every room.
+                var d = new ImagePlan.PlanData();
+                d.Walls.Add(new ImagePlan.AiWall { X1 = 100, Y1 = 100, X2 = 300, Y2 = 100 });
+                d.Walls.Add(new ImagePlan.AiWall { X1 = 100, Y1 = 100, X2 = 100, Y2 = 400 });
+                d.Walls.Add(new ImagePlan.AiWall { X1 = 300, Y1 = 100, X2 = 300, Y2 = 190 });
+                d.Walls.Add(new ImagePlan.AiWall { X1 = 300, Y1 = 260, X2 = 300, Y2 = 400 });  // 70 px door hole above
+                d.Rooms.Add(new ImagePlan.AiRoom { X1 = 100, Y1 = 100, X2 = 300, Y2 = 400, Name = "STORE" });
+                int drafted = ImagePlan.SynthesizeWalls(d, 15.0, 50.0, 260.0, 50.0, out int tees);
+                ImagePlan.AiWall sw = d.Walls.FirstOrDefault(w => w.Synth);
+                bool bottom = sw != null && Math.Abs(sw.Y1 - 400) < 1e-6 && Math.Abs(sw.Y2 - 400) < 1e-6
+                              && Math.Abs(Math.Min(sw.X1, sw.X2) - 100) < 1e-6
+                              && Math.Abs(Math.Max(sw.X1, sw.X2) - 300) < 1e-6;
+                return Expect(drafted == 1 && tees == 0 && d.Walls.Count == 5 && bottom,
+                    $"drafted={drafted} tees={tees} walls={d.Walls.Count} bottom={bottom}");
+            });
+
+            Case(r, "vision: sloppy box edges snap/merge onto the real wall (no sliver rooms)", () =>
+            {
+                // Field failure: the vision box's edge sat a few hundred mm off the traced wall
+                // (or off the neighbour room's shared edge), so a SECOND parallel wall was
+                // drafted — overlapping walls and a 1.2 m² sliver "kitchen" fenced between them.
+                var d = new ImagePlan.PlanData();
+                d.Walls.Add(new ImagePlan.AiWall { X1 = 100, Y1 = 100, X2 = 500, Y2 = 100 });  // top
+                d.Walls.Add(new ImagePlan.AiWall { X1 = 100, Y1 = 100, X2 = 100, Y2 = 400 });  // left
+                d.Walls.Add(new ImagePlan.AiWall { X1 = 300, Y1 = 100, X2 = 300, Y2 = 400 });  // mid
+                d.Walls.Add(new ImagePlan.AiWall { X1 = 500, Y1 = 100, X2 = 500, Y2 = 400 });  // right
+                // Bottom wall missing; A's right edge reads 30 px off the mid wall, the two
+                // bottom edges read 10 px apart (395 vs 405).
+                d.Rooms.Add(new ImagePlan.AiRoom { X1 = 100, Y1 = 100, X2 = 330, Y2 = 395, Name = "A" });
+                d.Rooms.Add(new ImagePlan.AiRoom { X1 = 330, Y1 = 100, X2 = 500, Y2 = 405, Name = "B" });
+                int drafted = ImagePlan.SynthesizeWalls(d, 15.0, 50.0, 260.0, 50.0, out int tees);
+                List<ImagePlan.AiWall> synth = d.Walls.Where(w => w.Synth).ToList();
+                bool one = synth.Count == 1 && Math.Abs(synth[0].Y1 - 400) < 1e-6
+                           && Math.Abs(Math.Min(synth[0].X1, synth[0].X2) - 100) < 1e-6
+                           && Math.Abs(Math.Max(synth[0].X1, synth[0].X2) - 500) < 1e-6;
+                bool snapped = Math.Abs(d.Rooms[0].X2 - 300) < 1e-6
+                               && Math.Abs(d.Rooms[1].X1 - 300) < 1e-6;
+                return Expect(drafted == 1 && tees == 0 && one && snapped,
+                    $"drafted={drafted} tees={tees} synth={synth.Count} " +
+                    $"A.X2={d.Rooms[0].X2:0.#} B.X1={d.Rooms[1].X1:0.#}");
+            });
+
+            Case(r, "vision: an unappliable written size is flagged BY NAME, not staged silently", () =>
+            {
+                // KITCHEN's box edge sits 550 mm off the real wall — beyond the snap, so the run
+                // it implies is a SHADOW of the traced wall (suppressed, no sliver), and its
+                // written 3500 mm cannot reach the grid: the dry run must say so by name.
+                var data = new ImagePlan.PlanData();
+                double[][] tw =
+                {
+                    new[] { 100.0, 100, 900, 100 }, new[] { 900.0, 100, 900, 700 },
+                    new[] { 900.0, 700, 100, 700 }, new[] { 100.0, 700, 100, 100 },
+                    new[] { 560.0, 100, 560, 700 },
+                };
+                foreach (double[] w in tw)
+                    data.Walls.Add(new ImagePlan.AiWall { X1 = w[0], Y1 = w[1], X2 = w[2], Y2 = w[3] });
+                data.Rooms.Add(new ImagePlan.AiRoom
+                { X1 = 100, Y1 = 100, X2 = 505, Y2 = 700, Name = "KITCHEN", SizeText = "3500 x 6000" });
+                data.Rooms.Add(new ImagePlan.AiRoom
+                { X1 = 560, Y1 = 100, X2 = 900, Y2 = 700, Name = "HALL", SizeText = "3400 x 6000" });
+                var map = new ImagePlan.PxMap(Point3d.Origin, 10.0, 800.0);
+                List<string> notes = ImageCommands.InstallRectifier(map, data);
+                CandidateModel m = IngestClassifier.Classify(ImagePlan.ToShapes(data, map),
+                    new Calibration { Factor = 1.0, Method = "image (canned)" },
+                    new IIngestRule[] { new SingleLineNetworkRule(230, 115),
+                                        new ImagePointsRule(data, map) });
+                int walls = m.Items.Count(c => c.Kind == CandidateKind.Wall);
+                string noteStr = string.Join(" ", notes);
+                return Expect(walls == 5   // the shadow run was suppressed — no duplicate wall
+                              && noteStr.Contains("ROOM SIZE MISMATCH: 'KITCHEN'")
+                              && !noteStr.Contains("'HALL'"),
+                    $"walls={walls} notes='{Trunc(noteStr)}'");
+            });
+
+            Case(r, "vision: under-traced plan -> rooms recovered at their WRITTEN sizes, all named", () =>
+            {
+                // The trace misses the BED/KITCHEN wall and draws the interior wall 200 mm off;
+                // the room boxes must draft the missing run, the written sizes must pull the wall
+                // onto the true grid, and KITCHEN (named only by its box) must stay a named room.
+                ImagePlan.PlanData data = ImagePlan.Parse(ImageSample.RoomsJson);
+                var map = new ImagePlan.PxMap(Point3d.Origin, ImageSample.RoomsMmPerPx,
+                                              ImageSample.RoomsHpx);
+                List<string> notes = ImageCommands.InstallRectifier(map, data);
+                CandidateModel m = IngestClassifier.Classify(ImagePlan.ToShapes(data, map),
+                    new Calibration { Factor = 1.0, Method = "image (canned)" },
+                    new IIngestRule[] { new SingleLineNetworkRule(230, 115),
+                                        new ImagePointsRule(data, map) });
+                m.Notes.InsertRange(0, notes);
+                m.Notes.AddRange(ImagePlan.CoverageNotes(data, map, m));
+
+                List<Candidate> walls = m.Items.Where(c => c.Kind == CandidateKind.Wall).ToList();
+                List<Candidate> rooms = m.Items.Where(c => c.Kind == CandidateKind.Room).ToList();
+                Candidate part = walls.FirstOrDefault(c => c.Path.Count >= 2
+                    && c.Note.Contains("drafted from the room box")
+                    && Math.Abs(c.Path[0].Y - 4000) < 5
+                    && Math.Abs(WallBuilder.TotalLength(c.Path) - 4000) < 5);
+                Candidate vert = walls.FirstOrDefault(c => c.Path.Count >= 2
+                    && Math.Abs(c.Path[0].X - 5000) < 5
+                    && Math.Abs(WallBuilder.TotalLength(c.Path) - 6000) < 5);
+                Candidate door = m.Items.FirstOrDefault(c => c.Kind == CandidateKind.Opening
+                                                             && c.Family == "door");
+                string noteStr = string.Join(" ", m.Notes);
+                return Expect(walls.Count == 6
+                              && part != null && part.Confidence <= 0.65 + 1e-9
+                              && vert != null   // the written 4000 pulled it off its drawn 5200
+                              && rooms.Count == 3
+                              && rooms.Any(c => c.Name == "LIVING")
+                              && rooms.Any(c => c.Name == "BED ROOM")
+                              && rooms.Any(c => c.Name == "KITCHEN")
+                              && door != null && Math.Abs(door.Width - 900) < 5
+                              && door.Note.Contains("AI vision")
+                              && noteStr.Contains("DRAFTED")
+                              && noteStr.Contains("room size(s) written on the plan")
+                              && noteStr.Contains("all 3 room label(s)")
+                              && !noteStr.Contains("MERGED LOOP"),
+                    $"walls={walls.Count} part={(part == null ? "none" : "ok")} " +
+                    $"vert={(vert == null ? "none" : "ok")} rooms=[{string.Join(",", rooms.Select(c => c.Name))}] " +
+                    $"door={(door == null ? "none" : door.Width.ToString("0"))} notes='{Trunc(noteStr)}'");
             });
 
             Case(r, "door swing: leaf opens INTO the room; AI hint + corner hinge respected", () =>
@@ -1735,9 +1893,14 @@ namespace CarsonCore
                     ["element"] = "stair",
                     ["width"] = 1000,
                     ["depth"] = 2000,
+                    // The tool raises the 2000 depth to the solver's real straight-run (~4540 at
+                    // H3000), which fits this 5800x3800 room only horizontally — so both
+                    // candidates hug the long south/north walls: rect inside the room AND a
+                    // flight along a wall (the site guard refuses both a body on the shell and a
+                    // free-standing stair in the middle of the room).
                     ["points"] = new JsonArray
                     {
-                        new JsonArray { 121000.0, 2000.0 }, new JsonArray { 124500.0, 2000.0 },
+                        new JsonArray { 123000.0, 700.0 }, new JsonArray { 123000.0, 3300.0 },
                     },
                 });
                 if (!brief.Contains("RECOMMENDATION"))
@@ -1764,18 +1927,659 @@ namespace CarsonCore
                     return "the session must close after a successful placement";
 
                 StairRecord? built = Txn.Run((tr, db) => StairStore.LoadAll(tr, db)
-                    .FirstOrDefault(x => x.Path.Count > 0 && x.Path[0].X > 119000));
+                    .FirstOrDefault(x => x.Path.Count > 0 && x.Path[0].X > 119000 && x.Path[0].X < 127000));
                 if (built == null)
                     return "no stair record found in the x≈120000 region";
-                Point3d mid = built.Path[0] + (built.Path[built.Path.Count - 1] - built.Path[0]) * 0.5;
+                // The BODY (walk centerline) must sit centred on the approved ghost rect — the
+                // corner path is the rect's edge by design, so compare the centerline midpoint.
+                List<Point3d> bcl = StairPath.Centerline(built.Path, built.Width, built.Side);
+                Point3d mid = bcl[0] + (bcl[bcl.Count - 1] - bcl[0]) * 0.5;
                 return Expect(mid.DistanceTo(picked) < 1.0,
-                    $"the stair was not placed at the picked option's stored point: built mid " +
+                    $"the stair body is not centred on the picked option's stored point: body mid " +
                     $"({mid.X:0},{mid.Y:0}) vs picked ({picked.X:0},{picked.Y:0})");
             });
         }
 
         private static int CountStairs()
             => Txn.Run((tr, db) => StairStore.LoadAll(tr, db).Count);
+
+        // ---- field fixes (thinking-termination transcript): stream assembly, pure ----
+
+        private static void FieldFixPureCases(Result r)
+        {
+            Case(r, "field: thinking blocks survive the stream into the history (signature intact)", () =>
+            {
+                JsonArray blocks = LlmClient.ParseSseForTest(new[]
+                {
+                    "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}",
+                    "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan the shell first\"}}",
+                    "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-abc123\"}}",
+                    "{\"type\":\"content_block_stop\",\"index\":0}",
+                    "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"draw_wall\"}}",
+                    "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}",
+                    "{\"type\":\"content_block_stop\",\"index\":1}",
+                    "{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"opaque\"}}",
+                    "{\"type\":\"content_block_stop\",\"index\":2}",
+                });
+                if (blocks.Count != 3)
+                    return $"expected 3 preserved blocks (thinking, tool_use, redacted), got {blocks.Count} — " +
+                           "dropping thinking blocks is what terminated thinking-mode turns";
+                var think = blocks[0] as JsonObject;
+                if (think?["type"]?.GetValue<string>() != "thinking"
+                    || think["thinking"]?.GetValue<string>() != "plan the shell first"
+                    || think["signature"]?.GetValue<string>() != "sig-abc123")
+                    return "the thinking block lost its text or signature: " + blocks[0]?.ToJsonString();
+                if ((blocks[1] as JsonObject)?["type"]?.GetValue<string>() != "tool_use")
+                    return "the tool_use block after thinking was lost";
+                var red = blocks[2] as JsonObject;
+                return Expect(red?["type"]?.GetValue<string>() == "redacted_thinking"
+                              && red["data"]?.GetValue<string>() == "opaque",
+                    "the redacted_thinking block must pass through verbatim: " + blocks[2]?.ToJsonString());
+            });
+
+            // FIELD REGRESSION — the self-test gate compared COUNTS only, so a successful wall
+            // MOVE (edit_wall keeps every count identical) read as "drawing unchanged", the model
+            // was told its real edit failed, and the session spiralled into delete/re-create
+            // churn. The metrics now carry a geometric fingerprint.
+            Case(r, "field: the self-test metrics detect a pure MOVE, not just a count change", () =>
+            {
+                FloorModel a = PlacementSample.WithWindows();
+                FloorModel b = PlacementSample.WithWindows();
+                if (Executor.GeoFingerprint(a) != Executor.GeoFingerprint(b))
+                    return "identical plans must fingerprint identically";
+                b.Walls[0].Centerline[0] = b.Walls[0].Centerline[0] + new Vector3d(50, 0, 0);
+                return Expect(Executor.GeoFingerprint(a) != Executor.GeoFingerprint(b),
+                    "a 50 mm wall move left the fingerprint unchanged — edit_wall would self-test " +
+                    "as 'no change' again");
+            });
+
+            // FIELD REGRESSION — the AI proposed a 1000x3000 stair at H3000; the engine honestly
+            // placed 11/16 treads and the "successful" stair reached nowhere. Stair proposals now
+            // size the run from the solver.
+            Case(r, "field: stair proposals size the run from the solver (no 11/16-tread stairs)", () =>
+            {
+                (double w1, double d1, string n1) = Advisor.StairFootprint("stair", 1000, 3000);
+                if (w1 != 1000 || d1 < 4000 || n1.Length == 0)
+                    return $"a 3000 run at H3000 must be raised to the solved length (~4540): got {d1:0}, " +
+                           $"note '{Trunc(n1)}'";
+                (double w2, double d2, string n2) = Advisor.StairFootprint("stair", 1000, 5000);
+                if (d2 != 5000 || n2.Length != 0)
+                    return "an already-long run must pass through untouched";
+                (double w3, double d3, string n3) = Advisor.StairFootprint("column", 400, 400);
+                return Expect(w3 == 400 && d3 == 400 && n3.Length == 0,
+                    "non-stair elements must pass through untouched");
+            });
+        }
+
+        // ---- field fixes (house-design transcript): rooms from walls + geometry-rich summary ----
+
+        private static void FieldFixCases(Result r)
+        {
+            Case(r, "field: detect_rooms turns wall loops into rooms + corridor typing; idempotent", () =>
+            {
+                WallReactor.Suspend();
+                try
+                {
+                    Txn.Run((tr, db) =>
+                    {
+                        WallBuilder.CreateAxis(tr, db, new List<Point3d>
+                        {
+                            new Point3d(140000, 0, 0), new Point3d(148000, 0, 0), new Point3d(148000, 5000, 0),
+                            new Point3d(140000, 5000, 0), new Point3d(140000, 0, 0),
+                        }, 200, "EXT-WALLS", false);
+                        // A 1500-wide strip along the south: the corridor-shaped loop.
+                        WallBuilder.CreateAxis(tr, db, new List<Point3d>
+                        {
+                            new Point3d(140000, 1500, 0), new Point3d(148000, 1500, 0),
+                        }, 150, "INT-WALLS", false);
+                        WallBuilder.CreateAxis(tr, db, new List<Point3d>
+                        {
+                            new Point3d(144000, 1500, 0), new Point3d(144000, 5000, 0),
+                        }, 150, "INT-WALLS", false);
+                        WallHealer.HealAll(tr, db);
+                    });
+                }
+                finally { WallReactor.Resume(); }
+
+                int Before() => Txn.Run((tr, db) => RoomStore.LoadAll(tr, db)
+                    .Count(x => x.Boundary.Count >= 3 && RoomGeometry.Centroid(x.Boundary).X > 139000));
+
+                int before = Before();
+                string report = ToolRegistry.Execute("detect_rooms", new JsonObject());
+                if (report.StartsWith("error", StringComparison.OrdinalIgnoreCase))
+                    return "detect_rooms failed: " + Trunc(report);
+                int made = Before() - before;
+                if (made != 3)
+                    return $"expected 3 rooms in the x≈140000 layout (corridor + 2 rooms), got {made}";
+                bool corridorTyped = Txn.Run((tr, db) => RoomStore.LoadAll(tr, db)
+                    .Any(x => x.Type == "corridor" && x.Boundary.Count >= 3
+                              && RoomGeometry.Centroid(x.Boundary).X > 139000
+                              && RoomGeometry.Centroid(x.Boundary).Y < 1500));
+                if (!corridorTyped)
+                    return "the 1500-wide strip was not typed as a corridor";
+
+                string again = ToolRegistry.Execute("detect_rooms", new JsonObject());
+                if (Before() != before + 3)
+                    return "re-running detect_rooms duplicated rooms (idempotence broken)";
+                return Expect(again.Contains("already"),
+                    "the idempotent re-run must SAY the loops are already covered: " + Trunc(again));
+            });
+
+            Case(r, "field: the drawing summary carries the host plan's geometry (no .lsp spelunking)", () =>
+            {
+                string s = DrawingSummary.Build();
+                if (!s.Contains("PLAN CONTENTS"))
+                    return "no PLAN CONTENTS block for a host-resident plan";
+                return Expect(s.Contains("walls:") && s.Contains("->"),
+                    "the summary lacks wall centerline coordinates: " + Trunc(s));
+            });
+
+            Case(r, "field: an impossible stair cannot be BUILT (wall-cross + wall-facing entry refused)", () =>
+            {
+                WallReactor.Suspend();
+                try
+                {
+                    Txn.Run((tr, db) =>
+                    {
+                        WallBuilder.CreateAxis(tr, db, new List<Point3d>
+                        {
+                            new Point3d(160000, 0, 0), new Point3d(166000, 0, 0), new Point3d(166000, 4000, 0),
+                            new Point3d(160000, 4000, 0), new Point3d(160000, 0, 0),
+                        }, 200, "EXT-WALLS", false);
+                        WallBuilder.CreateAxis(tr, db, new List<Point3d>
+                        {
+                            new Point3d(163000, 0, 0), new Point3d(163000, 4000, 0),
+                        }, 150, "INT-WALLS", false);
+                        RoomStore.Save(tr, db, new RoomRecord
+                        {
+                            Id = Guid.NewGuid(), Name = "Room A", Type = "living",
+                            Seed = new Point3d(161500, 2000, 0),
+                            Boundary = new List<Point3d>
+                            {
+                                new Point3d(160100, 100, 0), new Point3d(162925, 100, 0),
+                                new Point3d(162925, 3900, 0), new Point3d(160100, 3900, 0),
+                            },
+                        });
+                        RoomStore.Save(tr, db, new RoomRecord
+                        {
+                            Id = Guid.NewGuid(), Name = "Room B", Type = "bedroom",
+                            Seed = new Point3d(164500, 2000, 0),
+                            Boundary = new List<Point3d>
+                            {
+                                new Point3d(163075, 100, 0), new Point3d(165900, 100, 0),
+                                new Point3d(165900, 3900, 0), new Point3d(163075, 3900, 0),
+                            },
+                        });
+                        WallHealer.HealAll(tr, db);
+                    });
+                }
+                finally { WallReactor.Resume(); }
+
+                // (a) the body would run straight THROUGH the internal wall — refused on any side.
+                string cross = Txn.Run((tr, db) => StairCommands.CreateStair(tr, db,
+                    new List<Point3d> { new Point3d(161000, 2000, 0), new Point3d(165000, 2000, 0) },
+                    3000, 1000, 0));
+                if (!cross.StartsWith("error", StringComparison.OrdinalIgnoreCase) || !cross.Contains("CROSS"))
+                    return "a stair through a wall was not refused: " + Trunc(cross);
+
+                // (b) the first riser backs onto the west wall — nobody could step on. Refused.
+                string facing = Txn.Run((tr, db) => StairCommands.CreateStair(tr, db,
+                    new List<Point3d> { new Point3d(160400, 2000, 0), new Point3d(162800, 2000, 0) },
+                    3000, 1000, 0));
+                if (!facing.StartsWith("error", StringComparison.OrdinalIgnoreCase) || !facing.Contains("ENTRY"))
+                    return "a stair whose entry faces the wall was not refused: " + Trunc(facing);
+
+                // (c) a clean flight ALONG the internal wall still builds (the site guard also
+                // requires the body to hug a wall now — a mid-room flight is FREE-STANDING).
+                string ok = Txn.Run((tr, db) => StairCommands.CreateStair(tr, db,
+                    new List<Point3d> { new Point3d(162800, 700, 0), new Point3d(162800, 3300, 0) },
+                    3000, 1000, 0));
+                return Expect(ok.StartsWith("stair created", StringComparison.OrdinalIgnoreCase),
+                    "the legitimate in-room stair was blocked by the site guard: " + Trunc(ok));
+            });
+
+            Case(r, "field: create_room over an existing room REPLACES it in place (no stacked duplicate)", () =>
+            {
+                int Count() => Txn.Run((tr, db) => RoomStore.LoadAll(tr, db)
+                    .Count(x => x.Boundary.Count >= 3 && RoomGeometry.Centroid(x.Boundary).X > 159000
+                                                      && RoomGeometry.Centroid(x.Boundary).X < 163000));
+                int before = Count();
+                string result = ToolRegistry.Execute("create_room", new JsonObject
+                {
+                    ["name"] = "Studio",
+                    ["room_type"] = "living",
+                    ["corners"] = new JsonArray
+                    {
+                        new JsonArray { 160100.0, 100.0 }, new JsonArray { 162925.0, 100.0 },
+                        new JsonArray { 162925.0, 3900.0 }, new JsonArray { 160100.0, 3900.0 },
+                    },
+                });
+                if (result.StartsWith("error", StringComparison.OrdinalIgnoreCase))
+                    return "create_room failed: " + Trunc(result);
+                if (!result.Contains("replaced the existing"))
+                    return "the result must SAY it replaced the covered room: " + Trunc(result);
+                if (Count() != before)
+                    return $"a duplicate room record was stacked ({before} -> {Count()})";
+                return Expect(Txn.Run((tr, db) => RoomStore.LoadAll(tr, db)
+                        .Any(x => x.Name == "Studio")) &&
+                    !Txn.Run((tr, db) => RoomStore.LoadAll(tr, db).Any(x => x.Name == "Room A")),
+                    "the covered 'Room A' record was not renamed to 'Studio' in place");
+            });
+
+            // FIELD REGRESSION (boundary dialog) — create_room without corners and the hatch_area
+            // fallback used Editor.TraceBoundary; every failed trace popped AutoCAD's modal
+            // "Boundary Definition Error" dialog (twice per attempt with the zoom-retry), which
+            // the field user hit over and over while the agent worked. Both now walk the stored
+            // wall centerline graph — provable HERE precisely because no view exists headless:
+            // the old path could never have passed this.
+            Case(r, "field: create_room/hatch_area derive the loop from the WALL GRAPH (no screen trace)", () =>
+            {
+                WallReactor.Suspend();
+                try
+                {
+                    Txn.Run((tr, db) =>
+                    {
+                        WallBuilder.CreateAxis(tr, db, new List<Point3d>
+                        {
+                            new Point3d(180000, 0, 0), new Point3d(188000, 0, 0), new Point3d(188000, 5000, 0),
+                            new Point3d(180000, 5000, 0), new Point3d(180000, 0, 0),
+                        }, 200, "EXT-WALLS", false);
+                        WallBuilder.CreateAxis(tr, db, new List<Point3d>
+                        {
+                            new Point3d(183000, 0, 0), new Point3d(183000, 5000, 0),
+                        }, 150, "INT-WALLS", false);
+                        WallHealer.HealAll(tr, db);
+                    });
+                }
+                finally { WallReactor.Resume(); }
+
+                string room = ToolRegistry.Execute("create_room", new JsonObject
+                { ["x"] = 181500.0, ["y"] = 2500.0, ["name"] = "Graph Room", ["room_type"] = "living" });
+                if (room.StartsWith("error", StringComparison.OrdinalIgnoreCase))
+                    return "create_room without corners must resolve the loop from the wall graph: " + Trunc(room);
+                bool saved = Txn.Run((tr, db) => RoomStore.LoadAll(tr, db).Any(x => x.Name == "Graph Room"
+                    && x.Boundary.Count >= 4
+                    && RoomGeometry.Contains(x.Boundary, new Point3d(181500, 2500, 0))));
+                if (!saved)
+                    return "the graph-derived room record is missing or does not contain its seed";
+
+                string hatched = ToolRegistry.Execute("hatch_area", new JsonObject
+                { ["x"] = 185500.0, ["y"] = 2500.0, ["pattern"] = "ANSI31" });
+                if (hatched.StartsWith("error", StringComparison.OrdinalIgnoreCase)
+                    || !hatched.Contains("enclosed wall loop"))
+                    return "hatch_area must fall back to the wall-graph loop on the roomless side: " + Trunc(hatched);
+
+                string outside = ToolRegistry.Execute("create_room", new JsonObject
+                { ["x"] = 179000.0, ["y"] = 2500.0 });
+                return Expect(outside.StartsWith("error", StringComparison.OrdinalIgnoreCase)
+                              && outside.Contains("corners"),
+                    "a point in no loop must fail closed and teach the corners fallback: " + Trunc(outside));
+            });
+
+            // FIELD RULES (stair form) — a house stair is a folded U unless the user explicitly
+            // asks for another shape, it lives INSIDE the plan, and one long side must run along
+            // a wall (exterior preferred). The U is synthesized by the ENGINE from two points;
+            // free-standing placements are refused by the site guard from any caller.
+            Case(r, "field: draw_stair defaults to a folded U along the wall; FREE-STANDING is refused", () =>
+            {
+                // (a) two points, no shape -> the standard U, folded to the side that fits
+                // (the first fold probe points INTO the west wall; the engine must retry).
+                string u = ToolRegistry.Execute("draw_stair", new JsonObject
+                {
+                    ["corners"] = new JsonArray
+                    {
+                        new JsonArray { 180600.0, 600.0 }, new JsonArray { 180600.0, 3000.0 },
+                    },
+                });
+                if (!u.StartsWith("stair created", StringComparison.OrdinalIgnoreCase)
+                    || !u.Contains("FOLDED switchback") || !u.Contains("auto-built as a U"))
+                    return "two corners without a shape must build the default folded U: " + Trunc(u);
+
+                // (b) mid-space in the big roomless loop: no wall anywhere near either fold ->
+                // refused as free-standing, teaching the wall rule. Nothing may be drawn.
+                int before = CountStairs();
+                string free = ToolRegistry.Execute("draw_stair", new JsonObject
+                {
+                    ["corners"] = new JsonArray
+                    {
+                        new JsonArray { 185500.0, 800.0 }, new JsonArray { 185500.0, 3000.0 },
+                    },
+                });
+                if (!free.StartsWith("error", StringComparison.OrdinalIgnoreCase)
+                    || !free.Contains("FREE-STANDING") || CountStairs() != before)
+                    return "a stair with no wall along its body must be refused unbuilt: " + Trunc(free);
+
+                // (c) shape:'straight' is honoured when explicitly requested (along the east wall).
+                string straight = ToolRegistry.Execute("draw_stair", new JsonObject
+                {
+                    ["shape"] = "straight",
+                    ["corners"] = new JsonArray
+                    {
+                        new JsonArray { 187500.0, 600.0 }, new JsonArray { 187500.0, 4600.0 },
+                    },
+                });
+                return Expect(straight.StartsWith("stair created", StringComparison.OrdinalIgnoreCase)
+                              && !straight.Contains("FOLDED"),
+                    "an explicit straight flight along the wall must build as given: " + Trunc(straight));
+            });
+
+            // FIELD REGRESSIONS (room-store integrity, one case, three invariants):
+            //  1. a pointed-at TINY loop is a room — the field 1.3 m² toilet was refused by the
+            //     blanket 1.5 m² threshold and the AI burned rounds passing corners instead;
+            //  2. corners that blanket SEVERAL rooms are refused — the old FirstOrDefault match
+            //     renamed a different room per call (round-robin) until the plan was destroyed;
+            //  3. a degenerate (boundary-less) record cannot be SAVED — such records are
+            //     invisible to every reader, which read in the field as "my rooms disappeared".
+            Case(r, "field: room-store integrity — tiny loop OK, multi-room corners refused, degenerate save throws", () =>
+            {
+                WallReactor.Suspend();
+                try
+                {
+                    Txn.Run((tr, db) =>
+                    {
+                        WallBuilder.CreateAxis(tr, db, new List<Point3d>
+                        {
+                            new Point3d(189000, 0, 0), new Point3d(190200, 0, 0), new Point3d(190200, 1200, 0),
+                            new Point3d(189000, 1200, 0), new Point3d(189000, 0, 0),
+                        }, 150, "INT-WALLS", false);
+                        WallHealer.HealAll(tr, db);
+                    });
+                }
+                finally { WallReactor.Resume(); }
+
+                string tiny = ToolRegistry.Execute("create_room", new JsonObject
+                { ["x"] = 189600.0, ["y"] = 600.0, ["name"] = "WC", ["room_type"] = "toilet" });
+                if (tiny.StartsWith("error", StringComparison.OrdinalIgnoreCase))
+                    return "a pointed-at ~1.1 m2 cubicle must be creatable (the field toilet was 1.3 m2): " + Trunc(tiny);
+
+                int before = Txn.Run((tr, db) => RoomStore.LoadAll(tr, db).Count);
+                string multi = ToolRegistry.Execute("create_room", new JsonObject
+                {
+                    ["name"] = "Blanket",
+                    ["room_type"] = "living",
+                    ["corners"] = new JsonArray
+                    {
+                        new JsonArray { 180050.0, 50.0 }, new JsonArray { 190300.0, 50.0 },
+                        new JsonArray { 190300.0, 3000.0 }, new JsonArray { 180050.0, 3000.0 },
+                    },
+                });
+                if (!multi.StartsWith("error", StringComparison.OrdinalIgnoreCase) || !multi.Contains("cover"))
+                    return "corners spanning several rooms must be refused with the count: " + Trunc(multi);
+                if (Txn.Run((tr, db) => RoomStore.LoadAll(tr, db).Count) != before
+                    || !Txn.Run((tr, db) => RoomStore.LoadAll(tr, db).Any(x => x.Name == "Graph Room"))
+                    || !Txn.Run((tr, db) => RoomStore.LoadAll(tr, db).Any(x => x.Name == "WC")))
+                    return "the refused blanket create still changed the store";
+
+                try
+                {
+                    Txn.Run((tr, db) => RoomStore.Save(tr, db,
+                        new RoomRecord { Id = Guid.NewGuid(), Name = "Ghost" }));
+                    return "saving a room with no boundary must throw — an invisible record IS the " +
+                           "field's 'my rooms disappeared'";
+                }
+                catch (System.Exception ex)
+                {
+                    return Expect(ex.Message.Contains("degenerate"),
+                        "the degenerate-save refusal must say why: " + ex.Message);
+                }
+            });
+
+            // FIELD REGRESSION — delete_objects had NO path to a wall at all (AXIS/FACE weren't in
+            // its kind map), so a user trying to delete a wall got nothing — it just sat there,
+            // reading as permanently "locked". kind:"wall" now erases the centerline master (+ its
+            // hosted opening records, which would otherwise orphan invisibly) and re-heals; it must
+            // stay OPT-IN (kind:"any" must NOT reach for it — walls are structural).
+            Case(r, "field: delete_objects kind=wall removes a wall + its hosted opening; 'any' does not", () =>
+            {
+                Guid intId = Guid.Empty;
+                WallReactor.Suspend();
+                try
+                {
+                    Txn.Run((tr, db) =>
+                    {
+                        WallBuilder.CreateAxis(tr, db, new List<Point3d>
+                        {
+                            new Point3d(190600, 0, 0), new Point3d(196600, 0, 0), new Point3d(196600, 5000, 0),
+                            new Point3d(190600, 5000, 0), new Point3d(190600, 0, 0),
+                        }, 200, "EXT-WALLS", false);
+                        intId = WallBuilder.CreateAxis(tr, db, new List<Point3d>
+                        {
+                            new Point3d(193600, 0, 0), new Point3d(193600, 5000, 0),
+                        }, 150, "INT-WALLS", false);
+                        OpeningStore.Save(tr, db, new OpeningRecord
+                        {
+                            Id = Guid.NewGuid(), Family = "door", TypeKey = "single-swing",
+                            HostId = intId, PosDist = 2500, Width = 900, Hand = 0,
+                        });
+                        WallHealer.HealAll(tr, db);
+                    });
+                }
+                finally { WallReactor.Resume(); }
+
+                bool IntStillThere() => Txn.Run((tr, db) => WallBuilder.EnumerateMasters(tr, db).Any(w => w.Id == intId));
+                int OpeningCount() => Txn.Run((tr, db) => OpeningStore.LoadAll(tr, db).Count(o => o.HostId == intId));
+
+                if (!IntStillThere() || OpeningCount() != 1)
+                    return "setup failed: interior wall or its hosted door is missing before the test";
+
+                string anyAttempt = ToolRegistry.Execute("delete_objects", new JsonObject
+                { ["points"] = new JsonArray { new JsonArray { 193600.0, 2500.0 } } });
+                if (!IntStillThere())
+                    return "kind:any must NOT delete a wall (structural — opt-in only): " + Trunc(anyAttempt);
+
+                string wallDelete = ToolRegistry.Execute("delete_objects", new JsonObject
+                {
+                    ["points"] = new JsonArray { new JsonArray { 193600.0, 2500.0 } },
+                    ["kind"] = "wall",
+                });
+                if (wallDelete.StartsWith("error", StringComparison.OrdinalIgnoreCase))
+                    return "kind:wall must delete the interior wall under the point: " + Trunc(wallDelete);
+                if (!wallDelete.Contains("wall"))
+                    return "the result must name what it deleted: " + Trunc(wallDelete);
+                if (IntStillThere())
+                    return "the wall is still present after kind:wall delete";
+                return Expect(OpeningCount() == 0,
+                    "the door hosted on the deleted wall must not linger as an orphan record");
+            });
+
+            Case(r, "field: delete_objects kind=schedule removes the CCSCHED stack for good (no points needed)", () =>
+            {
+                // Field failure: erased schedule tables resurrected on the next heal, and the AI
+                // had NO kind that matched them — the user could not delete the schedule at all.
+                string missing = ToolRegistry.Execute("delete_objects", new JsonObject { ["kind"] = "schedule" });
+                if (!missing.StartsWith("error", StringComparison.OrdinalIgnoreCase) || !missing.Contains("CCSCHED"))
+                    return "with no schedules placed the tool must fail closed teaching CCSCHED: " + Trunc(missing);
+                string noPts = ToolRegistry.Execute("delete_objects", new JsonObject { ["kind"] = "stair" });
+                if (!noPts.StartsWith("error", StringComparison.OrdinalIgnoreCase) || !noPts.Contains("point"))
+                    return "every other kind still requires points: " + Trunc(noPts);
+
+                Txn.Run((tr, db) => Schedules.Place(tr, db, new Point3d(210000, 0, 0)));
+                string del = ToolRegistry.Execute("delete_objects", new JsonObject { ["kind"] = "tables" }); // alias
+                int left = Txn.Run((tr, db) => SchedTables(tr, db).Count);
+                Txn.Run((tr, db) => Schedules.Refresh(tr, db));   // a later heal must NOT re-create them
+                int after = Txn.Run((tr, db) => SchedTables(tr, db).Count);
+                return Expect(del.Contains("3 schedule table(s) deleted") && left == 0 && after == 0,
+                    $"del='{Trunc(del)}' left={left} after={after}");
+            });
+
+            Case(r, "field: shifting a wall PAST a room's seed re-syncs its boundary (no stale area lines)", () =>
+            {
+                // Field failure: moving a partition left the room's old A-AREA boundary standing.
+                // The seed-first refresh matched the stale seed into the NEIGHBOUR's grown loop
+                // (wrong shape adopted) or into no loop at all (stale boundary redrawn verbatim).
+                // Rooms must FOLLOW their walls: boundary succession first, seed re-anchored after.
+                Guid idA = Guid.NewGuid(), idB = Guid.NewGuid();
+                WallReactor.Suspend();
+                try
+                {
+                    Txn.Run((tr, db) =>
+                    {
+                        WallBuilder.CreateAxis(tr, db, new List<Point3d>
+                        {
+                            new Point3d(200000, 0, 0), new Point3d(208000, 0, 0),
+                            new Point3d(208000, 4000, 0), new Point3d(200000, 4000, 0),
+                            new Point3d(200000, 0, 0),
+                        }, 200, "EXT-WALLS", false);
+                        WallBuilder.CreateAxis(tr, db, new List<Point3d>
+                        {
+                            new Point3d(204000, 0, 0), new Point3d(204000, 4000, 0),
+                        }, 150, "INT-WALLS", false);
+                        WallHealer.HealAll(tr, db);
+                        List<Point3d>? bA = RoomDetect.FaceAt(tr, db, new Point3d(202000, 2000, 0));
+                        List<Point3d>? bB = RoomDetect.FaceAt(tr, db, new Point3d(206000, 2000, 0));
+                        if (bA == null || bB == null)
+                            throw new InvalidOperationException("setup: the two room loops were not found");
+                        var ra = new RoomRecord
+                        {
+                            Id = idA, Name = "Room A", Seed = new Point3d(202000, 2000, 0),
+                            Boundary = bA, TagLoc = new Point3d(202000, 2000, 0), HasTag = false,
+                        };
+                        var rb = new RoomRecord
+                        {
+                            Id = idB, Name = "Room B", Seed = new Point3d(206000, 2000, 0),
+                            Boundary = bB, TagLoc = new Point3d(206000, 2000, 0), HasTag = false,
+                        };
+                        RoomStore.Save(tr, db, ra); RoomBuilder.Draw(tr, db, ra);
+                        RoomStore.Save(tr, db, rb); RoomBuilder.Draw(tr, db, rb);
+                    });
+                }
+                finally { WallReactor.Resume(); }
+
+                // Shift the divider from x=204000 to x=201000 — PAST room A's seed at 202000.
+                string result = ToolRegistry.Execute("edit_wall", new JsonObject
+                {
+                    ["at"] = new JsonArray { new JsonArray { 204000.0, 2000.0 } },
+                    ["points"] = new JsonArray
+                    {
+                        new JsonArray { 201000.0, 0.0 }, new JsonArray { 201000.0, 4000.0 },
+                    },
+                });
+
+                double aMaxX = 0, bMinX = 0, drawnAMaxX = 0;
+                bool aSeedIn = false, distinct = false;
+                Txn.Run((tr, db) =>
+                {
+                    List<RoomRecord> rooms = RoomStore.LoadAll(tr, db);
+                    RoomRecord? ra = rooms.Find(x => x.Id == idA);
+                    RoomRecord? rb = rooms.Find(x => x.Id == idB);
+                    if (ra == null || rb == null)
+                        return;
+                    aMaxX = ra.Boundary.Max(p => p.X);
+                    bMinX = rb.Boundary.Min(p => p.X);
+                    aSeedIn = RoomGeometry.Contains(ra.Boundary, ra.Seed);
+                    distinct = Math.Abs(RoomGeometry.Area(ra.Boundary) - RoomGeometry.Area(rb.Boundary)) > 1e6;
+                    // The DRAWN A-AREA polyline must have followed too — a stale one is the field bug.
+                    var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+                    var msr = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+                    foreach (ObjectId oid in msr)
+                        if (tr.GetObject(oid, OpenMode.ForRead) is Autodesk.AutoCAD.DatabaseServices.Polyline pl
+                            && WallXData.TryReadId(pl, WallXData.RoomMarker, out Guid g) && g == idA)
+                            for (int i = 0; i < pl.NumberOfVertices; i++)
+                                drawnAMaxX = Math.Max(drawnAMaxX, pl.GetPoint3dAt(i).X);
+                });
+                return Expect(!result.StartsWith("error", StringComparison.OrdinalIgnoreCase)
+                              && Math.Abs(aMaxX - 200925) < 5       // A follows: 201000 − 150/2
+                              && Math.Abs(bMinX - 201075) < 5       // B grew up to the shifted wall
+                              && aSeedIn && distinct                // seed re-anchored; not B's twin
+                              && drawnAMaxX > 0 && drawnAMaxX < 200930,   // old area lines GONE
+                    $"result='{Trunc(result)}' aMaxX={aMaxX:0} bMinX={bMinX:0} seedIn={aSeedIn} " +
+                    $"distinct={distinct} drawnAMaxX={drawnAMaxX:0}");
+            });
+
+            Case(r, "field: a stair with NO location given places itself — a U along an EXTERIOR wall", () =>
+            {
+                // Field rule: no placement instruction -> Carson decides, never invents corners.
+                // The default is deterministic: longest exterior run first, first flight along
+                // that wall, body opening into the plan, full site validation before building.
+                // A SIDE database (one clean shell) keeps the candidate scan deterministic — in
+                // the shared eval drawing the longest exterior wall would be some other case's.
+                string res = "";
+                StairRecord? st = null;
+                Database prevWdb = HostApplicationServices.WorkingDatabase;
+                using (var sdb = new Database(true, true))
+                {
+                    // Regions/blocks the heal and the stair build create must evaluate against
+                    // the side db — same WorkingDatabase dance as ProjectEdit.EditFloor.
+                    HostApplicationServices.WorkingDatabase = sdb;
+                    try
+                    {
+                        using (Transaction t = sdb.TransactionManager.StartTransaction())
+                        {
+                            WallBuilder.CreateAxis(t, sdb, new List<Point3d>
+                            {
+                                new Point3d(0, 0, 0), new Point3d(8000, 0, 0),
+                                new Point3d(8000, 6000, 0), new Point3d(0, 6000, 0),
+                                new Point3d(0, 0, 0),
+                            }, 200, "EXT-WALLS", false);
+                            WallHealer.HealAll(t, sdb);
+                            res = StairCommands.CreateStairAuto(t, sdb, 0, 1000);
+                            st = StairStore.LoadAll(t, sdb).FirstOrDefault();
+                            t.Commit();
+                        }
+                    }
+                    finally { HostApplicationServices.WorkingDatabase = prevWdb; }
+                }
+                if (res.StartsWith("error", StringComparison.OrdinalIgnoreCase))
+                    return "auto placement refused: " + Trunc(res);
+                if (st == null)
+                    return "no stair record was stored in the shell";
+                int flights = st.Profile.Count(p => !p.Landing);
+                int landings = st.Profile.Count(p => p.Landing);
+                // The chosen start: first candidate of the longest run (the bottom 8000 wall),
+                // one width off the corner, walk centerline at face + half width (100+500+60).
+                bool atDefault = Math.Abs(st.Path[0].X - 1000) < 1 && Math.Abs(st.Path[0].Y - 660) < 1;
+                return Expect(flights == 2 && landings >= 1 && atDefault
+                              && res.Contains("DEFAULT spot"),
+                    $"flights={flights} landings={landings} start=({st.Path[0].X:0},{st.Path[0].Y:0}) " +
+                    $"res='{Trunc(res)}'");
+            });
+
+            // LAST of all cases: binding level 0 to a floor FILE changes how every later floor
+            // read resolves — nothing may run after this.
+            Case(r, "field: setup_project scaffolds floor files; a wall over the EMPTY floor routes into it", () =>
+            {
+                // The temp work dir survives between eval runs — a leftover eval-L*.dwg from the
+                // previous run would be reused (setup_project is idempotent by design) and its
+                // old wall would break this case's counts. Start from clean files.
+                string projDir = Txn.Run((tr, db) => ProjectModel.ProjectDir(db));
+                foreach (string f in new[] { "eval-L0.dwg", "eval-L1.dwg" })
+                    try { File.Delete(Path.Combine(projDir, f)); } catch { }
+
+                string rep = ToolRegistry.Execute("setup_project", new JsonObject
+                {
+                    ["project"] = "eval",
+                    ["floors"] = 2,
+                    ["names"] = "Ground,First",
+                    ["base_x"] = 0.0,
+                    ["base_y"] = 200000.0,
+                    ["spacing"] = 40000.0,
+                });
+                if (rep.StartsWith("error", StringComparison.OrdinalIgnoreCase))
+                    return "setup_project failed: " + Trunc(rep);
+                if (!rep.Contains("floor [0]") || !rep.Contains("floor [1]"))
+                    return "the scaffold report is missing its floors: " + Trunc(rep);
+
+                string wall = ToolRegistry.Execute("draw_wall", new JsonObject
+                {
+                    ["points"] = new JsonArray
+                    {
+                        new JsonArray { 2000.0, 202000.0 }, new JsonArray { 8000.0, 202000.0 },
+                    },
+                    ["role"] = "exterior",
+                });
+                if (!wall.Contains("eval-L0.dwg"))
+                    return "the wall over the empty floor xref did NOT route into its file " +
+                           "(the empty-claim fix): " + Trunc(wall);
+
+                FloorModel m = Txn.Run((tr, db) =>
+                {
+                    FloorTarget? t = FloorReader.Resolve(tr, db, "Ground", out string err);
+                    return t == null ? new FloorModel() : FloorReader.Read(tr, db, t);
+                });
+                return Expect(m.Walls.Count == 1,
+                    $"expected the routed wall inside eval-L0.dwg, found {m.Walls.Count}");
+            });
+        }
 
         /// <summary>Stage 26, drawing-backed: build a REAL two-room plan (walls + hosted doors +
         /// stored rooms) at x≈100000 — past every existing far-offset slot (ingest 20000, trace
@@ -1866,6 +2670,265 @@ namespace CarsonCore
         private static List<string> ToolNames()
             => ToolRegistry.Definitions().OfType<JsonObject>()
                 .Select(d => d["name"]?.GetValue<string>() ?? "").Where(n => n.Length > 0).ToList();
+
+        // ---- group: sheet-set export (export_sheets / CCSHEETS) — side databases + temp files
+        // only, so the group runs on any drawing, headless or not, and never touches it ----
+
+        private static void SheetCases(Result r)
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "carson-eval-sheets");
+            Directory.CreateDirectory(dir);
+            string src = Path.Combine(dir, "plan.dwg");
+            string outFile = Path.Combine(dir, "plan-sheets.dwg");
+            string keep = Path.Combine(dir, "keep.dwg");
+            foreach (string f in new[] { src, outFile, keep, Path.Combine(dir, "empty.dwg") })
+                try { File.Delete(f); } catch { }
+
+            SheetData? data = null;   // case 1 collects; the fail-closed case reuses it
+
+            Case(r, "sheets: a saved plan exports to cover + plan + schedules; verified by re-opening", () =>
+            {
+                data = MakeSheetSourcePlan(src);
+                string report = SheetSet.Build(data, new SheetOptions());
+                if (!report.StartsWith("sheet set created", StringComparison.OrdinalIgnoreCase))
+                    return "build refused: " + Trunc(report);
+
+                int layouts = 0, viewports = 0, tables = 0, texts = 0, xrefs = 0;
+                bool stamped = false, planLayout = false, locked = false;
+                double scale = 0;
+                using (var chk = new Database(false, true))
+                {
+                    chk.ReadDwgFile(outFile, FileOpenMode.OpenForReadAndAllShare, true, null);
+                    chk.CloseInput(true);
+                    using (Transaction t = chk.TransactionManager.StartTransaction())
+                    {
+                        var nod = (DBDictionary)t.GetObject(chk.NamedObjectsDictionaryId, OpenMode.ForRead);
+                        stamped = nod.Contains(SheetSet.MarkerDict);
+                        var dict = (DBDictionary)t.GetObject(chk.LayoutDictionaryId, OpenMode.ForRead);
+                        foreach (DBDictionaryEntry e in dict)
+                        {
+                            var lay = (Layout)t.GetObject(e.Value, OpenMode.ForRead);
+                            if (string.Equals(lay.LayoutName, "Model", StringComparison.OrdinalIgnoreCase))
+                                continue;
+                            layouts++;
+                            if (lay.LayoutName.Contains("FLOOR PLAN"))
+                                planLayout = true;
+                            var pbtr = (BlockTableRecord)t.GetObject(lay.BlockTableRecordId, OpenMode.ForRead);
+                            foreach (ObjectId oid in pbtr)
+                            {
+                                DBObject o = t.GetObject(oid, OpenMode.ForRead);
+                                if (o is Viewport vp) { viewports++; locked = vp.Locked; scale = vp.CustomScale; }
+                                else if (o is Table) tables++;
+                                else if (o is DBText) texts++;
+                            }
+                        }
+                        var bt = (BlockTable)t.GetObject(chk.BlockTableId, OpenMode.ForRead);
+                        foreach (ObjectId bid in bt)
+                            if (((BlockTableRecord)t.GetObject(bid, OpenMode.ForRead)).IsFromExternalReference)
+                                xrefs++;
+                    }
+                }
+                // 9×6 m plan + 1 m pad on an A1 viewport fits 1:20 — the standard-scale pick.
+                return Expect(layouts == 3 && planLayout && viewports == 1 && locked
+                              && Math.Abs(scale - 0.05) < 1e-6
+                              && tables == 5 && texts >= 20 && xrefs == 1 && stamped
+                              && report.Contains("1:20") && report.Contains("1 door(s)")
+                              && report.Contains("1 window(s)") && report.Contains("1 room(s)"),
+                    $"layouts={layouts} plan={planLayout} vp={viewports} locked={locked} scale={scale} " +
+                    $"tables={tables} texts={texts} xrefs={xrefs} stamped={stamped} report='{Trunc(report)}'");
+            });
+
+            Case(r, "sheets: fail closed — foreign file refused, Carson file REPLACED, bad paper taught", () =>
+            {
+                if (data == null)
+                    return "no sheet data — the export case above failed first";
+                string again = SheetSet.Build(data, new SheetOptions());
+                if (!again.Contains("REPLACED"))
+                    return "re-export did not report REPLACED: " + Trunc(again);
+
+                using (var d = new Database(true, true))
+                    d.SaveAs(keep, DwgVersion.Current);
+                string refuse;
+                try { refuse = SheetSet.Build(data, new SheetOptions { FileName = "keep.dwg" }); }
+                catch (InvalidOperationException ex) { refuse = ex.Message; }
+                if (!refuse.StartsWith("error", StringComparison.OrdinalIgnoreCase)
+                    || !refuse.Contains("never overwritten"))
+                    return "a foreign dwg at the target path was not refused: " + Trunc(refuse);
+
+                string paper;
+                try { paper = SheetSet.Build(data, new SheetOptions { Paper = "A9" }); }
+                catch (InvalidOperationException ex) { paper = ex.Message; }
+                return Expect(paper.StartsWith("error", StringComparison.OrdinalIgnoreCase)
+                              && paper.Contains("A1"),
+                    "an unknown paper size did not teach the valid names: " + Trunc(paper));
+            });
+
+            Case(r, "sheets: an unsaved or EMPTY drawing refuses with the fix", () =>
+            {
+                string unsaved;
+                using (var blank = new Database(true, true))
+                using (Transaction t = blank.TransactionManager.StartTransaction())
+                {
+                    try { SheetSet.Collect(t, blank); unsaved = "(collected)"; }
+                    catch (InvalidOperationException ex) { unsaved = ex.Message; }
+                }
+
+                string empty;
+                string emptyPath = Path.Combine(dir, "empty.dwg");
+                using (var blank = new Database(true, true))
+                    blank.SaveAs(emptyPath, DwgVersion.Current);
+                using (var again = new Database(false, true))
+                {
+                    // Re-opened so Filename is set (see MakeSheetSourcePlan) — the refusal under
+                    // test is "nothing to publish", not the unsaved gate.
+                    again.ReadDwgFile(emptyPath, FileOpenMode.OpenForReadAndAllShare, true, null);
+                    again.CloseInput(true);
+                    using (Transaction t = again.TransactionManager.StartTransaction())
+                    {
+                        try { SheetSet.Collect(t, again); empty = "(collected)"; }
+                        catch (InvalidOperationException ex) { empty = ex.Message; }
+                    }
+                }
+                return Expect(unsaved.Contains("SAVED") && empty.Contains("nothing to publish"),
+                    $"unsaved='{Trunc(unsaved)}' empty='{Trunc(empty)}'");
+            });
+        }
+
+        // ---- group: schedule lifecycle (CCSCHED) — the field bug was that erased tables
+        // resurrected from the persisted anchor on every heal; deletion must STICK ----
+
+        private static void SchedCases(Result r)
+        {
+            Case(r, "sched: ERASED schedule tables stay deleted (anchor forgotten); delete/re-place round-trips", () =>
+            {
+                int placed, refreshed, afterErase, afterErase2, delCount, afterDelete, afterDelete2;
+                Database prevWdb = HostApplicationServices.WorkingDatabase;
+                using (var sdb = new Database(true, true))
+                {
+                    HostApplicationServices.WorkingDatabase = sdb;
+                    try
+                    {
+                        using (Transaction t = sdb.TransactionManager.StartTransaction())
+                        {
+                            Schedules.Place(t, sdb, new Point3d(0, 0, 0));
+                            placed = SchedTables(t, sdb).Count;
+                            Schedules.Refresh(t, sdb);                    // normal auto-update keeps the stack
+                            refreshed = SchedTables(t, sdb).Count;
+
+                            // The user's ERASE: raw entity erase, no store call — this used to
+                            // resurrect on the very next Refresh (any heal).
+                            foreach (Entity ent in SchedTables(t, sdb)) { ent.UpgradeOpen(); ent.Erase(); }
+                            Schedules.Refresh(t, sdb);
+                            afterErase = SchedTables(t, sdb).Count;
+                            Schedules.Refresh(t, sdb);                    // and stays a no-op
+                            afterErase2 = SchedTables(t, sdb).Count;
+
+                            // Re-placing works after a delete, and the tool path (Delete) clears too.
+                            Schedules.Place(t, sdb, new Point3d(500, 500, 0));
+                            delCount = Schedules.Delete(t, sdb);
+                            afterDelete = SchedTables(t, sdb).Count;
+                            Schedules.Refresh(t, sdb);
+                            afterDelete2 = SchedTables(t, sdb).Count;
+                            t.Commit();
+                        }
+                    }
+                    finally { HostApplicationServices.WorkingDatabase = prevWdb; }
+                }
+                return Expect(placed == 3 && refreshed == 3 && afterErase == 0 && afterErase2 == 0
+                              && delCount == 3 && afterDelete == 0 && afterDelete2 == 0,
+                    $"placed={placed} refreshed={refreshed} erase->refresh={afterErase}/{afterErase2} " +
+                    $"delete={delCount} after={afterDelete}/{afterDelete2}");
+            });
+        }
+
+        /// <summary>Every live schedule table (SCHED marker) in the db's model space.</summary>
+        private static List<Entity> SchedTables(Transaction tr, Database db)
+        {
+            var found = new List<Entity>();
+            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+            var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+            foreach (ObjectId oid in ms)
+                if (tr.GetObject(oid, OpenMode.ForRead) is Entity ent && !ent.IsErased
+                    && WallXData.TryReadId(ent, WallXData.SchedMarker, out _))
+                    found.Add(ent);
+            return found;
+        }
+
+        /// <summary>A clean 9×6 m two-room shell saved to <paramref name="src"/> — the sheet cases'
+        /// single source plan (healed walls, one door, one window, one stored room), collected into
+        /// the plain SheetData the build consumes.</summary>
+        private static SheetData MakeSheetSourcePlan(string src)
+        {
+            try { File.Delete(src); } catch { }
+            Database prevWdb = HostApplicationServices.WorkingDatabase;
+            using (var sdb = new Database(true, true))
+            {
+                // Same WorkingDatabase dance as ProjectEdit.EditFloor: the heal's region math
+                // must evaluate against the side db.
+                HostApplicationServices.WorkingDatabase = sdb;
+                try
+                {
+                    using (Transaction t = sdb.TransactionManager.StartTransaction())
+                    {
+                        WallBuilder.CreateAxis(t, sdb, new List<Point3d>
+                        {
+                            new Point3d(0, 0, 0), new Point3d(9000, 0, 0),
+                            new Point3d(9000, 6000, 0), new Point3d(0, 6000, 0),
+                            new Point3d(0, 0, 0),
+                        }, 200, "EXT-WALLS", false);
+                        WallBuilder.CreateAxis(t, sdb, new List<Point3d>
+                        {
+                            new Point3d(4500, 0, 0), new Point3d(4500, 6000, 0),
+                        }, 150, "INT-WALLS", false);
+                        WallHealer.HealAll(t, sdb);
+                        if (OpeningStore.FindHostWall(t, sdb, new Point3d(4500, 3000, 0),
+                                out Guid doorHost, out double doorPos, out _, out _))
+                            OpeningStore.Save(t, sdb, new OpeningRecord
+                            {
+                                Id = Guid.NewGuid(), Family = "door",
+                                TypeKey = TypeCatalog.Default("door")?.Key,
+                                HostId = doorHost, PosDist = doorPos, Width = 900,
+                            });
+                        if (OpeningStore.FindHostWall(t, sdb, new Point3d(2000, 0, 0),
+                                out Guid winHost, out double winPos, out _, out _))
+                            OpeningStore.Save(t, sdb, new OpeningRecord
+                            {
+                                Id = Guid.NewGuid(), Family = "window",
+                                TypeKey = TypeCatalog.Default("window")?.Key,
+                                HostId = winHost, PosDist = winPos, Width = 1200,
+                            });
+                        WallHealer.HealAll(t, sdb);
+                        RoomStore.Save(t, sdb, new RoomRecord
+                        {
+                            Id = Guid.NewGuid(), Name = "Living", Type = "living",
+                            Seed = new Point3d(2000, 3000, 0),
+                            Boundary = new List<Point3d>
+                            {
+                                new Point3d(100, 100, 0), new Point3d(4425, 100, 0),
+                                new Point3d(4425, 5900, 0), new Point3d(100, 5900, 0),
+                            },
+                        });
+                        t.Commit();
+                    }
+                    sdb.SaveAs(src, DwgVersion.Current);
+                }
+                finally { HostApplicationServices.WorkingDatabase = prevWdb; }
+            }
+            // Collect from a RE-OPENED database: a fresh side db keeps Filename empty even after
+            // SaveAs, but every real drawing (active doc or ReadDwgFile) carries its disk path —
+            // re-opening exercises the engine the way it meets real drawings.
+            using (var again = new Database(false, true))
+            {
+                again.ReadDwgFile(src, FileOpenMode.OpenForReadAndAllShare, true, null);
+                again.CloseInput(true);
+                using (Transaction t = again.TransactionManager.StartTransaction())
+                {
+                    SheetData d = SheetSet.Collect(t, again);
+                    t.Commit();
+                    return d;
+                }
+            }
+        }
 
         private static void Case(Result r, string name, Func<string?> check)
         {

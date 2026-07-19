@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.EditorInput;
@@ -117,15 +118,33 @@ namespace CarsonCore
         /// riser/tread from H, build the record + developed profile, draw the plan block, refresh
         /// schedules. Runs against the GIVEN database (host or a routed floor file) so the
         /// Stage-17 executor tool can draw into the floor the corners sit on. Returns a result
-        /// message ("error: …" when nothing was drawn).</summary>
+        /// message ("error: …" when nothing was drawn).
+        /// <paramref name="shape"/>: "" = draw the corner path exactly as given (the legacy
+        /// contract every direct caller relies on); "U"/"dogleg"/"switchback" with a TWO-point
+        /// path = synthesize the standard folded U from the start point and direction (see
+        /// <see cref="UCorners"/>) — the field rule is that a house stair is a U unless the user
+        /// explicitly asked for another shape, so the tool layer passes "U" by default;
+        /// "straight" = the two points are an explicitly requested straight flight.</summary>
         internal static string CreateStair(Transaction tr, Database db, List<Point3d> corners,
-            double h, double w, int side)
+            double h, double w, int side, string shape = "")
         {
             CarsonTypes.RegisterAll();
             if (corners == null || corners.Count < 2)
                 return "error: need at least two corner points (the footprint edge, start to end)";
             if (h <= 0) h = Config.FloorToFloorHeight;
             if (w <= 0) w = 1000.0;
+
+            string shapeKey = (shape ?? "").Trim().ToLowerInvariant();
+            bool wantU = shapeKey == "u" || shapeKey == "dogleg" || shapeKey == "dog-leg"
+                         || shapeKey == "switchback";
+            bool uSynth = false;
+            if (wantU && corners.Count == 2)
+            {
+                string uErr = SynthesizeU(tr, db, ref corners, h, w);
+                if (uErr != null)
+                    return "error: " + uErr;
+                uSynth = true;
+            }
 
             // A geometrically impossible path (a switchback whose return flight overlaps the one
             // it folds over) is refused up front with the fix, never drawn as garbage.
@@ -137,6 +156,7 @@ namespace CarsonCore
             // side 0 = AUTO: like interactive CCSTAIR, the body extends AWAY from the wall nearest
             // the start corner — the corner path is the wall-side edge, so a blind default of 1 put
             // half the stair inside (or beyond) the wall whenever the path ran the other way round.
+            bool autoSide = side == 0;
             FindNearbyWall(tr, db, corners[0], out _, out int wallSide);
             if (side == 0)
                 side = wallSide == 0 ? 1 : -wallSide;
@@ -147,8 +167,32 @@ namespace CarsonCore
             if (!sol.Ok)
                 return "error: stair does not solve for H " + h.ToString("0") + ": " + sol.Message;
 
-            RailMode rail = ResolveRail(RailMode.Auto, wallSide, side);
             List<Point3d> centerline = StairPath.Centerline(corners, w, side);
+
+            // FIELD FIX — a stair could be built with its body CROSSING walls, poking outside its
+            // room, or its first riser facing straight into a wall (the palette AI did exactly
+            // that: a switchback overlapping the exterior wall, entry against the corridor wall).
+            // The site test below makes such a stair impossible to BUILD from any caller — tool,
+            // command or proposal — not merely discouraged in a prompt. When the SIDE was auto-
+            // resolved, a failing site first FLIPS the body to the other side of the path (the
+            // nearest-wall heuristic mis-signs on distance ties / perpendicular walls — the same
+            // latent bug that used to draw the body half inside the wall); an EXPLICIT side is
+            // honoured and refused outright.
+            string siteErr = ValidateSite(tr, db, centerline, w);
+            if (siteErr != null && autoSide)
+            {
+                List<Point3d> flipped = StairPath.Centerline(corners, w, -side);
+                if (ValidateSite(tr, db, flipped, w) == null)
+                {
+                    side = -side;
+                    centerline = flipped;
+                    siteErr = null;
+                }
+            }
+            if (siteErr != null)
+                return "error: " + siteErr;
+
+            RailMode rail = ResolveRail(RailMode.Auto, wallSide, side);
 
             var rec = StairRecord.From(sol);
             rec.Width = w;
@@ -179,11 +223,15 @@ namespace CarsonCore
                          (landings > 0 ? $" + {landings} landing(s)" : "") + $", width {w:0}" +
                          (folded
                              ? " — FOLDED switchback: the corners were read as the walk centerline " +
-                               "(start -> landing turn -> landing turn -> end), flights side by side"
+                               "(start -> landing turn -> landing turn -> end), flights side by side" +
+                               (uSynth ? " (auto-built as a U from your two points — house stairs " +
+                                         "default to a U unless another shape is explicitly requested)" : "")
                              : $", side {side}" + (wallSide != 0 ? " (body away from the nearest wall)" : ""));
             msg += " — profile: " + DescribeProfile(rec.Profile);
             if (placed < sol.Treads)
-                msg += $" — WARNING only {placed}/{sol.Treads} treads fit; extend the corner path so all steps land";
+                msg += $" — WARNING only {placed}/{sol.Treads} treads fit; extend the corner path so all " +
+                       "steps land, or pass just TWO points (entry + first-flight direction, default " +
+                       "shape U) and the engine sizes the legs itself";
             return msg;
         }
 
@@ -353,6 +401,253 @@ namespace CarsonCore
         /// <summary>One closed <see cref="Polyline"/> through <paramref name="pts"/> — the watertight slab
         /// outline that also serves as the associative hatch boundary (every adjacent edge shares the exact
         /// same vertex, so there are no microscopic gaps).</summary>
+        /// <summary>The NO-LOCATION default placement (field rule): when the user asked for a
+        /// stair without saying where, Carson decides — the stair is ALWAYS the standard U
+        /// (dog-leg) and its first flight ALWAYS runs along an EXTERIOR wall (the house rule:
+        /// a stair touches the external wall; the model must never invent corners). Candidate
+        /// starts are enumerated deterministically — longest exterior runs first, from either
+        /// end, body opening toward the plan interior — and the first that passes the full
+        /// path/site validation is BUILT; the reply says where, so the user can ask to move it.</summary>
+        internal static string CreateStairAuto(Transaction tr, Database db, double h, double w)
+        {
+            CarsonTypes.RegisterAll();
+            if (h <= 0) h = Config.FloorToFloorHeight;
+            if (w <= 0) w = 1000.0;
+            StairSolution sol = StairSolver.Solve(h, 0, w, "straight");
+            if (!sol.Ok)
+                return "error: stair does not solve for H " + h.ToString("0") + ": " + sol.Message;
+            // The U's long leg (see SynthesizeU) plus entry clearance = the wall run it needs.
+            double leg = w / 2 + ((sol.Treads + 1) / 2) * sol.Going;
+            double need = leg + 2 * w;
+
+            List<WallMaster> walls = WallBuilder.EnumerateMasters(tr, db);
+            List<WallMaster> ext = walls
+                .Where(x => string.Equals(x.Role, "EXT-WALLS", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (ext.Count == 0)
+                return "error: no exterior walls to place the default stair against — draw the " +
+                       "shell first, or pass corners:[[x,y],[x,y]] to place the stair explicitly";
+            List<Point3d> allPts = walls.SelectMany(x => x.Centerline).ToList();
+            var cen = new Point3d(allPts.Average(p => p.X), allPts.Average(p => p.Y), 0);
+
+            var cands = new List<(Point3d Start, Vector3d Dir, double Len)>();
+            foreach (WallMaster wm in ext)
+                for (int i = 0; i + 1 < wm.Centerline.Count; i++)
+                {
+                    Point3d a = wm.Centerline[i], b = wm.Centerline[i + 1];
+                    double len = a.DistanceTo(b);
+                    if (len < need)
+                        continue;
+                    Vector3d u = (b - a) / len;
+                    var nrm = new Vector3d(-u.Y, u.X, 0);
+                    // A folded U reads its two points as the WALK CENTERLINE (the body extends
+                    // w/2 both sides), so the start sits at wall face + half width + grace, on
+                    // whichever side faces the plan interior — the body then hugs the wall.
+                    double inset = wm.Width / 2 + w / 2 + 60.0;
+                    Point3d mid = a + u * (len / 2);
+                    Vector3d inward = (mid + nrm * inset).DistanceTo(cen)
+                                      <= (mid - nrm * inset).DistanceTo(cen) ? nrm * inset : -(nrm * inset);
+                    cands.Add((a + u * w + inward, u, len));       // from this end of the run…
+                    cands.Add((b - u * w + inward, -u, len));      // …and from the other
+                }
+            if (cands.Count == 0)
+                return $"error: no exterior wall run is long enough for the default U stair " +
+                       $"(needs ~{need:0} mm of wall) — pass corners:[[x,y],[x,y]] to place it explicitly";
+
+            string firstErr = null;
+            foreach ((Point3d s, Vector3d d, double _) in cands
+                .OrderByDescending(c => c.Len).ThenBy(c => c.Start.X).ThenBy(c => c.Start.Y))
+            {
+                var two = new List<Point3d> { s, s + d * 1000.0 };
+                string res = CreateStair(tr, db, two, h, w, 0, "U");
+                if (!res.StartsWith("error", StringComparison.OrdinalIgnoreCase))
+                    return res + $" — placed at the DEFAULT spot (no location was given): a U " +
+                                 $"along the exterior wall, entry at ({s.X:0},{s.Y:0}); ask to " +
+                                 "move it if another spot is wanted";
+                if (firstErr == null)
+                    firstErr = res;
+            }
+            return (firstErr ?? "error: no default stair spot fits") +
+                   " — no exterior-wall spot passed the site test; pass corners:[[x,y],[x,y]] " +
+                   "to place the stair explicitly";
+        }
+
+        /// <summary>The FIELD DEFAULT stair form: fold a two-point request into the standard U
+        /// (dog-leg) switchback — two balanced flights side by side, the landing at the far turn.
+        /// The given points supply only the ENTRY POINT and the first flight's DIRECTION; the leg
+        /// lengths come from the solved treads, so the U always fits its own step count. Both
+        /// fold sides are tried (the return flight must land in the room, not in a wall) and the
+        /// first that passes the full site test wins. Null = corners replaced with the U walk
+        /// path; else the refusal message (nothing fits on either side).</summary>
+        private static string SynthesizeU(Transaction tr, Database db, ref List<Point3d> corners,
+            double h, double w)
+        {
+            StairSolution sol = StairSolver.Solve(h, 0, w, "straight");
+            if (!sol.Ok)
+                return "stair does not solve for H " + h.ToString("0") + ": " + sol.Message;
+            Vector3d run = corners[1] - corners[0];
+            if (run.Length < 1.0)
+                return "the two corner points coincide — pass the entry point and a second point " +
+                       "along the first flight's direction";
+            Vector3d u = run.GetNormal();
+            var n = new Vector3d(-u.Y, u.X, 0);
+
+            int n1 = (sol.Treads + 1) / 2, n2 = sol.Treads - n1;
+            double l1 = w / 2 + n1 * sol.Going, l2 = w / 2 + n2 * sol.Going;
+
+            string firstErr = null;
+            foreach (Vector3d fold in new[] { n, -n })
+            {
+                var cand = new List<Point3d>
+                {
+                    corners[0],
+                    corners[0] + u * l1,
+                    corners[0] + u * l1 + fold * w,
+                    corners[0] + u * (l1 - l2) + fold * w,
+                };
+                string e = StairPath.ValidatePath(cand, w)
+                           ?? ValidateSite(tr, db, StairPath.Centerline(cand, w, 1), w);
+                if (e == null)
+                {
+                    corners = cand;
+                    return null;
+                }
+                if (firstErr == null)
+                    firstErr = e;
+            }
+            return "no U (dog-leg) stair fits there (the fold was tried on both sides of the " +
+                   "first flight — move the start point, keep the first flight along a wall, or " +
+                   "pass shape:'straight' ONLY if the user explicitly asked for one): " + firstErr;
+        }
+
+        /// <summary>The stair SITE test (field fix): the developed footprint must (a) stay clear
+        /// of every wall's face band — an EXACT rect-vs-band test per flight, so nothing slips
+        /// between probes, (b) stay inside the room the stair starts in (when one is traced), (c) leave
+        /// the first riser approachable (the point one step before the entry must not sit in a
+        /// wall or outside the room), and (d) NOT float free in the middle of a space — a real
+        /// flight hugs a wall, so at least ~a third of the walk must run with one body edge
+        /// within ~450 mm of a wall face (the KB prefers an EXTERIOR wall; any wall satisfies
+        /// the hard rule so interior stairwells stay legal). ~25 mm of grace lets a flight run
+        /// flush along a wall face — the legitimate case — while a body that actually crosses a
+        /// wall is refused with the fix spelled out. Null = the site is buildable.</summary>
+        private static string ValidateSite(Transaction tr, Database db, List<Point3d> centerline, double w)
+        {
+            const double tol = 25.0, sampleStep = 250.0, approach = 300.0, hugBand = 450.0;
+            List<WallMaster> walls = WallBuilder.EnumerateMasters(tr, db);
+
+            var samples = new List<Point3d>();
+            var stations = new List<Point3d>();
+            for (int i = 0; i + 1 < centerline.Count; i++)
+            {
+                Point3d a = centerline[i], b = centerline[i + 1];
+                double len = a.DistanceTo(b);
+                if (len < 1e-6)
+                    continue;
+                Vector3d u = (b - a) / len;
+                var n = new Vector3d(-u.Y, u.X, 0);
+                int nSteps = Math.Max(1, (int)(len / sampleStep));
+                for (int k = 0; k <= nSteps; k++)
+                {
+                    Point3d p = a + u * (len * k / nSteps);
+                    stations.Add(p);
+                    samples.Add(p);
+                    samples.Add(p + n * (w / 2 - tol));
+                    samples.Add(p - n * (w / 2 - tol));
+                }
+            }
+            if (samples.Count == 0)
+                return "the corner path has no length — pass real start/turn/end points";
+
+            // (a) EXACT body-vs-wall test: each flight's body rectangle against each wall's face
+            // band, both shrunk by the grace tolerance. Rect-vs-rect (not sampled points): a thin
+            // wall can no longer slip between probe points, and a body edge crossing a band
+            // mid-span registers as a proper intersection.
+            for (int s = 0; s + 1 < centerline.Count; s++)
+            {
+                Point3d a = centerline[s], b = centerline[s + 1];
+                double len = a.DistanceTo(b);
+                if (len < 1e-6)
+                    continue;
+                Vector3d u = (b - a) / len;
+                var n = new Vector3d(-u.Y, u.X, 0) * (w / 2 - tol);
+                Point3d[] body = { a + n, b + n, b - n, a - n };
+                foreach (WallMaster wm in walls)
+                    for (int i = 0; i + 1 < wm.Centerline.Count; i++)
+                    {
+                        Point3d c = wm.Centerline[i], d = wm.Centerline[i + 1];
+                        double wl = c.DistanceTo(d);
+                        if (wl < 1e-6)
+                            continue;
+                        Vector3d wu = (d - c) / wl;
+                        var wn = new Vector3d(-wu.Y, wu.X, 0) * (wm.Width / 2 - tol);
+                        Point3d[] band = { c + wn, d + wn, d - wn, c - wn };
+                        if (PlacementGeometry.RectGap(body, band) <= 0.5)
+                        {
+                            Point3d near = c + (d - c) * 0.5;
+                            return $"the stair body would CROSS a {wm.Role} wall near ({near.X:0},{near.Y:0}) — " +
+                                   "the footprint (walk path ± width/2) must stay clear of every wall face. Shift " +
+                                   "the corners away from the wall, reduce the width, or run the flight along " +
+                                   "(not through) the wall. Nothing was drawn.";
+                        }
+                    }
+            }
+
+            RoomRecord room = RoomStore.LoadAll(tr, db).FirstOrDefault(r => r.Boundary.Count >= 3
+                && RoomGeometry.Contains(r.Boundary, centerline[0]));
+            if (room != null)
+                foreach (Point3d p in samples)
+                    if (!RoomGeometry.Contains(room.Boundary, p)
+                        && RoomGeometry.DistanceToEdges(room.Boundary, p) > tol)
+                        return $"the stair would poke OUT of room '{room.Name}' near ({p.X:0},{p.Y:0}) — keep " +
+                               "the whole footprint inside one space (room span " +
+                               $"({room.Boundary.Min(q => q.X):0},{room.Boundary.Min(q => q.Y):0})-" +
+                               $"({room.Boundary.Max(q => q.X):0},{room.Boundary.Max(q => q.Y):0})), or place " +
+                               "it in a larger room / a dedicated stairwell. Nothing was drawn.";
+
+            if (centerline[0].DistanceTo(centerline[1]) > 1e-6)
+            {
+                Vector3d dir = (centerline[1] - centerline[0]).GetNormal();
+                Point3d ap = centerline[0] - dir * approach;
+                foreach (WallMaster wm in walls)
+                    for (int i = 0; i + 1 < wm.Centerline.Count; i++)
+                        if (PlacementGeometry.SegDist(wm.Centerline[i], wm.Centerline[i + 1], ap) < wm.Width / 2 + tol)
+                            return "the stair ENTRY faces a wall — nobody could step onto the first riser " +
+                                   $"(the approach point ({ap.X:0},{ap.Y:0}) lands in a wall). Reverse the " +
+                                   "corner order so the stair starts from the open side, or move the start. " +
+                                   "Nothing was drawn.";
+                if (room != null && !RoomGeometry.Contains(room.Boundary, ap)
+                    && RoomGeometry.DistanceToEdges(room.Boundary, ap) > tol)
+                    return "the stair ENTRY faces out of its room — the first riser must be stepped onto " +
+                           "from INSIDE the room. Reverse the corner order (start from the open side) or " +
+                           "move the start point. Nothing was drawn.";
+            }
+
+            // (d) FIELD RULE — a stair may not float in the middle of a space. Count the walk
+            // stations whose nearest body edge sits within the hug band of some wall face; a
+            // proper flight scores this along its whole wall side, a diagonal jutting into the
+            // room scores near zero.
+            if (walls.Count > 0)
+            {
+                int hug = 0;
+                foreach (Point3d p in stations)
+                {
+                    double face = double.MaxValue;
+                    foreach (WallMaster wm in walls)
+                        for (int i = 0; i + 1 < wm.Centerline.Count; i++)
+                            face = Math.Min(face, PlacementGeometry.SegDist(
+                                wm.Centerline[i], wm.Centerline[i + 1], p) - wm.Width / 2);
+                    if (face - w / 2 <= hugBand)
+                        hug++;
+                }
+                if (hug * 10 < stations.Count * 3)
+                    return "the stair would be FREE-STANDING — no side of the body runs along a wall. " +
+                           "A stair needs one long side against a wall (an EXTERIOR wall is the " +
+                           "preferred spot); move the corner path so a flight hugs a wall face " +
+                           $"(body edge within {hugBand:0} mm). Nothing was drawn.";
+            }
+            return null;
+        }
+
         private static Polyline BuildClosedPolyline(BlockTableRecord btr, Transaction tr, IList<Point3d> pts, string layer)
         {
             var pl = new Polyline { Layer = layer, Closed = true };

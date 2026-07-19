@@ -5,6 +5,7 @@ using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -33,6 +34,10 @@ namespace CarsonCore
         private const string AnthropicUrl = "https://api.anthropic.com/v1/messages";
         private const string DefaultModel = "claude-sonnet-5";
         private const int MaxTokens = 8192;
+        // Field fix — thinking turns TERMINATED mid-task: max_tokens is shared between the
+        // thinking budget and the visible output, so 8192 let a deep design turn burn its whole
+        // allowance on reasoning and truncate the tool call. Thinking mode gets real headroom.
+        private const int MaxTokensThinking = 32000;
 
         // Cost accounting (badges): base $/MTok for the default model; cache writes ~1.25x,
         // cache reads ~0.1x of the input rate — the multiplier is what makes caching a saving.
@@ -106,9 +111,13 @@ namespace CarsonCore
         {
             string payload = BuildBody(messages, systemPrompt, contextBlock, tools, maxTokens).ToJsonString();
 
-            // Proactively exchange the refresh token if the subscription access token is (nearly)
-            // expired, so we don't even send a request that's destined to 401.
-            await LlmAuth.EnsureFreshTokenAsync(force: false);
+            // Proactively refresh whichever token authenticates the next hop — the Google session
+            // toward the gateway, or the direct subscription token — so we don't even send a
+            // request that's destined to 401.
+            if (LlmAuth.UseGateway)
+                _ = await GoogleAuth.GetIdTokenAsync();
+            else
+                await LlmAuth.EnsureFreshTokenAsync(force: false);
 
             HttpResponseMessage response;
             try
@@ -122,15 +131,23 @@ namespace CarsonCore
                 await Task.Delay(1200);
                 response = await SendAsync(payload);
             }
-            // Subscription OAuth tokens expire; on an auth rejection force a refresh (exchange the
-            // stored refresh token for a new access token) and retry once.
-            if ((response.StatusCode == HttpStatusCode.Unauthorized || response.StatusCode == HttpStatusCode.Forbidden)
-                && LlmAuth.UseSubscription)
+            // Tokens expire; on an auth rejection force a refresh and retry once (gateway mode
+            // refreshes the Google id_token, direct mode the subscription OAuth token).
+            if (response.StatusCode == HttpStatusCode.Unauthorized || response.StatusCode == HttpStatusCode.Forbidden)
             {
-                response.Dispose();
-                LlmAuth.InvalidateSubscriptionToken();
-                await LlmAuth.EnsureFreshTokenAsync(force: true);
-                response = await SendAsync(payload);
+                if (LlmAuth.UseGateway)
+                {
+                    response.Dispose();
+                    _ = await GoogleAuth.GetIdTokenAsync(forceRefresh: true);
+                    response = await SendAsync(payload);
+                }
+                else if (LlmAuth.UseSubscription)
+                {
+                    response.Dispose();
+                    LlmAuth.InvalidateSubscriptionToken();
+                    await LlmAuth.EnsureFreshTokenAsync(force: true);
+                    response = await SendAsync(payload);
+                }
             }
 
             using HttpResponseMessage scope = response;
@@ -139,14 +156,19 @@ namespace CarsonCore
                 string detail = string.Empty;
                 try { detail = await response.Content.ReadAsStringAsync(); } catch { }
                 if (detail.Length > 600) detail = detail.Substring(0, 600) + "…";
-                // A subscription 401/403 that SURVIVED the forced refresh above means the stored
+                // An auth rejection that SURVIVED the forced refresh above means the stored
                 // refresh token is dead too — only a real re-login fixes that. Say so plainly.
-                string hint = (response.StatusCode == HttpStatusCode.Unauthorized
-                               || response.StatusCode == HttpStatusCode.Forbidden) && LlmAuth.UseSubscription
+                bool authFail = response.StatusCode == HttpStatusCode.Unauthorized
+                                || response.StatusCode == HttpStatusCode.Forbidden;
+                string hint = authFail && LlmAuth.UseGateway
+                    ? " — the gateway rejected the sign-in; click the account chip in the palette " +
+                      "header to sign in with Google again"
+                    : authFail && LlmAuth.UseSubscription
                     ? " — the subscription token was rejected and auto-refresh could not obtain a new one; " +
                       "run `claude` once to sign in again, or set CARSON_LLM_PROVIDER=api"
                     : string.Empty;
-                throw new InvalidOperationException($"Anthropic API {(int)response.StatusCode}: {detail}{hint}");
+                string who = LlmAuth.UseGateway ? "Carson gateway" : "Anthropic API";
+                throw new InvalidOperationException($"{who} {(int)response.StatusCode}: {detail}{hint}");
             }
 
             using Stream stream = await response.Content.ReadAsStreamAsync();
@@ -191,8 +213,24 @@ namespace CarsonCore
 
         private static async Task<HttpResponseMessage> SendAsync(string payload)
         {
-            var request = new HttpRequestMessage(HttpMethod.Post, AnthropicUrl);
-            LlmAuth.ApplyAuth(request, "prompt-caching-2024-07-31");
+            HttpRequestMessage request;
+            if (LlmAuth.UseGateway)
+            {
+                // Ship path: the Carson Gateway (server/) holds the Anthropic credentials and
+                // logs the request; this machine only proves WHO is asking (Google id_token).
+                // The gateway relays Anthropic's SSE verbatim, so everything downstream of here
+                // (stream parsing, usage badges) is identical in both modes.
+                request = new HttpRequestMessage(HttpMethod.Post, LlmAuth.GatewayUrl + "/v1/turn");
+                request.Headers.Authorization =
+                    new AuthenticationHeaderValue("Bearer", await GoogleAuth.GetIdTokenAsync());
+                request.Headers.Add("x-carson-client",
+                    Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "");
+            }
+            else
+            {
+                request = new HttpRequestMessage(HttpMethod.Post, AnthropicUrl);
+                LlmAuth.ApplyAuth(request, "prompt-caching-2024-07-31");
+            }
             request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
             request.Content = new StringContent(payload, Encoding.UTF8, "application/json");
             return await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
@@ -235,6 +273,8 @@ namespace CarsonCore
             bool quick = string.Equals(Mode, "quick", StringComparison.OrdinalIgnoreCase);
             body["thinking"] = new JsonObject { ["type"] = quick ? "disabled" : "adaptive" };
             body["output_config"] = new JsonObject { ["effort"] = quick ? "low" : "xhigh" };
+            if (!quick)
+                body["max_tokens"] = Math.Max(maxTokens, MaxTokensThinking);
 
             // Tool definitions are static per build — a breakpoint on the LAST tool caches the
             // whole tools block (it precedes system in Anthropic's prompt order, so the system
@@ -247,7 +287,10 @@ namespace CarsonCore
                 body["tools"] = t;
             }
 
-            LlmAuth.FinalizeBody(body);
+            // Gateway mode sends the body as-is — the gateway applies the upstream-specific
+            // mutations (e.g. the subscription identity block) with the credentials it holds.
+            if (!LlmAuth.UseGateway)
+                LlmAuth.FinalizeBody(body);
             return body;
         }
 
@@ -281,6 +324,25 @@ namespace CarsonCore
         }
 
         // ---- SSE stream parsing ----
+
+        /// <summary>Eval hook: drive canned SSE data payloads through the REAL stream assembler
+        /// and return the finished content blocks — the regression seam proving thinking blocks
+        /// (and their signatures) survive into the assistant history instead of being dropped.</summary>
+        internal static JsonArray ParseSseForTest(IEnumerable<string> dataPayloads)
+        {
+            var pending = new Dictionary<int, PendingContentBlock>();
+            var blocks = new JsonArray();
+            var usage = new UsageTracker();
+            foreach (string d in dataPayloads)
+                ReadSseData(d, pending, blocks, _ => { }, usage, _ => { }, _ => { });
+            foreach (PendingContentBlock p in pending.Values)
+            {
+                JsonObject? b = p.ToContentBlock();
+                if (b != null)
+                    blocks.Add(b);
+            }
+            return blocks;
+        }
 
         private static void ReadSseData(
             string data,
@@ -327,6 +389,14 @@ namespace CarsonCore
                     p.Text.Append(text);
                     if (text.Length > 0)
                         onEvent(new JsonObject { ["type"] = "text", ["content"] = text });
+                }
+                else if (deltaType == "thinking_delta")
+                {
+                    p.Text.Append(delta["thinking"]?.GetValue<string>() ?? string.Empty);
+                }
+                else if (deltaType == "signature_delta")
+                {
+                    p.Signature.Append(delta["signature"]?.GetValue<string>() ?? string.Empty);
                 }
             }
             else if (type == "content_block_stop")
@@ -441,6 +511,8 @@ namespace CarsonCore
             public string Name { get; }
             public StringBuilder Text { get; } = new StringBuilder();
             public StringBuilder InputJson { get; } = new StringBuilder();
+            public StringBuilder Signature { get; } = new StringBuilder();
+            private JsonObject? raw;   // redacted_thinking: the start block, preserved verbatim
 
             public static PendingContentBlock FromStartBlock(JsonObject block)
             {
@@ -451,6 +523,8 @@ namespace CarsonCore
                     block["name"]?.GetValue<string>() ?? string.Empty);
                 if (type == "text")
                     pending.Text.Append(block["text"]?.GetValue<string>() ?? string.Empty);
+                else if (type == "redacted_thinking")
+                    pending.raw = block.DeepClone() as JsonObject;
                 return pending;
             }
 
@@ -472,6 +546,21 @@ namespace CarsonCore
                     catch (JsonException) { input = new JsonObject(); }
                     return new JsonObject { ["type"] = "tool_use", ["id"] = Id, ["name"] = Name, ["input"] = input };
                 }
+
+                // FIELD FIX — thinking blocks were DROPPED here (fall-through to null), which is
+                // what killed thinking-mode turns: with extended thinking + tool use the API
+                // requires the assistant's thinking blocks (signature and all) to be sent back
+                // with the tool results; a history missing them is rejected, the executor threw,
+                // and the palette turn "just terminated". Preserve them exactly.
+                if (Type == "thinking")
+                    return new JsonObject
+                    {
+                        ["type"] = "thinking",
+                        ["thinking"] = Text.ToString(),
+                        ["signature"] = Signature.ToString(),
+                    };
+                if (Type == "redacted_thinking")
+                    return raw;
 
                 return null;
             }

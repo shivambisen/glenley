@@ -38,11 +38,35 @@ namespace CarsonCore
                     AppendProject(sb, tr, doc.Database);
                     AppendLevels(sb, tr, doc.Database);
                     AppendCounts(sb, tr, doc.Database);
+                    AppendHostPlan(sb, tr, doc.Database);
                     tr.Commit();
                 }
 
                 return sb.ToString();
             });
+        }
+
+        /// <summary>Field fix — when the PLAN LIVES IN THIS DRAWING (no xref'd floor files), the
+        /// summary used to show only entity/marker counts; the AI, blind to its own walls'
+        /// coordinates, resorted to reading .lsp regions one by one to see geometry. Append the
+        /// same rich read a floor gets (walls with centerlines, rooms, openings, stairs,
+        /// columns) via the Stage-16 reader on the host db.</summary>
+        private static void AppendHostPlan(StringBuilder sb, Transaction tr, Database db)
+        {
+            try
+            {
+                if (FloorReader.All(tr, db).Any(t => t.File.Length > 0))
+                    return;   // real project: the per-floor reads carry the geometry instead
+                FloorModel m = FloorReader.Read(tr, db, new FloorTarget());
+                if (m.Walls.Count + m.Rooms.Count + m.Stairs.Count + m.Columns.Count
+                    + m.Openings.Count + m.Components.Count == 0)
+                    return;
+                sb.AppendLine();
+                sb.AppendLine("PLAN CONTENTS (this drawing holds the plan directly — geometry below is " +
+                              "authoritative, use these coordinates instead of reading .lsp regions):");
+                sb.Append(m.Summary());
+            }
+            catch { /* summary enrichment is best-effort */ }
         }
 
         private static void AppendProject(StringBuilder sb, Transaction tr, Database db)

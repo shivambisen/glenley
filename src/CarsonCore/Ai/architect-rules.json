@@ -41,6 +41,11 @@
       "text": "A staircase must not block a primary room's usable area or stand in front of a window/major opening; keep it against a wall or in its own stairwell."
     },
     {
+      "id": "STAIR-08",
+      "category": "staircase",
+      "text": "The default house stair is a folded U (dog-leg): compact footprint, one landing at the half turn. Use another shape only when the client explicitly asks. Place it INSIDE the plan with one long side attached to an EXTERIOR wall; a free-standing stair in the middle of a space is wrong (and the stair engine refuses to build one)."
+    },
+    {
       "id": "CIRC-01",
       "category": "circulation",
       "text": "Every room must be reachable from the main entrance without passing THROUGH a private room (bedroom, toilet). Exception: an en-suite bathroom reached through its own bedroom."

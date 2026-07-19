@@ -424,6 +424,8 @@ namespace CarsonCore
                     continue;
                 var verts = new List<Point3d>();
                 for (int i = 0; i < plr.NumberOfVertices; i++) verts.Add(plr.GetPoint3dAt(i));
+                if (verts.Count < 3 || origR.Boundary.Count < 3)
+                    continue;   // a degenerate copy can't become a room record (store refuses it)
                 Vector3d off = RoomGeometry.Centroid(verts) - RoomGeometry.Centroid(origR.Boundary);
                 var rcopy = new RoomRecord
                 {

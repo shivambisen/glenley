@@ -215,15 +215,32 @@ namespace CarsonCore
                     List<SectionView> views = SectionStore.LoadAll(tr, db);
                     if (views.Count == 0)
                         return;
-                    long h = SectionStore.ContentHash(tr, db);
-                    foreach (SectionView v in views)
+                    // The rebuild erases/redraws view entities that can sit on the CC-locked
+                    // layers (EXT/INT-WALLS, A-AREA lock against hand edits) — unlock for this
+                    // programmatic regen exactly like HealAll/RoomBuilder.Draw do, or the whole
+                    // update dies with eOnLockedLayer (field: update_views crashed right after
+                    // draw_section).
+                    LayerStandards.SetLocked(tr, db, "EXT-WALLS", false);
+                    LayerStandards.SetLocked(tr, db, "INT-WALLS", false);
+                    LayerStandards.SetLocked(tr, db, RoomBuilder.BoundaryLayer, false);
+                    try
                     {
-                        if (!force && v.Hash == h)
-                            continue;   // still current
-                        SectionGenerator.Build(tr, db, v);
-                        v.Hash = h;
-                        SectionStore.Save(tr, db, v);
-                        rebuilt++;
+                        long h = SectionStore.ContentHash(tr, db);
+                        foreach (SectionView v in views)
+                        {
+                            if (!force && v.Hash == h)
+                                continue;   // still current
+                            SectionGenerator.Build(tr, db, v);
+                            v.Hash = h;
+                            SectionStore.Save(tr, db, v);
+                            rebuilt++;
+                        }
+                    }
+                    finally
+                    {
+                        LayerStandards.SetLocked(tr, db, "EXT-WALLS", true);
+                        LayerStandards.SetLocked(tr, db, "INT-WALLS", true);
+                        LayerStandards.SetLocked(tr, db, RoomBuilder.BoundaryLayer, true);
                     }
                 });
             }
