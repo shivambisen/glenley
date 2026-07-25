@@ -50,11 +50,11 @@ this up as a real decision, not just an onboarding convenience.
 ```bash
 git clone <repo> carson && cd carson/server
 cp .env.example .env && nano .env     # confirm GOOGLE_CLIENT_ID (pre-filled) and CARSON_UPSTREAM
-./run-dev.sh
+bash ./run-dev.sh
 curl http://localhost:8080/health     # expect upstream_readiness: "ready (…)"
 ```
 
-Redeploy after a `git pull`: restart `./run-dev.sh` (run it under systemd, tmux, or another host
+Redeploy after a `git pull`: restart `bash ./run-dev.sh` (run it under systemd, tmux, or another host
 service manager so it stays available after you disconnect).
 
 ### 4. Each dev machine (Windows, once)
