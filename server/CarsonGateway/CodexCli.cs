@@ -23,11 +23,11 @@ internal static class CodexCli
     internal static string DescribeReadiness()
     {
         string executable = Environment.GetEnvironmentVariable("CODEX_CLI_PATH") ?? "codex";
-        string home = Environment.GetEnvironmentVariable("CODEX_HOME") ?? "/codex";
+        string home = CodexHome;
         string authFile = Path.Combine(home, "auth.json");
         if (!File.Exists(authFile))
             return "NOT READY - Codex login not found at " + authFile +
-                   "; run `codex login` on the host, then mount ~/.codex at /codex";
+                   "; run `codex login` on the host before starting the gateway";
 
         return "ready (Codex CLI: " + executable + ")";
     }
@@ -59,7 +59,10 @@ internal static class CodexCli
             start.ArgumentList.Add("--output-last-message");
             start.ArgumentList.Add(outputPath);
             start.ArgumentList.Add("-C");
-            start.ArgumentList.Add(Environment.GetEnvironmentVariable("CODEX_WORKDIR") ?? "/workspace");
+            string workdir = Environment.GetEnvironmentVariable("CODEX_WORKDIR") ??
+                Path.Combine(Path.GetTempPath(), "carson-codex-workspace");
+            Directory.CreateDirectory(workdir);
+            start.ArgumentList.Add(workdir);
             string? model = Environment.GetEnvironmentVariable("CARSON_CODEX_MODEL");
             if (!string.IsNullOrWhiteSpace(model))
             {
@@ -254,6 +257,9 @@ Compatibility payload (Anthropic-shaped, with image bytes removed):
     {
         try { if (File.Exists(path)) File.Delete(path); } catch { }
     }
+
+    private static string CodexHome => Environment.GetEnvironmentVariable("CODEX_HOME") ??
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
 }
 
 internal sealed record CodexToolCall(string Name, JsonObject Input);

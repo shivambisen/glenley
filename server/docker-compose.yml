@@ -1,6 +1,5 @@
-# Carson Gateway — dev deployment on EC2.
-#   1. copy .env.example to .env and fill it in
-#   2. docker compose up -d --build
+# Container deployment for the future API-key path. Codex CLI OAuth development runs directly
+# on the host with ./run-dev.sh.
 services:
   carson-gateway:
     build: .
@@ -12,7 +11,6 @@ services:
     env_file: .env
     volumes:
       # The Codex CLI login on this box; token refreshes persist on the host.
-      - ${HOME}/.codex:/codex
       # Request logs: SQLite summary DB + per-day JSONL with full request bodies.
       - ./data:/data
     restart: unless-stopped

@@ -1,8 +1,8 @@
 # Glenley Gateway (dev)
 
 The development backend between the Glenley Core plugin and the **Codex CLI**. The plugin signs
-in with **Google**, POSTs each turn to this gateway, and the gateway runs `codex exec` with the
-host's mounted Codex login. It converts the structured Codex response back into the existing
+in with **Google**, POSTs each turn to this gateway, and the gateway runs the EC2 host's existing
+`codex exec` login. It converts the structured Codex response back into the existing
 SSE/tool-call protocol and **logs every request** (SQLite summary + full JSONL bodies).
 
 This CLI bridge is for the developer test phase only. Do not put a personal Codex/ChatGPT login
@@ -43,18 +43,19 @@ this up as a real decision, not just an onboarding convenience.
 - DNS: an **A record for `www.glenley.in` → the EC2 public IP** (the gateway itself doesn't
   care about the host name; this is only so the plugin URL has no port in it).
 - Codex CLI signed in on the box (run `codex login`) so `~/.codex/auth.json` exists.
-  The compose service mounts that directory at `/codex`; the CLI runs inside the gateway container.
+  Start the gateway directly on that host so it can invoke the installed CLI.
 
 ### 3. Run it
 
 ```bash
 git clone <repo> carson && cd carson/server
 cp .env.example .env && nano .env     # confirm GOOGLE_CLIENT_ID (pre-filled) and CARSON_UPSTREAM
-docker compose up -d --build
+./run-dev.sh
 curl http://localhost:8080/health     # expect upstream_readiness: "ready (…)"
 ```
 
-Redeploy after a `git pull`: `docker compose up -d --build`. Logs: `docker logs -f carson-gateway`.
+Redeploy after a `git pull`: restart `./run-dev.sh` (run it under systemd, tmux, or another host
+service manager so it stays available after you disconnect).
 
 ### 4. Each dev machine (Windows, once)
 
