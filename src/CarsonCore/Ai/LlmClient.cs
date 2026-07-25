@@ -32,7 +32,9 @@ namespace CarsonCore
     internal static class LlmClient
     {
         private const string AnthropicUrl = "https://api.anthropic.com/v1/messages";
-        private const string DefaultModel = "claude-sonnet-5";
+        // Gateway development builds use Codex CLI; it ignores this metadata model field but the
+        // palette should not report the retired Claude default to testers.
+        private const string DefaultModel = "codex-cli";
         private const int MaxTokens = 8192;
         // Field fix — thinking turns TERMINATED mid-task: max_tokens is shared between the
         // thinking budget and the visible output, so 8192 let a deep design turn burn its whole

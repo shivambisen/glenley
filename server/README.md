@@ -1,10 +1,13 @@
 # Glenley Gateway (dev)
 
-The backend between the Glenley Core plugin and Anthropic. The plugin never talks to
-`api.anthropic.com` directly and never holds upstream credentials: it signs in with **Google**,
-POSTs each turn to this gateway, and the gateway attaches the upstream auth (the Claude Code
-subscription login on this box for dev; the billed API key at launch), relays the streaming
-reply byte-for-byte, and **logs every request** (SQLite summary + full JSONL bodies).
+The development backend between the Glenley Core plugin and the **Codex CLI**. The plugin signs
+in with **Google**, POSTs each turn to this gateway, and the gateway runs `codex exec` with the
+host's mounted Codex login. It converts the structured Codex response back into the existing
+SSE/tool-call protocol and **logs every request** (SQLite summary + full JSONL bodies).
+
+This CLI bridge is for the developer test phase only. Do not put a personal Codex/ChatGPT login
+behind a production service. Production must use a dedicated OpenAI API integration and
+`OPENAI_API_KEY`.
 
 ```
 AutoCAD plugin ──(Bearer: Google id_token)──▶ Glenley Gateway ──(subscription/API key)──▶ Anthropic
@@ -39,9 +42,8 @@ this up as a real decision, not just an onboarding convenience.
 - Docker + the compose plugin installed; ports **80** and **8080** open in the security group.
 - DNS: an **A record for `www.glenley.in` → the EC2 public IP** (the gateway itself doesn't
   care about the host name; this is only so the plugin URL has no port in it).
-- Claude Code signed in on the box (run `claude` once) so `~/.claude/.credentials.json` exists —
-  that login is the dev upstream. The gateway refreshes the token itself, so Claude Code does
-  not need to stay running.
+- Codex CLI signed in on the box (run `codex login`) so `~/.codex/auth.json` exists.
+  The compose service mounts that directory at `/codex`; the CLI runs inside the gateway container.
 
 ### 3. Run it
 
@@ -142,8 +144,8 @@ Only bundle installs self-update — dev NETLOAD machines keep using git pull + 
 
 ## Switching to the billed API at launch
 
-In `.env`: `CARSON_UPSTREAM=api`, set `ANTHROPIC_API_KEY`, `LOG_FULL_REQUESTS=false`, then
-`docker compose up -d`. Nothing changes in the plugin. Also put the gateway behind HTTPS
+Replace the Codex CLI bridge with a direct OpenAI API integration using `OPENAI_API_KEY`, set
+`LOG_FULL_REQUESTS=false`, then `docker compose up -d`. Nothing changes in the plugin. Also put the gateway behind HTTPS
 (an ALB, or Caddy/nginx with a Let's Encrypt cert on glenley.in) before anything non-dev
 touches it — on plain HTTP the sign-in tokens and drawing data cross the wire unencrypted,
 which is acceptable for the dev team's own traffic only.

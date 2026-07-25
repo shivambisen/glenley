@@ -1,0 +1,24 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "text": {
+      "type": "string",
+      "description": "The user-facing response. Empty is permitted when tool calls are sufficient."
+    },
+    "tool_calls": {
+      "type": "array",
+      "description": "AutoCAD actions selected from the supplied tool definitions.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string" },
+          "input": { "type": "object", "additionalProperties": true }
+        },
+        "required": ["name", "input"]
+      }
+    }
+  },
+  "required": ["text", "tool_calls"]
+}

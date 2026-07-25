@@ -11,8 +11,8 @@ services:
       - "8080:8080"
     env_file: .env
     volumes:
-      # The Claude Code login on this box — the subscription upstream reads AND refreshes it.
-      - ${HOME}/.claude:/claude
+      # The Codex CLI login on this box; token refreshes persist on the host.
+      - ${HOME}/.codex:/codex
       # Request logs: SQLite summary DB + per-day JSONL with full request bodies.
       - ./data:/data
     restart: unless-stopped
