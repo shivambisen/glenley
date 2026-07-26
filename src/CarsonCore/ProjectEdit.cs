@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.Geometry;
@@ -181,6 +182,13 @@ namespace CarsonCore
                     return true;
                 }
 
+                // Never SaveAs directly over a DWG that the host currently has loaded as an
+                // xref. AutoCAD can still own an input handle for that path even after this side
+                // database closes its input, producing the modal "Error writing/closing file."
+                // Write a complete sibling DWG first, dispose the database (closing every output
+                // handle), then swap files at the OS level. A transient watcher/xref handle gets
+                // three short retries; the original remains intact until the swap succeeds.
+                string stagedPath = StagedSavePath(absPath);
                 using (var side = new Database(false, true))
                 {
                     side.ReadDwgFile(absPath, FileOpenMode.OpenForReadAndAllShare, true, null);
@@ -195,8 +203,9 @@ namespace CarsonCore
                         }
                     }
                     finally { HostApplicationServices.WorkingDatabase = prevWdb; }
-                    side.SaveAs(absPath, DwgVersion.Current);
+                    side.SaveAs(stagedPath, DwgVersion.Current);
                 }
+                ReplaceSavedDwg(stagedPath, absPath);
                 return true;
             }
             catch (System.Exception ex)
@@ -214,6 +223,40 @@ namespace CarsonCore
                 SectionReactor.Resume();
                 WallReactor.Resume();
             }
+        }
+
+        private static string StagedSavePath(string absPath)
+        {
+            string dir = Path.GetDirectoryName(absPath) ?? ".";
+            string name = Path.GetFileNameWithoutExtension(absPath);
+            return Path.Combine(dir, $".{name}.carson-{Guid.NewGuid():N}.dwg");
+        }
+
+        private static void ReplaceSavedDwg(string stagedPath, string absPath)
+        {
+            string backupPath = Path.ChangeExtension(absPath, ".bak");
+            Exception last = null;
+            for (int attempt = 1; attempt <= 3; attempt++)
+            {
+                try
+                {
+                    File.Replace(stagedPath, absPath, backupPath, true);
+                    return;
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    last = ex;
+                    if (attempt < 3)
+                        Thread.Sleep(150 * attempt);
+                }
+            }
+
+            // Deliberately keep stagedPath: it contains the completed edit while absPath is still
+            // the untouched original. The command-line error names it for manual recovery.
+            throw new IOException(
+                "could not replace the floor DWG after 3 attempts; the original is unchanged and " +
+                "the edited recovery file is " + stagedPath + ": " + last?.Message,
+                last);
         }
 
         private static Document FindOpenDoc(string absPath)
