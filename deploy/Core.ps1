@@ -7,7 +7,7 @@
 # Windows PowerShell 5.1 compatible.
 
 param(
-    [string]$GatewayUrl = "http://www.glenley.in",
+    [string]$GatewayUrl = "http://api.glenley.in",
     [string]$GoogleClientId = "274426832608-0npao8hrv9r8kccan2q4uftg675b3h2m.apps.googleusercontent.com",
     [string]$GoogleClientSecret = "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",
     [switch]$SkipEnv

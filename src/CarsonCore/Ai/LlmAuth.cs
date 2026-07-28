@@ -31,6 +31,8 @@ namespace CarsonCore
     //                    Use for production. Set CARSON_LLM_PROVIDER=api to switch.
     internal static class LlmAuth
     {
+        private const string LegacyGatewayHost = "www.glenley.in";
+        private const string CurrentGatewayHost = "api.glenley.in";
         private const string OAuthBeta = "oauth-2025-04-20";
         // Required preamble for a Claude subscription / Claude Code OAuth token to be accepted on
         // /v1/messages. The real (Glenley) system prompt follows it, so behaviour is unchanged.
@@ -80,7 +82,20 @@ namespace CarsonCore
                 string? url = Environment.GetEnvironmentVariable("CARSON_GATEWAY_URL");
                 if (string.IsNullOrWhiteSpace(url))
                     url = ReadReg("GatewayUrl");
-                return string.IsNullOrWhiteSpace(url) ? null : url!.Trim().TrimEnd('/');
+                if (string.IsNullOrWhiteSpace(url))
+                    return null;
+
+                // DNS migration: existing installations may still have the old www host in
+                // CARSON_GATEWAY_URL or the registry. Route those clients to the API subdomain
+                // immediately; new installers persist the new URL directly.
+                string normalized = url!.Trim().TrimEnd('/');
+                if (Uri.TryCreate(normalized, UriKind.Absolute, out Uri? parsed)
+                    && string.Equals(parsed.Host, LegacyGatewayHost, StringComparison.OrdinalIgnoreCase))
+                {
+                    var migrated = new UriBuilder(parsed) { Host = CurrentGatewayHost };
+                    normalized = migrated.Uri.ToString().TrimEnd('/');
+                }
+                return normalized;
             }
         }
 

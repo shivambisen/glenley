@@ -15,7 +15,7 @@ AutoCAD plugin ──(Bearer: Google id_token)──▶ Glenley Gateway ──(s
 
 ## One-time setup
 
-The dev deployment lives at **http://www.glenley.in** (Google OAuth Desktop-app client
+The dev deployment lives at **http://api.glenley.in** (Google OAuth Desktop-app client
 `274426832608-0npao8hrv9r8kccan2q4uftg675b3h2m`). Access control is **Google sign-in alone** —
 no email/domain allowlist in the gateway; any account that completes Google's sign-in flow gets
 a token the gateway accepts. The ports are open to the world by design, so the flow itself is
@@ -40,7 +40,7 @@ this up as a real decision, not just an onboarding convenience.
 ### 2. EC2 box
 
 - Docker + the compose plugin installed; ports **80** and **8080** open in the security group.
-- DNS: an **A record for `www.glenley.in` → the EC2 public IP** (the gateway itself doesn't
+- DNS: an **A record for `api.glenley.in` → the EC2 public IP** (the gateway itself doesn't
   care about the host name; this is only so the plugin URL has no port in it).
 - Codex CLI signed in on the box (run `codex login`) so `~/.codex/auth.json` exists.
   Start the gateway directly on that host so it can invoke the installed CLI.
@@ -60,7 +60,7 @@ service manager so it stays available after you disconnect).
 ### 4. Each dev machine (Windows, once)
 
 ```powershell
-setx CARSON_GATEWAY_URL "http://www.glenley.in"
+setx CARSON_GATEWAY_URL "http://api.glenley.in"
 setx CARSON_GOOGLE_CLIENT_ID "274426832608-0npao8hrv9r8kccan2q4uftg675b3h2m.apps.googleusercontent.com"
 setx CARSON_GOOGLE_CLIENT_SECRET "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"
 ```
@@ -89,7 +89,7 @@ connection (old dev behaviour):
 
 ## Admin dashboard
 
-`http://www.glenley.in/admin` — a self-contained page (no build step, no CDN) showing every
+`http://api.glenley.in/admin` — a self-contained page (no build step, no CDN) showing every
 user's request history in one place: summary cards (total requests/users/tokens/est. cost/
 errors), a per-user rollup table, and a filterable recent-requests table with per-turn token
 counts, duration, status and message/error previews.

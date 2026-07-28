@@ -5,7 +5,7 @@ services:
     build: .
     container_name: carson-gateway
     ports:
-      # 80 → the plain domain URL (http://www.glenley.in); 8080 kept for direct-IP testing.
+      # 80 → the API domain URL (http://api.glenley.in); 8080 kept for direct-IP testing.
       - "80:8080"
       - "8080:8080"
     env_file: .env
