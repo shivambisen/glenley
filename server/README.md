@@ -74,11 +74,15 @@ connection (old dev behaviour):
 
 | Endpoint | Auth | What |
 |---|---|---|
-| `GET /health` | none | liveness + upstream readiness |
+| `GET /health` | none | liveness + upstream readiness + published update version |
 | `POST /v1/turn` | Google id_token | relay one `/v1/messages` turn (SSE streamed back) |
+| `GET /v1/update/latest` | none | newest published plugin bundle: version, size, sha256 |
+| `GET /v1/update/download` | none | streams that bundle zip |
 | `GET /v1/requests?limit=50&email=x` | Google id_token **+ admin** | recent request log rows, newest first |
 | `GET /admin` | none (page shell only) | the admin dashboard — see below |
-| `GET /admin/api/summary` \| `/users` \| `/requests` | Google id_token **+ admin** | data the dashboard renders |
+| `POST /admin/session/mint` | Google id_token **+ admin** | called by `CCADMIN`, not by hand |
+| `GET /admin/enter?code=` | one-time code | trades it for a session cookie, redirects to `/admin` |
+| `GET /admin/api/summary` \| `/users` \| `/requests` | session cookie or Google id_token **+ admin** | data the dashboard renders |
 
 ## Admin dashboard
 
@@ -88,19 +92,43 @@ errors), a per-user rollup table, and a filterable recent-requests table with pe
 counts, duration, status and message/error previews.
 
 **Access control is separate from chat sign-in**: chat has no allowlist (see above), but the
-dashboard and `/v1/requests` check the signed-in email against `ADMIN_EMAILS` in `.env`
-(comma-separated) — anyone else gets a 403, even with a perfectly valid Google sign-in.
+dashboard checks the signed-in email against `ADMIN_EMAILS` in `.env` (comma-separated) —
+anyone else gets a 403, even with a perfectly valid Google sign-in.
 
-**Signing in to the dashboard** (one-time per browser): the page can't use the AutoCAD plugin's
-loopback-redirect flow (that needs a local process to catch the OAuth redirect), so instead you
-paste your **refresh token** once — the same one already sitting in the plugin's local session
-file — and the page mints its own short-lived sign-ins from it, refreshing automatically every
-few minutes:
-```powershell
-(Get-Content "$env:LOCALAPPDATA\CarsonCore\google-auth.json" -Raw | ConvertFrom-Json).refresh_token | Set-Clipboard
+**Signing in to the dashboard**: in AutoCAD, type `CCADMIN`. It reuses the palette's existing
+Google sign-in (running the normal consent flow first if you haven't signed in yet), mints a
+short-lived one-time code from the gateway, and opens your default browser straight to it — no
+token to copy or paste. That lands you on `/admin` with an HttpOnly session cookie good for
+24 hours; run `CCADMIN` again any time it expires. (There's no plain "click Sign in with Google"
+button on the page itself: the OAuth client here is a Desktop-app client, which Google only lets
+redirect to `localhost`, not to a real page — hence bridging through the plugin's own session
+instead of registering a second, web-type OAuth client just for this.)
+
+## Publishing a plugin update
+
+Testers never re-download a zip by hand: the palette checks `/v1/update/latest` when it opens
+and shows an **UPDATE vX.Y.Z AVAILABLE — INSTALL** bar when the gateway has something newer
+(the `CCUPDATE` command is the same flow from the AutoCAD command line). One click downloads,
+sha256-verifies and swaps the installed `GlenleyCore.bundle` in place — AutoCAD keeps running
+the old build (locked DLLs are renamed aside as `*.ccold`), and the new version loads at the
+next AutoCAD start.
+
+To publish:
+
+```bash
+# on your dev machine
+powershell -File deploy\make-bundle.ps1          # produces deploy\out\GlenleyCore-<version>.zip
+
+# copy it into the gateway's data volume (the compose file mounts ./data at /data)
+scp deploy/out/GlenleyCore-0.29.0.zip ec2:carson/server/data/updates/
+curl http://localhost:8080/v1/update/latest      # confirm the feed picked it up
 ```
-Paste the clipboard contents into the dashboard's setup box. It's stored in that browser's
-`localStorage` only — never sent to the gateway or anywhere but Google's own token endpoint.
+
+The **highest version by file name wins** (`GlenleyCore-<version>.zip` — the exact artifact
+`make-bundle.ps1` emits); older zips can stay for rollback — delete the newest file to roll the
+feed back. No gateway restart needed; the folder is scanned per request. Bump `<Version>` in
+`CarsonCore.csproj` before building, or the clients will see their own version and stay quiet.
+Only bundle installs self-update — dev NETLOAD machines keep using git pull + build.
 
 ## Request logging
 

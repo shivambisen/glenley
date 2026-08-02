@@ -15,6 +15,7 @@ WebApplication app = builder.Build();
 
 string dataDir = Environment.GetEnvironmentVariable("CARSON_DATA_DIR") ?? "/data";
 RequestLog.Init(dataDir);
+UpdateFeed.Init(dataDir);
 
 // One shared upstream client; streaming turns legitimately run for minutes.
 var anthropic = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
@@ -26,8 +27,31 @@ app.MapGet("/health", () => Results.Json(new
     service = "carson-gateway",
     upstream = UpstreamAuth.Mode,
     upstream_readiness = UpstreamAuth.DescribeReadiness(),
+    update_published = UpdateFeed.Scan()?.Version ?? "",
     time_utc = DateTime.UtcNow.ToString("o"),
 }));
+
+// ---- plugin auto-update feed (see UpdateFeed.cs) ----
+// Anonymous by design: the check runs at palette startup BEFORE sign-in, must keep working
+// when sign-in itself is what's broken, and leaks nothing beyond a version string of a build
+// that is handed to every tester anyway. Publishing = dropping the bundle zip into
+// <CARSON_DATA_DIR>/updates/ (runbook: server/README.md).
+
+app.MapGet("/v1/update/latest", () =>
+{
+    UpdateFeed.Latest? l = UpdateFeed.Scan();
+    return Results.Json(l == null
+        ? new { version = "", file = "", size = 0L, sha256 = "" }
+        : new { version = l.Version, file = l.File, size = l.Size, sha256 = l.Sha256 });
+});
+
+app.MapGet("/v1/update/download", () =>
+{
+    UpdateFeed.Latest? l = UpdateFeed.Scan();
+    if (l == null)
+        return Results.NotFound(new { error = "no update published" });
+    return Results.File(l.Path, "application/zip", l.File);
+});
 
 // The whole product funnels through here: the plugin POSTs the exact Anthropic /v1/messages
 // body it builds today; the gateway authenticates the DEV (Google id_token), attaches the
@@ -160,7 +184,7 @@ app.MapPost("/v1/turn", async (HttpContext ctx) =>
 //   GET /v1/requests?limit=50&email=dev@x.com
 app.MapGet("/v1/requests", async (HttpContext ctx) =>
 {
-    if (!await RequireAdmin(ctx)) return;
+    if (!(await RequireAdmin(ctx)).Ok) return;
     int limit = int.TryParse(ctx.Request.Query["limit"], out int l) ? l : 50;
     string? email = ctx.Request.Query["email"];
     ctx.Response.ContentType = "application/json";
@@ -171,23 +195,54 @@ app.MapGet("/v1/requests", async (HttpContext ctx) =>
 // actually gated (see RequireAdmin below); loading this page proves nothing on its own.
 app.MapGet("/admin", () => Results.Content(AdminPage.Html, "text/html"));
 
+// The plugin (already holding a valid id_token from its own Google sign-in) calls this to bridge
+// that session into a browser: mint a short-lived one-time code, then open the admin's browser
+// straight to /admin/enter?code=... — no copy-pasting a token, ever. See AdminSession.cs.
+app.MapPost("/admin/session/mint", async (HttpContext ctx) =>
+{
+    (bool ok, string email) = await RequireAdmin(ctx);
+    if (!ok) return;
+    string ip = ctx.Connection.RemoteIpAddress?.ToString() ?? "";
+    string code = AdminSession.MintCode(email, ip);
+    ctx.Response.ContentType = "application/json";
+    await ctx.Response.WriteAsync(new JsonObject { ["code"] = code }.ToJsonString());
+});
+
+app.MapGet("/admin/enter", (HttpContext ctx) =>
+{
+    string code = ctx.Request.Query["code"].ToString();
+    string ip = ctx.Connection.RemoteIpAddress?.ToString() ?? "";
+    if (string.IsNullOrEmpty(code) || !AdminSession.TryConsumeCode(code, ip, out string email))
+        return Results.Content(
+            "<h3>Sign-in link expired or already used.</h3>Run CCADMIN in AutoCAD again to open a fresh one.",
+            "text/html");
+    AdminSession.IssueCookie(ctx, email);
+    return Results.Redirect("/admin");
+});
+
+app.MapPost("/admin/logout", (HttpContext ctx) =>
+{
+    AdminSession.ClearCookie(ctx);
+    return Results.Ok();
+});
+
 app.MapGet("/admin/api/summary", async (HttpContext ctx) =>
 {
-    if (!await RequireAdmin(ctx)) return;
+    if (!(await RequireAdmin(ctx)).Ok) return;
     ctx.Response.ContentType = "application/json";
     await ctx.Response.WriteAsync(RequestLog.OverallSummary().ToJsonString());
 });
 
 app.MapGet("/admin/api/users", async (HttpContext ctx) =>
 {
-    if (!await RequireAdmin(ctx)) return;
+    if (!(await RequireAdmin(ctx)).Ok) return;
     ctx.Response.ContentType = "application/json";
     await ctx.Response.WriteAsync(RequestLog.UserSummary().ToJsonString());
 });
 
 app.MapGet("/admin/api/requests", async (HttpContext ctx) =>
 {
-    if (!await RequireAdmin(ctx)) return;
+    if (!(await RequireAdmin(ctx)).Ok) return;
     int limit = int.TryParse(ctx.Request.Query["limit"], out int l) ? l : 200;
     string? email = ctx.Request.Query["email"];
     ctx.Response.ContentType = "application/json";
@@ -196,10 +251,15 @@ app.MapGet("/admin/api/requests", async (HttpContext ctx) =>
 
 app.Run();
 
-// Verifies the Google id_token AND that its email is on ADMIN_EMAILS; writes the 401/403 and
-// returns false on any failure so the caller can just `if (!await RequireAdmin(ctx)) return;`.
-async Task<bool> RequireAdmin(HttpContext ctx)
+// Verifies EITHER the admin session cookie (the dashboard's own browser session) OR a Google
+// id_token Bearer header (scripted/curl access), and that the resulting email is on ADMIN_EMAILS
+// — writes the 401/403 itself on failure, so callers just check .Ok before continuing. (Async
+// methods can't have `out` parameters, hence the tuple return.)
+async Task<(bool Ok, string Email)> RequireAdmin(HttpContext ctx)
 {
+    if (AdminSession.TryReadCookie(ctx, out string cookieEmail))
+        return (true, cookieEmail);
+
     string email;
     try
     {
@@ -208,14 +268,14 @@ async Task<bool> RequireAdmin(HttpContext ctx)
     catch (UnauthorizedAccessException ex)
     {
         await WriteJsonError(ctx, 401, ex.Message);
-        return false;
+        return (false, "");
     }
     if (!AdminAuth.IsAdmin(email))
     {
         await WriteJsonError(ctx, 403, email + " is not on the admin list (ADMIN_EMAILS)");
-        return false;
+        return (false, "");
     }
-    return true;
+    return (true, email);
 }
 
 async Task<HttpResponseMessage> SendUpstream(string payload)

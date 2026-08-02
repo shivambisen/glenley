@@ -4,16 +4,12 @@ namespace CarsonGateway;
 /// The admin dashboard shell — a single self-contained HTML page (no CDN, no build step) served
 /// at GET /admin. The page itself is public (just markup/JS, nothing sensitive), but every data
 /// call it makes goes through /admin/api/* which AdminAuth gates to ADMIN_EMAILS — loading the
-/// shell proves nothing; only a Bearer token for an admin email gets real data back.
+/// shell proves nothing; only a signed-in admin session gets real data back.
 ///
-/// Auth model: paste your Glenley refresh token ONCE (from the same google-auth.json the AutoCAD
-/// plugin already uses — see the in-page instructions); the page then mints its own short-lived
-/// id_tokens by POSTing to Google's token endpoint directly from the browser, exactly the same
-/// grant the plugin's GoogleAuth.cs performs server-side. The Desktop-app client_id/secret here
-/// are the SAME ones in server/.env.example and deploy/install.ps1's defaults — Google documents
-/// installed-app client secrets as non-confidential (PKCE is what actually protects the flow), so
-/// this is not a new exposure; if that OAuth client is ever rotated, update it in all three places.
-/// The refresh token itself never leaves the admin's own browser except straight to Google.
+/// Sign-in model: the browser never handles Google credentials directly. Run CCADMIN in AutoCAD
+/// (which already holds a valid id_token from its own loopback OAuth flow) — it POSTs to
+/// /admin/session/mint and opens the default browser straight to /admin/enter?code=..., which
+/// sets an HttpOnly session cookie and lands here already signed in. See AdminSession.cs.
 /// </summary>
 internal static class AdminPage
 {
@@ -49,19 +45,15 @@ internal static class AdminPage
   main { padding: 20px; max-width: 1200px; margin: 0 auto; }
   .hidden { display: none !important; }
 
-  /* setup card */
-  #setup { max-width: 640px; margin: 60px auto; background: var(--panel); border: 1px solid var(--line); padding: 24px; }
-  #setup h2 { margin-top: 0; font-size: 14px; }
-  #setup ol { color: var(--dim); line-height: 1.7; padding-left: 20px; }
-  #setup code {
-    background: var(--bg); border: 1px solid var(--line); padding: 1px 5px; color: var(--accent);
-    font-size: 12px; word-break: break-all;
+  #gate { max-width: 560px; margin: 80px auto; text-align: center; background: var(--panel);
+          border: 1px solid var(--line); padding: 28px; }
+  #gate h2 { margin-top: 0; font-size: 15px; }
+  #gate p { color: var(--dim); line-height: 1.6; }
+  #gate code {
+    display: block; background: var(--bg); border: 1px solid var(--line); padding: 8px;
+    color: var(--accent); font-size: 12px; margin: 12px 0; text-align: left;
   }
-  #setup textarea {
-    width: 100%; background: var(--bg); color: var(--ink); border: 1px solid var(--line);
-    font-family: inherit; font-size: 12px; padding: 8px; margin-top: 10px; resize: vertical;
-  }
-  #setupErr { color: var(--bad); font-size: 12px; margin-top: 8px; min-height: 1.4em; }
+  #gate.denied h2 { color: var(--bad); }
 
   /* summary cards */
   .cards { display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px; margin-bottom: 20px; }
@@ -81,7 +73,6 @@ internal static class AdminPage
   .msg { max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .toolbar { display: flex; gap: 8px; align-items: center; margin: 10px 0; }
   .toolbar input { background: var(--bg); color: var(--ink); border: 1px solid var(--line); padding: 6px 8px; font-family: inherit; font-size: 12px; }
-  #denied { max-width: 560px; margin: 80px auto; text-align: center; color: var(--bad); }
 </style>
 </head>
 <body>
@@ -98,27 +89,12 @@ internal static class AdminPage
 </header>
 
 <main>
-  <div id="setup">
-    <h2>One-time setup</h2>
-    <p>This dashboard mints its own sign-in from your Glenley refresh token — paste it once, it's
-       remembered on this browser only.</p>
-    <ol>
-      <li>On the machine where you signed in to the Glenley palette, open a PowerShell prompt.</li>
-      <li>Run:
-        <br><code>(Get-Content "$env:LOCALAPPDATA\CarsonCore\google-auth.json" -Raw | ConvertFrom-Json).refresh_token | Set-Clipboard</code>
-      </li>
-      <li>Paste it below.</li>
-    </ol>
-    <textarea id="tokenInput" rows="3" placeholder="paste your refresh token here"></textarea>
-    <div style="margin-top:10px"><button id="saveTokenBtn">Save &amp; sign in</button></div>
-    <div id="setupErr"></div>
-  </div>
-
-  <div id="denied" class="hidden">
-    <h2>Access denied</h2>
-    <p>This dashboard is restricted to the Glenley admin account. Signed in as
-       <span id="deniedEmail"></span>, which is not on the admin list.</p>
-    <button id="deniedSignOutBtn">Sign out</button>
+  <div id="gate" class="hidden">
+    <h2 id="gateTitle">Not signed in</h2>
+    <p id="gateText">This dashboard signs in through the AutoCAD plugin, which already holds a
+       valid Google session — no password or token to paste here.</p>
+    <code>In AutoCAD, type: CCADMIN</code>
+    <p>That opens this page again, already signed in.</p>
   </div>
 
   <div id="dash" class="hidden">
@@ -150,64 +126,33 @@ internal static class AdminPage
 </main>
 
 <script>
-// Same Desktop-app OAuth client the plugin uses (server/.env.example, deploy/install.ps1 defaults).
-// Non-confidential by design for installed-app clients — see server/CarsonGateway/AdminPage.cs.
-const CLIENT_ID = "274426832608-0npao8hrv9r8kccan2q4uftg675b3h2m.apps.googleusercontent.com";
-const CLIENT_SECRET = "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";
-const TOKEN_URL = "https://oauth2.googleapis.com/token";
-const STORE_KEY = "glenley_admin_refresh_token";
-
-let idToken = null;
 let emailFilter = "";
-let refreshTimer = null;
+let autoRefreshTimer = null;
 
 const $ = (id) => document.getElementById(id);
-
 function show(id, on) { $(id).classList.toggle("hidden", !on); }
 
-async function mintIdToken(refreshToken) {
-  const body = new URLSearchParams({
-    grant_type: "refresh_token", refresh_token: refreshToken,
-    client_id: CLIENT_ID, client_secret: CLIENT_SECRET,
-  });
-  const r = await fetch(TOKEN_URL, { method: "POST", body });
-  const j = await r.json();
-  if (!r.ok) throw new Error(j.error_description || j.error || ("Google token endpoint " + r.status));
-  return j.id_token;
-}
-
-function decodeEmail(jwt) {
-  try {
-    const payload = JSON.parse(atob(jwt.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
-    return payload.email || "";
-  } catch { return ""; }
+function showGate(title, text, denied) {
+  if (autoRefreshTimer) { clearInterval(autoRefreshTimer); autoRefreshTimer = null; }
+  show("dash", false); show("refreshBtn", false); show("signOutBtn", false);
+  $("whoami").textContent = "";
+  $("gate").classList.toggle("denied", !!denied);
+  $("gateTitle").textContent = title;
+  $("gateText").textContent = text;
+  show("gate", true);
 }
 
 async function api(path) {
-  const r = await fetch(path, { headers: { Authorization: "Bearer " + idToken } });
-  if (r.status === 403) { showDenied(decodeEmail(idToken)); throw new Error("forbidden"); }
+  const r = await fetch(path, { credentials: "same-origin" });
+  if (r.status === 401) { showGate("Not signed in", "Session expired or never started — sign in again.", false); throw new Error("unauthorized"); }
+  if (r.status === 403) {
+    let who = "";
+    try { who = (await r.json()).error?.message || ""; } catch {}
+    showGate("Access denied", who || "This dashboard is restricted to the Glenley admin account.", true);
+    throw new Error("forbidden");
+  }
   if (!r.ok) throw new Error("gateway " + r.status);
   return r.json();
-}
-
-function showDenied(email) {
-  stopAutoRefresh();
-  show("setup", false); show("dash", false); show("denied", true);
-  show("refreshBtn", false); show("signOutBtn", false);
-  $("deniedEmail").textContent = email || "(unknown)";
-}
-
-function signOut() {
-  localStorage.removeItem(STORE_KEY);
-  idToken = null;
-  stopAutoRefresh();
-  show("dash", false); show("denied", false); show("setup", true);
-  show("refreshBtn", false); show("signOutBtn", false);
-  $("whoami").textContent = "";
-}
-
-function stopAutoRefresh() {
-  if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
 }
 
 function fmtTokens(u) {
@@ -268,47 +213,26 @@ async function loadAll() {
     renderCards(summary);
     renderUsers(users);
     renderRequests(reqs);
-    show("setup", false); show("denied", false); show("dash", true);
+    show("gate", false); show("dash", true);
     show("refreshBtn", true); show("signOutBtn", true);
+    if (!autoRefreshTimer) autoRefreshTimer = setInterval(loadAll, 60 * 1000);
   } catch (e) {
-    if (e.message !== "forbidden")
-      $("setupErr").textContent = "Load failed: " + e.message;
+    // api() already showed the right gate screen for 401/403; anything else, leave the
+    // last good render up rather than blanking the page on a transient network hiccup.
   }
 }
 
-async function signIn(refreshToken, persist) {
-  try {
-    idToken = await mintIdToken(refreshToken);
-  } catch (e) {
-    $("setupErr").textContent = "Sign-in failed: " + e.message + " — the token may be revoked; get a fresh one.";
-    localStorage.removeItem(STORE_KEY);
-    return;
-  }
-  if (persist) localStorage.setItem(STORE_KEY, refreshToken);
-  $("whoami").textContent = "signed in as " + decodeEmail(idToken);
-  await loadAll();
-  if (!refreshTimer) refreshTimer = setInterval(async () => {
-    try { idToken = await mintIdToken(refreshToken); await loadAll(); }
-    catch (e) { $("setupErr").textContent = "Session refresh failed: " + e.message; }
-  }, 5 * 60 * 1000);
-}
-
-$("saveTokenBtn").addEventListener("click", () => {
-  const t = $("tokenInput").value.trim();
-  if (!t) { $("setupErr").textContent = "Paste a refresh token first."; return; }
-  $("setupErr").textContent = "";
-  signIn(t, true);
-});
 $("refreshBtn").addEventListener("click", loadAll);
-$("signOutBtn").addEventListener("click", signOut);
-$("deniedSignOutBtn").addEventListener("click", signOut);
+$("signOutBtn").addEventListener("click", async () => {
+  try { await fetch("/admin/logout", { method: "POST", credentials: "same-origin" }); } catch {}
+  showGate("Signed out", "Run CCADMIN in AutoCAD to sign in again.", false);
+});
 $("clearFilterBtn").addEventListener("click", () => { emailFilter = ""; $("emailFilter").value = ""; loadAll(); });
 $("emailFilter").addEventListener("keydown", (e) => {
   if (e.key === "Enter") { emailFilter = $("emailFilter").value.trim(); loadAll(); }
 });
 
-const stored = localStorage.getItem(STORE_KEY);
-if (stored) signIn(stored, false);
+loadAll();
 </script>
 </body>
 </html>

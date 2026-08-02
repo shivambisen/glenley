@@ -58,19 +58,19 @@ Your Google account must be enabled by the Glenley team before sign-in works.
 Uninstall: double-click uninstall.cmd
 
 (If double-clicking does nothing, run from a terminal instead:
-  powershell -ExecutionPolicy Bypass -File .\install.ps1)
+  powershell -ExecutionPolicy Bypass -File .\Core.ps1)
 "@
 $readme | Out-File (Join-Path $out "README.txt") -Encoding utf8
-Copy-Item (Join-Path $deployDir "install.ps1") $out
-Copy-Item (Join-Path $deployDir "uninstall.ps1") $out
+Copy-Item (Join-Path $deployDir "Core.ps1") $out
+Copy-Item (Join-Path $deployDir "UninstallCore.ps1") $out
 Copy-Item (Join-Path $deployDir "install.cmd") $out
 Copy-Item (Join-Path $deployDir "uninstall.cmd") $out
 
 $zip = Join-Path $out "GlenleyCore-$version.zip"
 if (Test-Path $zip) { Remove-Item $zip -Force }
 $parts = @($bundle,
-           (Join-Path $out "install.ps1"),
-           (Join-Path $out "uninstall.ps1"),
+           (Join-Path $out "Core.ps1"),
+           (Join-Path $out "UninstallCore.ps1"),
            (Join-Path $out "install.cmd"),
            (Join-Path $out "uninstall.cmd"),
            (Join-Path $out "README.txt"))
