@@ -37,7 +37,8 @@ namespace CarsonCore
                 case CandidateKind.Column: return 1;
                 case CandidateKind.Opening: return 2;
                 case CandidateKind.Room: return 3;
-                default: return 4;
+                case CandidateKind.Stair: return 4;
+                default: return 5;
             }
         }
 
@@ -194,6 +195,51 @@ namespace CarsonCore
                     //    there already — same family ADOPTS it (the candidate resolves to the
                     //    existing record, idempotent); a different family leaves the spot alone
                     //    and teaches (never draw overlapping furniture, never delete the user's).
+                    // A generated house always includes a vertical core. Build it after the
+                    // shell, openings and rooms exist, so the shared site validator can choose
+                    // a valid exterior-wall location; build it before furniture so nothing
+                    // lands over the stair.
+                    var stairKeepOuts = new List<Vec2[]>();
+                    // Site the stair against THIS plan's shell: the region bound keeps the auto
+                    // placement off every other building already in the drawing.
+                    List<Point3d> shellPts = plan.Where(x => x.Kind == CandidateKind.Wall)
+                        .SelectMany(x => x.Path).Select(S).ToList();
+                    Point3d? shellMin = null, shellMax = null;
+                    if (shellPts.Count > 0)
+                    {
+                        shellMin = new Point3d(shellPts.Min(p => p.X), shellPts.Min(p => p.Y), 0);
+                        shellMax = new Point3d(shellPts.Max(p => p.X), shellPts.Max(p => p.Y), 0);
+                    }
+                    foreach (Candidate c in plan.Where(c => c.Kind == CandidateKind.Stair))
+                    {
+                        var before = new HashSet<Guid>(StairStore.LoadAll(tr, db).Select(s => s.Id));
+                        double height = c.SizeA > 0 ? c.SizeA * f : Config.FloorToFloorHeight;
+                        double width = c.Width > 0 ? c.Width * f : 1000.0;
+                        string result = StairCommands.CreateStairAuto(tr, db, height, width,
+                            shellMin, shellMax);
+                        if (result.StartsWith("error", StringComparison.OrdinalIgnoreCase))
+                        {
+                            c.BuildError = result.Substring("error".Length).TrimStart(':', ' ');
+                            continue;
+                        }
+                        StairRecord built = StairStore.LoadAll(tr, db).FirstOrDefault(s => !before.Contains(s.Id));
+                        if (built == null)
+                            c.BuildError = "stair command reported success but no stair record was created";
+                        else
+                        {
+                            c.BuiltId = built.Id;
+                            List<Point3d> cl = StairPath.Centerline(built.Path, built.Width, built.Side);
+                            for (int i = 0; i + 1 < cl.Count; i++)
+                            {
+                                Vector3d run = cl[i + 1] - cl[i];
+                                if (run.Length < 1.0) continue;
+                                Point3d mid = cl[i] + run * 0.5;
+                                stairKeepOuts.Add(Geo2.Rect(new Vec2(mid.X, mid.Y), run.Length / 2 + 100,
+                                    built.Width / 2 + 100, Math.Atan2(run.Y, run.X)));
+                            }
+                        }
+                    }
+
                     var occupied = new List<(ComponentRecord Rec, Vec2[] Rect)>();
                     foreach (ComponentRecord x in ComponentStore.LoadAll(tr, db))
                     {
@@ -217,6 +263,11 @@ namespace CarsonCore
 
                         Vec2[] rect = Geo2.Rect(new Vec2(S(c.Center).X, S(c.Center).Y),
                             type.Footprint.Width / 2, type.Footprint.Depth / 2, c.Rotation);
+                        if (stairKeepOuts.Any(keepOut => Geo2.ConvexOverlap(rect, keepOut)))
+                        {
+                            c.BuildError = "overlaps the required stair core — place it manually elsewhere";
+                            continue;
+                        }
                         var hits = occupied.Where(o => Geo2.ConvexOverlap(rect, o.Rect)).ToList();
                         var same = hits.FirstOrDefault(o =>
                             string.Equals(o.Rec.Family, type.Family, StringComparison.OrdinalIgnoreCase));
@@ -338,6 +389,9 @@ namespace CarsonCore
                         case CandidateKind.Furniture:
                             ok = ComponentStore.Load(tr, db, c.BuiltId) != null;
                             break;
+                        case CandidateKind.Stair:
+                            ok = StairStore.Load(tr, db, c.BuiltId) != null;
+                            break;
                         default:   // column — PlaceColumn returned its id after drawing geometry
                             ok = true;
                             break;
@@ -353,7 +407,7 @@ namespace CarsonCore
             int built = plan.Count(c => verified.Contains(c.Seq));
             sb.Append($"INGEST BUILD — {built}/{plan.Count} accepted candidate(s) built and verified:");
             foreach (CandidateKind k in new[] { CandidateKind.Wall, CandidateKind.Column,
-                     CandidateKind.Opening, CandidateKind.Room, CandidateKind.Furniture })
+                     CandidateKind.Opening, CandidateKind.Room, CandidateKind.Stair, CandidateKind.Furniture })
             {
                 int total = plan.Count(c => c.Kind == k);
                 if (total == 0)

@@ -100,19 +100,27 @@ namespace CarsonCore
         /// Dims prefer the 0.5 m grid (field fix: "2.63 x 4.43" reads like an accident; 2.5 x 4.5
         /// is a dimension a builder sets out) — but the preference is SOFT: if the rounded dims
         /// cannot satisfy the program minima or the self-critique, the exact weighted dims ship
-        /// instead, with a note.</summary>
+        /// instead, with a note.
+        ///
+        /// <paramref name="variant"/> (0-5, Stage 34 — "it spits out the same arrangement every
+        /// time"): the same brief + variant is still ALWAYS the identical plan, but each variant
+        /// is a genuinely different arrangement — odd variants MIRROR the plan left↔right (the
+        /// living corner swaps sides; every invariant is reflection-proof), and variant/2 picks
+        /// the furnishing arrangement set. Every variant passes the same validation + critique.</summary>
         internal static LayoutPlan Solve(List<ProgramRow> program, double wMm, double dMm,
-            char entrance, double baseX, double baseY, List<KbRule> kb, List<KbAdjacency> adj)
+            char entrance, double baseX, double baseY, List<KbRule> kb, List<KbAdjacency> adj,
+            int variant = 0)
         {
             try
             {
-                return SolveCore(program, wMm, dMm, entrance, baseX, baseY, kb, adj, round: true);
+                return SolveCore(program, wMm, dMm, entrance, baseX, baseY, kb, adj, round: true, variant);
             }
             catch (InvalidOperationException)
             {
                 // A brief the ROUNDED dims cannot honestly serve may still have an exact answer;
                 // a brief with no answer at all throws the same teaching error from this retry.
-                LayoutPlan plan = SolveCore(program, wMm, dMm, entrance, baseX, baseY, kb, adj, round: false);
+                LayoutPlan plan = SolveCore(program, wMm, dMm, entrance, baseX, baseY, kb, adj,
+                    round: false, variant);
                 plan.Notes.Add("dims: the 0.5 m rounding preference was dropped — rounded dims " +
                                "could not honestly satisfy this brief");
                 return plan;
@@ -121,7 +129,7 @@ namespace CarsonCore
 
         private static LayoutPlan SolveCore(List<ProgramRow> program, double wMm, double dMm,
             char entrance, double baseX, double baseY, List<KbRule> kb, List<KbAdjacency> adj,
-            bool round)
+            bool round, int variant = 0)
         {
             entrance = char.ToUpperInvariant(entrance);
             if (entrance != 'S' && entrance != 'N' && entrance != 'E' && entrance != 'W')
@@ -508,26 +516,61 @@ namespace CarsonCore
                     "Corridor", commonWc.Name, P(colL + Jamb + 375, yT + 400), P(colL + Jamb, yT),
                     "common toilet off the corridor");
 
-            // ---- windows, furniture, validation, orientation, self-check ----
+            // ---- windows, variant mirror, furniture, validation, orientation, self-check ----
             AddWindows(plan, extLoop, wl, dl);
             Validate(plan, program, wMm, dMm);
+            bool mirrored = (variant & 1) == 1;
+            int furnSet = (variant >> 1) % FurnishingSolver.VariantCount;
+            if (mirrored)
+                MirrorX(plan, wl);
             Transform(plan, entrance, wMm, dMm, baseX, baseY);
-            Furnish(plan);
+            Furnish(plan, furnSet);
 
             CritiqueReport check = PlanCritique.Run(ToFloorModel(plan), kb, adj);
             if (check.Findings.Any(f => f.Severity == CritiqueSeverity.Fail))
                 throw new InvalidOperationException(
                     "error: solver self-check failed — this is a solver defect, report it:\n" + check.Summary());
+            if (variant > 0)
+                plan.Notes.Add($"arrangement variant {variant} of 6" +
+                               (mirrored ? " (plan mirrored left-right" : " (same orientation") +
+                               $", furnishing set {furnSet})");
             plan.Notes.Add($"self-check: {check.Verdict} (score {check.Score}/100)");
             return plan;
+        }
+
+        /// <summary>Reflect the whole solved plan across the vertical mid-axis of its LOCAL
+        /// frame (x → wl − x): the living corner swaps sides, doors/windows/hints ride along,
+        /// and room boundaries are re-reversed so they stay CCW. A reflection preserves every
+        /// distance and area, so validation and hosting margins survive untouched.</summary>
+        private static void MirrorX(LayoutPlan plan, double wl)
+        {
+            Point3d M(Point3d p) => new Point3d(wl - p.X, p.Y, 0);
+            foreach (LayoutWall w in plan.Walls)
+                for (int i = 0; i < w.Path.Count; i++)
+                    w.Path[i] = M(w.Path[i]);
+            foreach (LayoutOpening o in plan.Openings)
+            {
+                o.Center = M(o.Center);
+                if (o.SwingHint != null)
+                    o.SwingHint = M(o.SwingHint.Value);
+                if (o.HingeHint != null)
+                    o.HingeHint = M(o.HingeHint.Value);
+            }
+            foreach (LayoutRoom r in plan.Rooms)
+            {
+                for (int i = 0; i < r.Boundary.Count; i++)
+                    r.Boundary[i] = M(r.Boundary[i]);
+                r.Boundary.Reverse();   // reflection flips the winding — restore CCW
+            }
         }
 
         // ---- Stage 30: furnishing (pure — the Stage-10 solver over the plan's own rooms) ----
 
         /// <summary>Furnish every room that has a template, plus the entrance foyer. Door swings
         /// become keep-out rectangles (the same math CCFURNISH bakes from the database, minus the
-        /// database); pieces that do not fit are skipped with an honest note, never overlapped.</summary>
-        internal static void Furnish(LayoutPlan plan)
+        /// database); pieces that do not fit are skipped with an honest note, never overlapped.
+        /// <paramref name="variant"/> picks the Stage-10 solver's arrangement set (0-2).</summary>
+        internal static void Furnish(LayoutPlan plan, int variant = 0)
         {
             CarsonTypes.RegisterAll();   // catalog roles must resolve (idempotent, headless-safe)
 
@@ -593,7 +636,7 @@ namespace CarsonCore
                 if (req.Items.Count == 0)
                     continue;
 
-                SolveResult res = FurnishingSolver.Solve(req, 0);
+                SolveResult res = FurnishingSolver.Solve(req, variant % FurnishingSolver.VariantCount);
                 foreach (PlacedItem pi in res.Placed)
                     plan.Furniture.Add(new LayoutFurniture
                     {
@@ -712,8 +755,11 @@ namespace CarsonCore
         /// <summary>The plan as an ingest staging model: every wall/opening/room/furniture piece
         /// becomes an ACCEPTED candidate (deterministic output, confidence 1.0) so the standard
         /// review → user go-ahead → ingest_build flow materializes it — rule 4's dry-run gate
-        /// for free. Calibration factor 1: the solver already works in real mm.</summary>
-        internal static CandidateModel ToCandidates(LayoutPlan plan, string sourceDesc)
+        /// for free. Calibration factor 1: the solver already works in real mm.
+        /// <paramref name="includeStair"/> (extras "stair" — duplex/multi-storey briefs) stages
+        /// the required U staircase too; a single-storey flat never gets one uninvited.</summary>
+        internal static CandidateModel ToCandidates(LayoutPlan plan, string sourceDesc,
+            bool includeStair = false)
         {
             var m = new CandidateModel { Cal = new Calibration(), SourceDesc = sourceDesc };
             m.Notes.AddRange(plan.Notes);
@@ -750,6 +796,20 @@ namespace CarsonCore
                 c.Confidence = 1.0;
                 c.Status = CandidateStatus.Accepted;
                 c.Note = r.Note;
+            }
+            if (includeStair)
+            {
+                // The duplex/multi-storey contract includes a staircase. The exact U footprint
+                // is sited against the accepted exterior shell DURING THE BUILD (the shared
+                // stair site validator picks the spot), never guessed here.
+                Candidate stair = m.Add(CandidateKind.Stair);
+                stair.Center = plan.Rooms.Count > 0
+                    ? RoomGeometry.Centroid(plan.Rooms[0].Boundary) : Point3d.Origin;
+                stair.Width = 1000.0;
+                stair.SizeA = Config.FloorToFloorHeight;
+                stair.Confidence = 1.0;
+                stair.Status = CandidateStatus.Accepted;
+                stair.Note = "house stair — standard U, sited along the shell's exterior wall at build";
             }
             foreach (LayoutFurniture f in plan.Furniture)
             {
@@ -1052,7 +1112,7 @@ namespace CarsonCore
 
         /// <summary>Solve a brief end to end (program → plan) with the shipped KB — the shared
         /// entry the test command, the tool handler and the eval all use.</summary>
-        internal static LayoutPlan Solve(ResidentialBrief b, double baseX, double baseY)
+        internal static LayoutPlan Solve(ResidentialBrief b, double baseX, double baseY, int variant = 0)
         {
             List<KbRule> kb;
             List<KbAdjacency> adj;
@@ -1062,7 +1122,7 @@ namespace CarsonCore
             double w = b.WidthMm, d = b.DepthMm;
             if (w <= 0 || d <= 0)
                 (w, d) = ResidentialProgram.DeriveFootprint(program, LayoutSolver.ExtWallMm);
-            return LayoutSolver.Solve(program, w, d, b.Entrance, baseX, baseY, kb, adj);
+            return LayoutSolver.Solve(program, w, d, b.Entrance, baseX, baseY, kb, adj, variant);
         }
     }
 

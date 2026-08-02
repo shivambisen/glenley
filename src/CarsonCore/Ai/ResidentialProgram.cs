@@ -62,8 +62,11 @@ namespace CarsonCore
         /// 2BHK+ (every real flat of that size has both — the user's reference plans do);
         /// naming them here only matters for a 1BHK, and "no-balcony" opts a bigger flat out. A
         /// walk-in store is in the standards (the critique needs its proportions) but not in the
-        /// generated scheme yet — the solver teaches the manual route instead.</summary>
-        internal static readonly string[] KnownExtras = { "balcony", "no-balcony", "study", "utility" };
+        /// generated scheme yet — the solver teaches the manual route instead. "stair" (duplex /
+        /// multi-storey briefs) is not a room: it stages the required U staircase, sited against
+        /// the generated shell's exterior wall during the build — never default, because a
+        /// single-storey flat has no internal stair.</summary>
+        internal static readonly string[] KnownExtras = { "balcony", "no-balcony", "study", "utility", "stair" };
 
         /// <summary>The authored standards, keyed by <see cref="ProgramRow.Kind"/>. Indian
         /// residential practice, mm/m² — targets sit comfortably above the KB ROOM-01 minima so

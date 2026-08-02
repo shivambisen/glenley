@@ -672,13 +672,23 @@ namespace CarsonCore
                                                  "edge)."),
                           ("toilets", "number", "Total toilets (default 1BHK:1, 2/3BHK:2, 4BHK:3 — common + " +
                                                 "en-suites)."),
-                          ("extras", "string", "Comma list: balcony, no-balcony, study, utility. Balcony " +
-                                               "and utility come standard for 2BHK+ ('no-balcony' opts out)."),
+                          ("extras", "string", "Comma list: balcony, no-balcony, study, utility, stair. " +
+                                               "Balcony and utility come standard for 2BHK+ ('no-balcony' " +
+                                               "opts out). Pass 'stair' for a duplex/multi-storey floor (or " +
+                                               "when the user asks for a staircase) — the required U stair " +
+                                               "is staged and auto-sited against the shell's exterior wall " +
+                                               "during the build; never added uninvited."),
                           ("entrance", "string", "Envelope edge the plan FRONTS (balcony/living face): S " +
                                                  "(default) | N | E | W. With a balcony the entrance door " +
                                                  "lands on the adjacent side wall by the foyer."),
                           ("base_x", "number", "Layout origin X (host mm); default 0."),
                           ("base_y", "number", "Layout origin Y (host mm); default 0."),
+                          ("variant", "integer", "Arrangement variant 0-5 (default 0). The same brief + " +
+                                                 "variant always yields the IDENTICAL plan; a different " +
+                                                 "variant is a genuinely different arrangement (odd = the " +
+                                                 "plan mirrors left-right; variant/2 picks the furnishing " +
+                                                 "set). When the user asks for another option, regenerate " +
+                                                 "with replace=true and the next variant."),
                           ("replace", "boolean", "true = discard an open staging session's unbuilt " +
                                                  "candidates and stage this layout instead.")),
                     "bhk"),
@@ -2879,7 +2889,7 @@ namespace CarsonCore
             Candidate c = m.Find(label);
             if (c == null)
                 return $"error: no staged candidate '{label}' — use the labels from ingest_review " +
-                       "action=list (W=wall, O=opening, R=room, C=column, F=furniture + number)";
+                       "action=list (W=wall, O=opening, R=room, C=column, S=stair, F=furniture + number)";
 
             switch (action)
             {
@@ -3027,10 +3037,13 @@ namespace CarsonCore
                 try { kb = RulesKb.LoadFrom(RulesKb.KbPath(), out _); } catch { kb = new List<KbRule>(); }
                 try { adj = RulesKb.LoadAdjacencyFrom(RulesKb.KbPath(), out _); } catch { adj = new List<KbAdjacency>(); }
 
+                int variant = Math.Abs((int)Num(a, "variant", 0)) % 6;
                 LayoutPlan plan = LayoutSolver.Solve(program, w, d, brief.Entrance,
-                    Num(a, "base_x", 0), Num(a, "base_y", 0), kb, adj);
+                    Num(a, "base_x", 0), Num(a, "base_y", 0), kb, adj, variant);
                 CandidateModel m = LayoutSolver.ToCandidates(plan,
-                    $"generated layout — {brief.Bhk}BHK, {w:0}x{d:0} mm envelope, entrance {brief.Entrance}");
+                    $"generated layout — {brief.Bhk}BHK, {w:0}x{d:0} mm envelope, entrance {brief.Entrance}" +
+                    (variant > 0 ? $", variant {variant}" : ""),
+                    includeStair: brief.Extras.Contains("stair"));
                 IngestSession.Current = m;
                 IngestOverlay.Show(m);
                 return (libNote.Length > 0 ? libNote + "\n" : "") + m.Listing() +
@@ -3038,7 +3051,11 @@ namespace CarsonCore
                        "detect_rooms is NOT needed). Walk the user through the rooms and sizes above, adjust " +
                        "with ingest_review/ingest_stage if asked, and ONLY after their explicit go-ahead call " +
                        "ingest_build confirm=true. After building, run critique_plan and fix any FAIL " +
-                       "findings before presenting.";
+                       "findings before presenting." +
+                       $"\nThis is arrangement variant {variant} of 6 — if the user wants a DIFFERENT " +
+                       $"arrangement of the same brief, call generate_layout again with replace=true and " +
+                       $"variant:{(variant + 1) % 6} (each variant is deterministic, never a reshuffle of " +
+                       "the same one).";
             }
             catch (InvalidOperationException ex)
             {

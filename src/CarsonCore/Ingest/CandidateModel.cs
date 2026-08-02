@@ -8,7 +8,7 @@ using Autodesk.AutoCAD.Geometry;
 namespace CarsonCore
 {
     /// <summary>What a piece of source geometry is proposed to become.</summary>
-    public enum CandidateKind { Wall, Opening, Room, Column, Furniture }
+    public enum CandidateKind { Wall, Opening, Room, Column, Stair, Furniture }
 
     /// <summary>Review state of a candidate. Only ACCEPTED candidates are ever built; a rejected
     /// candidate leaves nothing behind (it never existed in the drawing — the staging model and
@@ -156,7 +156,7 @@ namespace CarsonCore
         public List<string> SourceIds = new List<string>();  // back-reference to SourceShape.Id
         public List<Point3d> Path = new List<Point3d>();  // wall centerline / room boundary / arc chord
         public Point3d Center;                            // column/opening/furniture anchor
-        public double Width;                              // wall thickness / opening width (source units)
+        public double Width;                              // wall/opening/stair width (source units)
         public double SizeA, SizeB;                       // column footprint (source units)
         public bool Round;                                // round column
         public double Rotation;                           // furniture rotation, radians
@@ -207,6 +207,10 @@ namespace CarsonCore
                 case CandidateKind.Column:
                     what = Round ? $"round column D{SizeA * f:0} mm at ({Center.X:0},{Center.Y:0})"
                                  : $"column {SizeA * f:0}x{SizeB * f:0} mm at ({Center.X:0},{Center.Y:0})";
+                    break;
+                case CandidateKind.Stair:
+                    what = $"default U stair {Width * f:0} mm wide" +
+                           (SizeA > 0 ? $", floor height {SizeA * f:0} mm" : "");
                     break;
                 default:
                     what = $"furniture '{Role}' at ({Center.X:0},{Center.Y:0})";

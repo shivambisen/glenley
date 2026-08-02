@@ -409,6 +409,14 @@ namespace CarsonCore
         /// end, body opening toward the plan interior — and the first that passes the full
         /// path/site validation is BUILT; the reply says where, so the user can ask to move it.</summary>
         internal static string CreateStairAuto(Transaction tr, Database db, double h, double w)
+            => CreateStairAuto(tr, db, h, w, null, null);
+
+        /// <summary>Region-scoped default placement (Stage 34): with <paramref name="rmin"/>/
+        /// <paramref name="rmax"/> only exterior runs INSIDE that window compete — a generated
+        /// plan's stair must land on ITS shell, not on whichever other building in the drawing
+        /// happens to own the longest exterior wall. Null bounds = the whole drawing (draw_stair).</summary>
+        internal static string CreateStairAuto(Transaction tr, Database db, double h, double w,
+            Point3d? rmin, Point3d? rmax)
         {
             CarsonTypes.RegisterAll();
             if (h <= 0) h = Config.FloorToFloorHeight;
@@ -420,7 +428,12 @@ namespace CarsonCore
             double leg = w / 2 + ((sol.Treads + 1) / 2) * sol.Going;
             double need = leg + 2 * w;
 
-            List<WallMaster> walls = WallBuilder.EnumerateMasters(tr, db);
+            bool InRegion(Point3d p) => rmin == null || rmax == null
+                || (p.X >= rmin.Value.X - 1 && p.X <= rmax.Value.X + 1
+                    && p.Y >= rmin.Value.Y - 1 && p.Y <= rmax.Value.Y + 1);
+
+            List<WallMaster> walls = WallBuilder.EnumerateMasters(tr, db)
+                .Where(x => x.Centerline.Count >= 2 && x.Centerline.All(InRegion)).ToList();
             List<WallMaster> ext = walls
                 .Where(x => string.Equals(x.Role, "EXT-WALLS", StringComparison.OrdinalIgnoreCase))
                 .ToList();

@@ -72,6 +72,7 @@ namespace CarsonCore
                 FurnitureFollowCase(r);
                 DuplicateFurnitureCase(r);
                 CopyObjectsCase(r);
+                LayoutStairCase(r);
                 FieldFixCases(r);   // LAST: detect_rooms fills every roomless loop in the drawing
             }
             else
@@ -1983,6 +1984,36 @@ namespace CarsonCore
                     Trunc(string.Join(" ", p3.Rooms.Select(rm => $"{rm.Name}:{W(rm):0}x{D(rm):0}"))));
             });
 
+            Case(r, "layout: variants — same variant identical, other variants genuinely differ", () =>
+            {
+                string Rooms(LayoutPlan p) => string.Join("|", p.Rooms.Select(rm =>
+                    $"{rm.Name}@{RoomGeometry.Centroid(rm.Boundary).X:0},{RoomGeometry.Centroid(rm.Boundary).Y:0}"));
+                string Furn(LayoutPlan p) => string.Join("|", p.Furniture.Select(fu =>
+                    $"{fu.Role}@{fu.Center.X:0},{fu.Center.Y:0},{fu.Rotation:0.00}"));
+
+                LayoutPlan v0a = LayoutSample.Solve(LayoutSample.Brief2Bhk(), 0, 0, 0);
+                LayoutPlan v0b = LayoutSample.Solve(LayoutSample.Brief2Bhk(), 0, 0, 0);
+                LayoutPlan v1 = LayoutSample.Solve(LayoutSample.Brief2Bhk(), 0, 0, 1);
+                LayoutPlan v2 = LayoutSample.Solve(LayoutSample.Brief2Bhk(), 0, 0, 2);
+                bool deterministic = Rooms(v0a) == Rooms(v0b) && Furn(v0a) == Furn(v0b);
+
+                // Odd variant = mirrored: the living corner crosses the mid axis.
+                double mid = LayoutSample.Brief2Bhk().WidthMm / 2.0;
+                double liv0 = RoomGeometry.Centroid(v0a.Rooms.First(x => x.Type == "living").Boundary).X;
+                double liv1 = RoomGeometry.Centroid(v1.Rooms.First(x => x.Type == "living").Boundary).X;
+                bool mirrored = (liv0 < mid) != (liv1 < mid);
+
+                // Variant 2 keeps the walls/rooms but re-arranges the furnishing.
+                bool furnSet = Rooms(v2) == Rooms(v0a) && Furn(v2) != Furn(v0a);
+
+                // Every variant must pass the same validation + self-critique (Solve throws on FAIL).
+                for (int v = 3; v <= 5; v++)
+                    LayoutSample.Solve(LayoutSample.Brief2Bhk(), 0, 0, v);
+                return Expect(deterministic && mirrored && furnSet,
+                    $"deterministic={deterministic} mirrored={mirrored} (liv0={liv0:0} liv1={liv1:0}) " +
+                    $"furnSet={furnSet}");
+            });
+
             Case(r, "presets: quarter-turn correction persists with the preset and swaps its footprint", () =>
             {
                 var t = new PresetBlockType("wc", "EVAL_WC_BLK", "eval wc", new Footprint(400, 680),
@@ -2424,6 +2455,37 @@ namespace CarsonCore
                               && srcKept && furnRoomLink && res.Contains("source untouched"),
                     $"refused={refused} walls={wallsCopied} room={copyRoom != null} furn={furnCopied} " +
                     $"opening={openingCopied} srcKept={srcKept} link={furnRoomLink}: {Trunc(res)}");
+            });
+        }
+
+        /// <summary>Stage 34 — extras "stair" (x≈270000): the generated duplex floor stages the
+        /// U stair, the build sites it INSIDE the generated shell (region-scoped auto placement
+        /// — never on another building's longer exterior wall), and furniture never lands over
+        /// the stair core.</summary>
+        private static void LayoutStairCase(Result r)
+        {
+            Case(r, "layout: extras 'stair' builds the U stair inside the generated shell", () =>
+            {
+                var brief = new ResidentialBrief { Bhk = 2, WidthMm = 11000, DepthMm = 10500, Entrance = 'S' };
+                brief.Extras.Add("stair");
+                LayoutPlan plan = LayoutSample.Solve(brief, 270000, 0);
+                CandidateModel m = LayoutSolver.ToCandidates(plan,
+                    "generated layout — eval duplex floor", includeStair: true);
+                Candidate stair = m.Items.First(c => c.Kind == CandidateKind.Stair);
+                IngestSession.Current = m;
+                string res = ToolRegistry.Execute("ingest_build", new JsonObject { ["confirm"] = true });
+                IngestSession.Current = null;
+
+                bool builtOk = stair.BuiltId != Guid.Empty;
+                StairRecord? rec = builtOk
+                    ? Txn.Run((tr, db) => StairStore.Load(tr, db, stair.BuiltId)) : null;
+                bool inShell = rec != null && rec.Path.All(p =>
+                    p.X > 269000 && p.X < 282000 && p.Y > -1000 && p.Y < 11500);
+                bool reported = res.Split('\n').Any(l => l.TrimStart().StartsWith("stair")
+                                                         && l.Contains("1/1"));
+                return Expect(builtOk && inShell && reported,
+                    $"built={builtOk} ({(builtOk ? "" : stair.BuildError)}) inShell={inShell} " +
+                    $"reported={reported}: {Trunc(res)}");
             });
         }
 

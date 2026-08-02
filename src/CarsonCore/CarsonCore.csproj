@@ -19,7 +19,7 @@
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
     <Company>Glenley</Company>
     <Product>Glenley Core</Product>
-    <Version>0.33.0</Version>
+    <Version>0.34.0</Version>
 
     <!-- Installed AutoCAD whose managed API we compile against. -->
     <AcadDir>C:\Program Files\Autodesk\AutoCAD 2024\</AcadDir>

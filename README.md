@@ -971,6 +971,34 @@ column, per-room windows, opening-hosting safety, determinism, fail-closed brief
 critic PASSes the solver's own output while FAILing a naive equal grid by name (grid, daylight,
 plumbing, zoning).
 
+## Layout variants + the generated stair (Stage 34)
+
+Two asks from the field: *"it generates one plan only — make it iterative so it doesn't spit
+out the same arrangement every time"*, and the staircase belongs in a generated duplex floor.
+
+- **`generate_layout` variants (0–5).** The same brief + variant is still ALWAYS the identical
+  plan (determinism is the whole point of the engine), but each variant is a genuinely
+  different arrangement: odd variants **mirror the plan left↔right** (the living corner swaps
+  sides — a reflection preserves every area/min/hosting margin, so all invariants survive),
+  and `variant/2` picks the **furnishing arrangement set** (the Stage-10 solver's variants).
+  Every variant passes the same validation + self-critique. The tool reply names the variant
+  and teaches the next one; the palette regenerates with `replace=true variant:n+1` when the
+  user asks for another option — never claiming variety by re-running the same one.
+- **Extras `stair` — the duplex floor's staircase.** A generated floor with extras `stair`
+  stages the required standard U staircase (S-labelled candidate in the review). The exact
+  spot is chosen DURING THE BUILD by the shared stair site validator — now **region-scoped to
+  the generated shell** (`CreateStairAuto` with a window), so the stair lands on this plan's
+  exterior wall, never on whichever other building in the drawing owns a longer one. Furniture
+  candidates overlapping the stair core are refused with a note instead of drawn through it.
+  Never added uninvited — a single-storey flat has no internal stair.
+
+Test: in the palette, *"design a 2BHK"* → then *"show me another option"* → the assistant
+regenerates with `variant:1` and the plan mirrors; *"another"* → the furnishing re-arranges.
+A duplex brief (extras `stair`) stages the S candidate and the build reports the stair sited
+against the generated shell. Headless: the eval asserts same-variant determinism, the variant-1
+mirror, the variant-2 furnishing change, variants 3–5 passing the self-critique, and the
+extras-stair build landing inside the generated shell (x≈270000).
+
 ## Field fixes round 4 — no duplicate furniture, plan copy, door/dim colors (Stage 33)
 
 Two field reports, three engine changes:
