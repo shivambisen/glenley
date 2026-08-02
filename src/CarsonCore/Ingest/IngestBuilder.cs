@@ -58,6 +58,7 @@ namespace CarsonCore
             Point3d S(Point3d p) => new Point3d(p.X * f, p.Y * f, 0);
             List<Point3d> SPath(IEnumerable<Point3d> pts) => pts.Select(S).ToList();
 
+            int adoptedFurniture = 0;
             WallReactor.Suspend();
             try
             {
@@ -187,6 +188,21 @@ namespace CarsonCore
                     // 6) Furniture — Type Catalog / learned presets by role. Each piece is owned
                     //    by the room built around it (Stage 30) so the furnish_room/delete-by-room
                     //    flows treat generated furniture exactly like CCFURNISH output.
+                    //    Duplicate guard (Stage 33 field fix): re-building a plan over a drawing
+                    //    that still holds furniture must not DOUBLE it. An existing component
+                    //    overlapping the candidate's footprint means the piece is effectively
+                    //    there already — same family ADOPTS it (the candidate resolves to the
+                    //    existing record, idempotent); a different family leaves the spot alone
+                    //    and teaches (never draw overlapping furniture, never delete the user's).
+                    var occupied = new List<(ComponentRecord Rec, Vec2[] Rect)>();
+                    foreach (ComponentRecord x in ComponentStore.LoadAll(tr, db))
+                    {
+                        IComponentType xt = PresetRouting.Resolve(x.Family);
+                        if (xt == null)
+                            continue;   // unknown footprint — cannot judge, never blocks
+                        occupied.Add((x, Geo2.Rect(new Vec2(x.Position.X, x.Position.Y),
+                            xt.Footprint.Width * x.Scale / 2, xt.Footprint.Depth * x.Scale / 2, x.Rotation)));
+                    }
                     foreach (Candidate c in plan.Where(c => c.Kind == CandidateKind.Furniture))
                     {
                         IComponentType type = PresetRouting.Resolve(c.Role);
@@ -198,6 +214,31 @@ namespace CarsonCore
                         Candidate host = plan.FirstOrDefault(rc => rc.Kind == CandidateKind.Room
                             && rc.BuiltId != Guid.Empty && rc.Path.Count >= 3
                             && RoomGeometry.Contains(rc.Path.Select(S).ToList(), S(c.Center)));
+
+                        Vec2[] rect = Geo2.Rect(new Vec2(S(c.Center).X, S(c.Center).Y),
+                            type.Footprint.Width / 2, type.Footprint.Depth / 2, c.Rotation);
+                        var hits = occupied.Where(o => Geo2.ConvexOverlap(rect, o.Rect)).ToList();
+                        var same = hits.FirstOrDefault(o =>
+                            string.Equals(o.Rec.Family, type.Family, StringComparison.OrdinalIgnoreCase));
+                        if (same.Rec != null)
+                        {
+                            // Adopt: re-home the existing piece into the room built around it.
+                            if (host != null)
+                            {
+                                same.Rec.RoomId = host.BuiltId;
+                                ComponentStore.Save(tr, db, same.Rec);
+                            }
+                            c.BuiltId = same.Rec.Id;
+                            adoptedFurniture++;
+                            continue;
+                        }
+                        if (hits.Count > 0)
+                        {
+                            c.BuildError = $"an existing {hits[0].Rec.Family} already occupies this spot — " +
+                                           "keep it, or delete_objects kind=furniture there and build again";
+                            continue;
+                        }
+
                         var rec = new ComponentRecord
                         {
                             Id = Guid.NewGuid(),
@@ -230,7 +271,11 @@ namespace CarsonCore
             WallReactor.Start();
             IngestOverlay.Clear();
 
-            return Verify(m, plan, pending, cpMsg, f);
+            string report = Verify(m, plan, pending, cpMsg, f);
+            if (adoptedFurniture > 0)
+                report += $"\n  {adoptedFurniture} furniture piece(s) already existed at their spots — " +
+                          "adopted into the new rooms, not duplicated";
+            return report;
         }
 
         private static void TraceSeedRooms(List<Candidate> rooms, Func<Point3d, Point3d> S)

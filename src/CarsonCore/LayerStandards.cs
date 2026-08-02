@@ -51,14 +51,16 @@ namespace CarsonCore
             // Locking forces edits onto the AXIS/CENTERLINE layer, the actual editable master.
             new LayerDef("EXT-WALLS", 7, Continuous, locked: true),   // white/black  – exterior walls
             new LayerDef("INT-WALLS", 8, Continuous, locked: true),   // dark gray    – interior walls
-            new LayerDef("A-DOOR",    4, Continuous),   // cyan         – doors
+            // Doors read as woodwork (field fix: cyan looked like plumbing), glazing stays blue.
+            new LayerDef("A-DOOR",    34, Continuous),  // brown        – doors
             new LayerDef("A-GLAZ",    5, Continuous),   // blue         – glazing / windows
             new LayerDef("A-SECT",    2, Continuous),   // yellow       – section markers
             new LayerDef("A-ELEV",    3, Continuous),   // green        – elevation markers
             new LayerDef("A-STAIR",   6, Continuous),   // magenta      – stairs
             new LayerDef("A-HATCH",   9, Continuous),   // light gray   – hatching / poché
             new LayerDef("A-ANNO",    7, Continuous),   // white/black  – annotation / text (field: match hand-drafted refs)
-            new LayerDef("A-DIMS",    1, Continuous),   // red          – dimensions
+            // Yellow (field fix): red dimension strings read as errors/markups next to the plan.
+            new LayerDef("A-DIMS",    2, Continuous),   // yellow       – dimensions
             new LayerDef("AXIS",      1, "CENTER"),     // red dash-dot – structural grid / axes
             new LayerDef("CENTERLINE", 8, "CENTER"),    // gray dash-dot – wall centerlines
             new LayerDef("COLS",      6, Continuous),   // magenta      – structural columns

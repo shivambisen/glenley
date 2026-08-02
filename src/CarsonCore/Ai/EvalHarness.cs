@@ -70,6 +70,8 @@ namespace CarsonCore
                 AdvisorBuildCase(r);
                 LayoutBuildCase(r);
                 FurnitureFollowCase(r);
+                DuplicateFurnitureCase(r);
+                CopyObjectsCase(r);
                 FieldFixCases(r);   // LAST: detect_rooms fills every roomless loop in the drawing
             }
             else
@@ -1879,11 +1881,13 @@ namespace CarsonCore
             Case(r, "layers: skin-tone furnishing + hidden A-AREA; CCLAYERSYNC upgrades existing drawings", () =>
             {
                 LayerDef Def(string n) => LayerStandards.Standard.First(x => x.Name == n);
-                // Furnishing reads warm/soft (field fix: white merged into the walls); doors stay
-                // cyan, glazing blue, annotation white; A-AREA is derived data — off by default.
+                // Furnishing reads warm/soft (field fix: white merged into the walls); doors are
+                // brown woodwork, dims yellow (red read as markups), glazing blue, annotation
+                // white; A-AREA is derived data — off by default.
                 bool table = Def("A-FURN").Aci == 31 && Def("A-FLOR-FIXT").Aci == 31
                              && Def("A-EQPM").Aci == 31 && Def("A-ANNO").Aci == 7
-                             && Def("A-DOOR").Aci == 4 && Def("A-GLAZ").Aci == 5
+                             && Def("A-DOOR").Aci == 34 && Def("A-GLAZ").Aci == 5
+                             && Def("A-DIMS").Aci == 2
                              && Def("A-AREA").Hidden && !Def("A-FURN").Hidden;
                 using (var db = new Database(true, true))
                 using (Transaction tr = db.TransactionManager.StartTransaction())
@@ -2264,6 +2268,162 @@ namespace CarsonCore
                 return Expect(shrunk && wardrobeIn && bedStayed && reported,
                     $"shrunk={shrunk} wardrobeIn={wardrobeIn} bedStayed={bedStayed} " +
                     $"reported={reported}: {Trunc(res)}");
+            });
+        }
+
+        /// <summary>Stage 33 — re-building over kept furniture must not DOUBLE it (x≈250000):
+        /// an existing sofa overlapping a staged sofa is ADOPTED (the candidate resolves to the
+        /// existing record); a staged table over an existing wardrobe is refused with the teach;
+        /// a clear-spot chair still builds.</summary>
+        private static void DuplicateFurnitureCase(Result r)
+        {
+            Case(r, "field: ingest_build never doubles furniture — overlap adopts, cross-family refuses", () =>
+            {
+                CarsonTypes.RegisterAll();
+                var sofaId = Guid.NewGuid();
+                Txn.Run((tr, db) =>
+                {
+                    var sofa = new ComponentRecord
+                    {
+                        Id = sofaId, Family = "sofa", TypeKey = "procedural",
+                        Position = new Point3d(251000, 1000, 0), Rotation = 0, Layer = "A-FURN",
+                    };
+                    ComponentStore.Save(tr, db, sofa);
+                    ComponentBuilder.Draw(tr, db, sofa);
+                    var ward = new ComponentRecord
+                    {
+                        Id = Guid.NewGuid(), Family = "wardrobe", TypeKey = "procedural",
+                        Position = new Point3d(253800, 1000, 0), Rotation = 0, Layer = "A-FURN",
+                    };
+                    ComponentStore.Save(tr, db, ward);
+                    ComponentBuilder.Draw(tr, db, ward);
+                });
+
+                var m = new CandidateModel { Cal = new Calibration(), SourceDesc = "eval duplicate guard" };
+                Candidate cSofa = m.Add(CandidateKind.Furniture);
+                cSofa.Role = "sofa"; cSofa.Center = new Point3d(251050, 1020, 0);
+                cSofa.Confidence = 1.0; cSofa.Status = CandidateStatus.Accepted;
+                Candidate cTable = m.Add(CandidateKind.Furniture);
+                cTable.Role = "dining-table"; cTable.Center = new Point3d(253800, 1000, 0);
+                cTable.Confidence = 1.0; cTable.Status = CandidateStatus.Accepted;
+                Candidate cChair = m.Add(CandidateKind.Furniture);
+                cChair.Role = "chair"; cChair.Center = new Point3d(255000, 1000, 0);
+                cChair.Confidence = 1.0; cChair.Status = CandidateStatus.Accepted;
+                IngestSession.Current = m;
+                string res = ToolRegistry.Execute("ingest_build", new JsonObject { ["confirm"] = true });
+                IngestSession.Current = null;
+
+                bool adopted = cSofa.BuiltId == sofaId && res.Contains("adopted");
+                bool refused = cTable.BuiltId == Guid.Empty && cTable.BuildError.Contains("occupies");
+                bool chairBuilt = cChair.BuiltId != Guid.Empty && cChair.BuiltId != sofaId;
+                int sofas = Txn.Run((tr, db) => ComponentStore.LoadAll(tr, db)
+                    .Count(c => c.Family == "sofa" && c.Position.X > 250000 && c.Position.X < 252500));
+                return Expect(adopted && refused && chairBuilt && sofas == 1,
+                    $"adopted={adopted} refused={refused} chair={chairBuilt} sofasInZone={sofas}: {Trunc(res)}");
+            });
+        }
+
+        /// <summary>Stage 33 — copy_objects (x≈256000→266000): a built strip (walls + door +
+        /// room + sofa) copies to a new spot through the record stores — new healed walls,
+        /// hosted opening, tagged room, room-linked furniture — the source stays, and copying
+        /// onto itself is refused with the fix.</summary>
+        private static void CopyObjectsCase(Result r)
+        {
+            Case(r, "field: copy_objects reconstructs the windowed plan at the destination (source kept)", () =>
+            {
+                CarsonTypes.RegisterAll();
+                var roomId = Guid.NewGuid();
+                WallReactor.Suspend();
+                try
+                {
+                    Txn.Run((tr, db) =>
+                    {
+                        WallBuilder.CreateAxis(tr, db, new List<Point3d>
+                        {
+                            new Point3d(256000, 0, 0), new Point3d(260000, 0, 0),
+                            new Point3d(260000, 3000, 0), new Point3d(256000, 3000, 0),
+                            new Point3d(256000, 0, 0),
+                        }, 200, "EXT-WALLS", false);
+                        WallHealer.HealAll(tr, db);
+                        if (OpeningStore.FindHostWall(tr, db, new Point3d(258000, 0, 0),
+                                out Guid host, out double pos, out _, out _))
+                        {
+                            OpeningStore.Save(tr, db, new OpeningRecord
+                            {
+                                Id = Guid.NewGuid(), Family = "door",
+                                TypeKey = TypeCatalog.Default("door")?.Key ?? "",
+                                HostId = host, PosDist = pos, Width = 900, Hand = 0,
+                            });
+                            WallHealer.HealAll(tr, db);
+                        }
+                        var room = new RoomRecord
+                        {
+                            Id = roomId, Name = "Copy Room", Type = "study",
+                            Seed = new Point3d(258000, 1500, 0),
+                            TagLoc = new Point3d(258000, 1500, 0), HasTag = true,
+                        };
+                        room.Boundary.AddRange(new[]
+                        {
+                            new Point3d(256100, 100, 0), new Point3d(259900, 100, 0),
+                            new Point3d(259900, 2900, 0), new Point3d(256100, 2900, 0),
+                        });
+                        room.Doors = RoomBuilder.FindBoundaryDoors(tr, db, room.Boundary);
+                        RoomStore.Save(tr, db, room);
+                        RoomBuilder.Draw(tr, db, room);
+                        var sofa = new ComponentRecord
+                        {
+                            Id = Guid.NewGuid(), Family = "sofa", TypeKey = "procedural",
+                            Position = new Point3d(258000, 2400, 0), Rotation = Math.PI,
+                            Layer = "A-FURN", RoomId = roomId,
+                        };
+                        ComponentStore.Save(tr, db, sofa);
+                        ComponentBuilder.Draw(tr, db, sofa);
+                    });
+                }
+                finally
+                {
+                    WallReactor.Resume();
+                }
+
+                string refuse = ToolRegistry.Execute("copy_objects", new JsonObject
+                {
+                    ["corners"] = new JsonArray { new JsonArray { 255800, -200 }, new JsonArray { 260200, 3200 } },
+                });
+                bool refused = refuse.StartsWith("error") && refuse.Contains("itself");
+
+                string res = ToolRegistry.Execute("copy_objects", new JsonObject
+                {
+                    ["corners"] = new JsonArray { new JsonArray { 255800, -200 }, new JsonArray { 260200, 3200 } },
+                    ["dest_x"] = 262000, ["dest_y"] = -200,
+                });
+                if (res.StartsWith("error"))
+                    return "copy failed: " + Trunc(res);
+
+                bool wallsCopied = Txn.Run((tr, db) => WallBuilder.EnumerateMasters(tr, db)
+                    .Any(w => w.Centerline.Count >= 2 && w.Centerline.All(p => p.X > 261500 && p.X < 267000)));
+                RoomRecord? copyRoom = Txn.Run((tr, db) => RoomStore.LoadAll(tr, db)
+                    .FirstOrDefault(x => x.Name == "Copy Room" && x.Seed.X > 261000));
+                bool furnCopied = Txn.Run((tr, db) => ComponentStore.LoadAll(tr, db)
+                    .Any(c => c.Family == "sofa" && c.Position.X > 263000 && c.Position.X < 266000));
+                bool openingCopied = Txn.Run((tr, db) =>
+                {
+                    foreach (OpeningRecord o in OpeningStore.LoadAll(tr, db))
+                    {
+                        WallMaster h = WallBuilder.GetMaster(tr, db, o.HostId);
+                        if (h != null && WallBuilder.PointAtDist(h.Centerline, o.PosDist, out Point3d c, out _)
+                            && c.X > 263000 && c.X < 266000 && Math.Abs(c.Y) < 500)
+                            return true;
+                    }
+                    return false;
+                });
+                bool srcKept = Txn.Run((tr, db) => RoomStore.LoadAll(tr, db)
+                    .Any(x => x.Name == "Copy Room" && x.Seed.X < 261000));
+                bool furnRoomLink = copyRoom != null && Txn.Run((tr, db) => ComponentStore.LoadAll(tr, db)
+                    .Any(c => c.RoomId == copyRoom.Id));
+                return Expect(refused && wallsCopied && copyRoom != null && furnCopied && openingCopied
+                              && srcKept && furnRoomLink && res.Contains("source untouched"),
+                    $"refused={refused} walls={wallsCopied} room={copyRoom != null} furn={furnCopied} " +
+                    $"opening={openingCopied} srcKept={srcKept} link={furnRoomLink}: {Trunc(res)}");
             });
         }
 

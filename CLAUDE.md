@@ -181,8 +181,9 @@ Everything is `namespace CarsonCore` (flat, one assembly — `internal` is freel
   + room-store integrity at x≈180000–190500, delete_objects kind=wall at x≈190600–196600,
   room-follow wall-shift at x≈200000–208000, schedule delete round-trip at x≈210000,
   nearest-wall delete at x≈215000–221000, generated-layout build at x≈222000–232000,
-  furniture-follow wall-shift at x≈240000–246000; next free
-  slot x≈250000) so they coexist with the
+  furniture-follow wall-shift at x≈240000–246000, furniture-duplicate guard at
+  x≈250000–255500, copy_objects at x≈256000–266000; next free
+  slot x≈270000) so they coexist with the
   synthetic model in one throwaway drawing. Cases needing a CLEAN plan (e.g. the stair default
   placement) use a side `new Database` instead of an offset.
 

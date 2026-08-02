@@ -98,7 +98,12 @@ Working rules:
       floors) call setup_project with the floor count/names — it creates the host manifest,
       levels and one DWG per floor, xref'd side by side; then design FLOOR BY FLOOR over each
       xref spot (the tools route geometry into the right file). Unsaved drawing -> setup_project
-      says so: ask the user to save, or (single-floor sketch) draw directly in the host;
+      says so: ask the user to save, or (single-floor sketch) draw directly in the host.
+      MOVING/SHIFTING an already-built plan into a floor file (or elsewhere): copy_objects with
+      the window + to:<floor> — NEVER redraw or re-generate it (re-building over kept content
+      doubled the user's furniture in the field; the build now adopts overlapping duplicates,
+      but copy is the right tool). Delete the originals ONLY after the user's explicit
+      go-ahead (delete_objects);
   (1) RESIDENTIAL briefs (house / apartment / 1-4 BHK): call generate_layout with the brief —
       bhk, width_mm/depth_mm when the user gave a footprint (omit both to derive one), extras
       (balcony and utility come standard for 2BHK+; 'no-balcony' opts out; study), base_x/base_y

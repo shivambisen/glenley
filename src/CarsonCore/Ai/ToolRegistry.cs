@@ -452,6 +452,24 @@ namespace CarsonCore
                             "white, gray, orange, or an ACI number 1-255; default ByLayer.")),
                     "x", "y"),
 
+                Def("copy_objects",
+                    "COPY part of the plan — the CC walls whose whole centerline sits inside the window, " +
+                    "their doors/windows, rooms (records + tags) and furniture — to another floor FILE or " +
+                    "another spot, WITHOUT redrawing. 'Move/shift the plan to the ground floor' = " +
+                    "copy_objects with to:<floor>, then (only after the user's explicit go-ahead) " +
+                    "delete_objects on the originals — NEVER re-generate a layout over a drawing that " +
+                    "still holds content. Everything is reconstructed through the standard engines " +
+                    "(healed walls, hosted openings, tagged rooms); this tool never deletes the source. " +
+                    "Columns/stairs are counted in the reply, not copied — re-place them at the destination.",
+                    PropsWithPoints("corners",
+                        "The window's two OPPOSITE corners [[x0,y0],[x1,y1]] around the part to copy, host coords.",
+                        ("to", "string", "Target floor (its name, file fragment, or 'L<n>'); omit or 'host' " +
+                            "= copy within this drawing."),
+                        ("dest_x", "number", "Host X where the window's MIN corner should land. Omit together " +
+                            "with dest_y when copying to a floor file to keep the same display spot."),
+                        ("dest_y", "number", "Host Y where the window's MIN corner should land.")),
+                    "corners"),
+
                 Def("place_component",
                     "Place one furniture/fixture component by role (e.g. bed-double, sofa, wc, basin, shower, car) " +
                     "at a point. Resolves learned preset blocks first, procedural geometry as fallback.",
@@ -753,6 +771,7 @@ namespace CarsonCore
                 case "ingest_stage": return IngestStage(a);
                 case "ingest_build": return IngestBuild(a);
                 case "generate_layout": return GenerateLayout(a);
+                case "copy_objects": return CopyObjects(a);
                 case "critique_plan": return CritiqueRunner.Run(Str(a, "floor"));
                 default:
                     return $"error: '{name}' is not a registered Glenley tool — only the deterministic CC command " +
@@ -3025,6 +3044,121 @@ namespace CarsonCore
             {
                 return ex.Message;
             }
+        }
+
+        /// <summary>copy_objects — Stage 33. The field failure: asked to "shift the plan to the
+        /// ground floor", the assistant re-generated the layout over the drawing and the user's
+        /// kept furniture doubled. Copy = faithful reconstruction of the windowed CC model via
+        /// <see cref="PlanCopy"/> (source and target each resolved through the Stage-13 floor
+        /// routing); the source is never deleted here — that stays a user-confirmed
+        /// delete_objects call.</summary>
+        private static string CopyObjects(JsonObject a)
+        {
+            List<Point3d> corners = Pts(a, "corners");
+            if (corners.Count < 2)
+                return "error: pass corners:[[x0,y0],[x1,y1]] — two opposite corners (host coords) of " +
+                       "the window around the part to copy";
+            var min = new Point3d(corners.Min(p => p.X), corners.Min(p => p.Y), 0);
+            var max = new Point3d(corners.Max(p => p.X), corners.Max(p => p.Y), 0);
+            if (max.X - min.X < 100 || max.Y - min.Y < 100)
+                return "error: the corners window is degenerate — give the two OPPOSITE corners of the " +
+                       "area to copy";
+
+            string to = Str(a, "to").Trim();
+            bool toHost = to.Length == 0 || to.Equals("host", StringComparison.OrdinalIgnoreCase);
+            double destX = Num(a, "dest_x", double.NaN), destY = Num(a, "dest_y", double.NaN);
+            bool hasDest = !double.IsNaN(destX) && !double.IsNaN(destY);
+
+            // SOURCE: the window may sit over a floor xref — route into that file (Stage 13).
+            ProjectEdit.FloorHit? srcHit = null;
+            Txn.Run((tr, db) => srcHit = ProjectEdit.HitTest(tr, db,
+                new Point3d((min.X + max.X) / 2, (min.Y + max.Y) / 2, 0)));
+            Vector3d srcOff = srcHit?.Offset ?? new Vector3d(0, 0, 0);
+
+            // TARGET: ''/'host' = this drawing; anything else = a manifest floor by name/file/level.
+            string? targetAbs = null;
+            string targetLabel = "this drawing";
+            var targetOff = new Vector3d(0, 0, 0);
+            if (!toHost)
+            {
+                string? err = null;
+                Txn.Run((tr, db) =>
+                {
+                    ProjectManifest? man = null;
+                    try { man = ProjectModel.Load(tr, db); } catch { }
+                    FloorEntry? fl = man?.Floors.FirstOrDefault(x =>
+                        (x.Name ?? "").IndexOf(to, StringComparison.OrdinalIgnoreCase) >= 0
+                        || (x.File ?? "").IndexOf(to, StringComparison.OrdinalIgnoreCase) >= 0
+                        || ("L" + x.Level).Equals(to, StringComparison.OrdinalIgnoreCase));
+                    if (fl == null)
+                    {
+                        err = $"error: no project floor matches '{to}'" +
+                              (man != null && man.Floors.Count > 0
+                                  ? " — floors: " + string.Join(", ", man.Floors.Select(x => $"{x.Name} ({x.File})"))
+                                  : " — this drawing has no project manifest (setup_project first), or " +
+                                    "omit 'to' to copy within this drawing");
+                        return;
+                    }
+                    string? abs = ProjectModel.Resolve(db, fl.File);
+                    if (abs == null)
+                    {
+                        err = $"error: floor file '{fl.File}' cannot be resolved on disk — CCSYNC the project";
+                        return;
+                    }
+                    targetAbs = abs;
+                    targetLabel = $"{fl.Name} ({fl.File})";
+                    targetOff = new Vector3d(fl.Insert.X, fl.Insert.Y, 0);
+                });
+                if (err != null)
+                    return err;
+            }
+
+            // Host display coords in, FILE coords on each side: shift by the xref insertions.
+            Point3d destHost = hasDest ? new Point3d(destX, destY, 0) : min;
+            var delta = new Vector3d(
+                destHost.X - targetOff.X - (min.X - srcOff.X),
+                destHost.Y - targetOff.Y - (min.Y - srcOff.Y), 0);
+            bool sameDb = string.Equals(srcHit?.AbsPath ?? "", targetAbs ?? "",
+                StringComparison.OrdinalIgnoreCase);
+            if (sameDb && delta.Length < 1.0)
+                return "error: that would copy the part onto itself — pass dest_x/dest_y (where the " +
+                       "copied window's min corner should land) or a different 'to' floor";
+
+            PlanCopy.Snippet? snip = null;
+            Point3d smin = min - srcOff, smax = max - srcOff;
+            if (srcHit != null)
+                ProjectEdit.ReadFloor(srcHit.AbsPath, (t, d) => snip = PlanCopy.Gather(t, d, smin, smax));
+            else
+                Txn.Run((tr, db) => snip = PlanCopy.Gather(tr, db, smin, smax));
+            if (snip == null || snip.IsEmpty)
+                return "error: nothing to copy in that window — it holds no CC walls/rooms/furniture " +
+                       "(raw non-Glenley entities are not copied; adopt them first, or rebuild with the " +
+                       "drawing tools)";
+            PlanCopy.Snippet snippet = snip;
+
+            string built = "";
+            WallReactor.Suspend();
+            try
+            {
+                if (targetAbs != null)
+                {
+                    bool ok = ProjectEdit.EditFloor(targetAbs, (t, d) => built = PlanCopy.Build(t, d, snippet, delta));
+                    if (!ok)
+                        return $"error: writing into {targetLabel} failed (file locked by an in-place " +
+                               "edit?) — try again";
+                }
+                else
+                {
+                    Txn.Run((tr, db) => built = PlanCopy.Build(tr, db, snippet, delta));
+                }
+            }
+            finally
+            {
+                WallReactor.Resume();
+            }
+            WallReactor.Start();
+            return $"copied into {targetLabel}: {built}\nsource untouched — if the user wants it MOVED, " +
+                   "get their explicit go-ahead and then remove the originals with delete_objects";
         }
 
         private static string IngestBuild(JsonObject a)

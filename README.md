@@ -421,7 +421,8 @@ direct, unambiguous command — is now **executed** through CC command tools, th
 - **Tool Registry** (`Ai/ToolRegistry.cs`): the CC commands exposed as typed LLM tools —
   `draw_wall`, `create_column_layout`, `draw_grid`, `draw_section`, `draw_elevation`, `add_door`/
   `add_window`/`swap_opening`/`delete_opening`, `create_room`, `tag_room_areas`, `furnish_room`,
-  `draw_stair`, `draw_beam`/`draw_slab`, `hatch_area`, `place_component`, `add_dimension`/`add_tag`,
+  `draw_stair`, `draw_beam`/`draw_slab`, `hatch_area`, `place_component`, `copy_objects`,
+  `add_dimension`/`add_tag`,
   `update_views`, plus read-only `read_drawing` and `resolve_target`. Every tool **wraps the same
   deterministic engine its interactive command runs** (no new geometry logic), takes host-mm
   coordinates, and **routes edits into floor files** through the xref hit-test exactly like the
@@ -969,6 +970,41 @@ above its floor, zero circulation violations, the anti-grid size spread, the bac
 column, per-room windows, opening-hosting safety, determinism, fail-closed briefs — and that the
 critic PASSes the solver's own output while FAILing a naive equal grid by name (grid, daylight,
 plumbing, zoning).
+
+## Field fixes round 4 — no duplicate furniture, plan copy, door/dim colors (Stage 33)
+
+Two field reports, three engine changes:
+
+- **Re-building never doubles furniture.** The field failure: the user had a built plan, asked
+  to shift it to the ground floor, deleted the walls but kept the furniture — and the rebuilt
+  plan placed a second copy of everything (two WCs per toilet, two sofa sets). `ingest_build`'s
+  furniture step now checks every candidate's footprint against the drawing's EXISTING
+  components: an overlapping piece of the same family is **adopted** (the candidate resolves to
+  the existing record, which is re-homed into the new room — idempotent, and the report says
+  "adopted, not duplicated"); an overlapping piece of a different family **refuses** with the
+  fix ("an existing wardrobe already occupies this spot — keep it, or delete_objects…"). The
+  user's furniture is never deleted, and nothing is ever drawn on top of it.
+- **`copy_objects` — the plan moves between files without redrawing.** The agent redrew
+  because it had no copy capability. The new tool snapshots the CC model inside a window
+  (walls with whole centerlines, their doors/windows, rooms, furniture) and reconstructs it
+  through the standard engines — healed walls, re-hosted openings, tagged rooms, room-linked
+  furniture — in another **floor file** (`to:` a manifest floor by name/file/level; source and
+  target each resolve through the Stage-13 xref routing) or at another spot (`dest_x/dest_y`).
+  Copying onto itself is refused; columns/stairs are counted in the reply (parametric — not
+  copied); the **source is never deleted** — a move ends with a user-confirmed
+  `delete_objects`. The palette rule names this flow for every "shift/move the plan" intent.
+- **Door + dimension colors.** A-DOOR goes brown (ACI 34 — woodwork, not cyan plumbing) and
+  A-DIMS yellow (ACI 2 — red dimension strings read as markups). Room labels are untouched.
+  `CCLAYERSYNC` upgrades existing drawings.
+
+Test: build a plan, delete the walls but keep furniture, re-generate + build the same brief:
+every kept piece is adopted (report says "already existed — adopted, not duplicated"), no
+doubles. Ask the palette to *"move the plan into the ground floor"*: `copy_objects` reproduces
+it in the floor file (source intact) and the reply reminds about the confirmed delete.
+`CCLAYERSYNC` turns doors brown and dimensions yellow. Headless: the eval's Stage-33 cases
+assert the adopt/refuse/build triage against pre-placed components, the copy round-trip (walls/
+opening/room/furniture re-created at the destination, source kept, onto-itself refused), and
+the palette table.
 
 ## Field fixes round 3 — orientation, presets, drafting polish (Stage 32)
 
