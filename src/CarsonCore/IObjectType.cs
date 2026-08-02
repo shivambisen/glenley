@@ -123,5 +123,14 @@ namespace CarsonCore
                 ? list[0]
                 : null;
         }
+
+        /// <summary>Remove one registration. The catalog is process-global, so anything that
+        /// registers a throwaway type (the eval's fake presets) must be able to take it back out
+        /// — otherwise it leaks into every later drawing of the session. No-op when absent.</summary>
+        public static void Unregister(string family, string key)
+        {
+            if (ByFamily.TryGetValue(family, out List<IObjectType> list))
+                list.RemoveAll(t => string.Equals(t.Key, key, StringComparison.OrdinalIgnoreCase));
+        }
     }
 }

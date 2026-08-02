@@ -35,6 +35,11 @@ namespace CarsonCore
         public double Clearance;       // required gap around it, mm (0 = engine default)
         public bool FaceInto;          // orient toward the room centre
         public bool TileHatch;         // counter/floor tile hatch under/around it
+        // Stage 32: an item that only joins when a LEARNED PRESET is routed to its role (there
+        // is no procedural fallback for it), replacing the itemized roles it Covers — e.g. a
+        // library's full kitchen-counter block stands in for base run + sink + hob + overheads.
+        public bool PresetOnly;
+        public string[] Covers = Array.Empty<string>();
 
         public override string ToString()
         {
@@ -43,6 +48,7 @@ namespace CarsonCore
             if (Clearance > 0) mods.Add($"clear {Clearance:0}");
             if (FaceInto) mods.Add("face-in");
             if (TileHatch) mods.Add("tile");
+            if (PresetOnly) mods.Add("preset-only");
             string m = mods.Count > 0 ? "  (" + string.Join(", ", mods) + ")" : "";
             return $"P{Priority}  {Role,-16} {Rule}{m}";
         }
@@ -98,12 +104,21 @@ namespace CarsonCore
                 },
             });
 
-            // Kitchen: counter run (base + overhead) + sink + hob + fridge + floor tile.
+            // Kitchen: counter run (base + overhead) + sink + hob + fridge + floor tile. When
+            // the user's library carries a whole counter-run block (routed to kitchen-counter),
+            // that ONE beautiful preset stands in for the itemized run/sink/hob/overheads — the
+            // fridge stays separate either way. See EffectiveItems.
             Add(new FurnishingTemplate
             {
                 RoomType = "kitchen", FloorTileHatch = true,
                 Items =
                 {
+                    new TemplateItem
+                    {
+                        Role = "kitchen-counter", Rule = PlacementRule.AgainstWall, Priority = 1,
+                        PresetOnly = true,
+                        Covers = new[] { "kitchen-base", "sink", "hob", "kitchen-overhead" },
+                    },
                     It("kitchen-base", PlacementRule.CounterRun, 1, count: 0, tile: true),
                     It("sink", PlacementRule.AgainstWall, 2),
                     It("hob", PlacementRule.AgainstWall, 3, clr: 300),
@@ -131,7 +146,9 @@ namespace CarsonCore
                 RoomType = "master-bed",
                 Items =
                 {
-                    It("bed-king", PlacementRule.Centered, 1, face: true, clr: 700),
+                    // 600 like the double bed: 700 of all-round inflation starves the pose search
+                    // in a program-minimum master (3.5 m) once the door swings are keep-outs.
+                    It("bed-king", PlacementRule.Centered, 1, face: true, clr: 600),
                     It("wardrobe", PlacementRule.AgainstWall, 2),
                     It("bedside-table", PlacementRule.AgainstWall, 3, count: 2),
                     It("tv", PlacementRule.WallMounted, 4, face: true),
@@ -229,13 +246,36 @@ namespace CarsonCore
             return d;
         }
 
-        /// <summary>Every (roomType, role) whose role does NOT resolve to a catalog component.</summary>
+        /// <summary>The template's items with preset-only entries resolved against the CURRENT
+        /// catalog: a preset-only item joins only when a learned preset is actually routed to
+        /// its role (never a procedural fallback — it has none), and then removes the itemized
+        /// roles it covers. Every furnish path expands through this, so an imported library
+        /// upgrades the recipe without touching the authored data.</summary>
+        public static List<TemplateItem> EffectiveItems(FurnishingTemplate t)
+        {
+            var items = new List<TemplateItem>(t.Items);
+            foreach (TemplateItem po in t.Items)
+            {
+                if (!po.PresetOnly)
+                    continue;
+                IComponentType res = PresetRouting.Resolve(po.Role);
+                if (res != null && res.IsPreset)
+                    items.RemoveAll(x => x != po && po.Covers.Contains(x.Role, StringComparer.OrdinalIgnoreCase));
+                else
+                    items.Remove(po);
+            }
+            return items;
+        }
+
+        /// <summary>Every (roomType, role) whose role does NOT resolve to a catalog component.
+        /// Preset-only items are exempt — they are DESIGNED to be absent until a library import
+        /// routes a preset to their role.</summary>
         public static List<(string RoomType, string Role)> Validate()
         {
             var bad = new List<(string, string)>();
             foreach (FurnishingTemplate t in ByRoomType.Values)
                 foreach (TemplateItem it in t.Items)
-                    if (PresetRouting.Resolve(it.Role) == null)
+                    if (!it.PresetOnly && PresetRouting.Resolve(it.Role) == null)
                         bad.Add((t.RoomType, it.Role));
             return bad;
         }

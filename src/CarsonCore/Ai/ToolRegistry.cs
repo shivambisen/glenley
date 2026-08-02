@@ -36,9 +36,18 @@ namespace CarsonCore
             "read_drawing", "resolve_target", "analyze_circulation", "check_adjacency",
             "check_clearances", "score_placement", "propose_placements", "update_views",
             "read_lsp_script", "read_lsp_region",
+            // Pure UI — nothing in the drawing. Classified mutating, ask_user was (a) BLOCKED by
+            // the executor's clarify gate with an error telling the model to "ask the user to
+            // choose" (the exact thing it was doing), (b) checkpointed for no reason, and (c)
+            // flagged by the self-test as "drawing unchanged — handed back for diagnosis" on
+            // every legitimate question (recurring field noise).
+            "ask_user",
             // Session-only: they edit the STAGED candidate model + its ghost overlay, never the
             // drawing database — only ingest_build materializes anything.
             "ingest_review", "ingest_stage",
+            // Stage 29: generate_layout only STAGES its solved plan (same session/overlay as
+            // ingest_stage); critique_plan is pure analysis over the floor reader.
+            "generate_layout", "critique_plan",
         };
 
         internal static bool IsMutating(string name) => !NonMutating.Contains(name);
@@ -225,8 +234,9 @@ namespace CarsonCore
                             "fixture), column, beam, slab, plinth, parapet, section (alias: view, elevation — one " +
                             "entity of a stored view takes the WHOLE view + its record; use for a view misplaced " +
                             "into a floor file), editorial, hatch (a hatch fill near the point), room (the room " +
-                            "definition + label + floor tile; walls and furniture stay), wall (its centerline " +
-                            "master — the derived double-line faces and any hosted doors/windows go with it; " +
+                            "definition + label + floor tile; walls and furniture stay), wall (the single wall " +
+                            "NEAREST each point — its centerline master; the derived double-line faces and any " +
+                            "hosted doors/windows go with it, and the result names every deleted wall; " +
                             "MUST be named explicitly, never implied by 'any'), schedule (alias: table — the whole " +
                             "CCSCHED table stack; deletion also stops its auto-refresh so it stays gone), plain " +
                             "(alias: sketch, line — hand-drawn untagged geometry; NEVER fake-delete by collapsing " +
@@ -585,6 +595,8 @@ namespace CarsonCore
                         ("name", "string", "Room name."),
                         ("room_type", "string", "Room type key (bedroom, kitchen …)."),
                         ("family", "string", "Opening family: door (default) or window."),
+                        ("type_key", "string", "Opening type key (e.g. 'opening' for a cased " +
+                                               "no-leaf gap, 'double-swing'); default: the family default."),
                         ("x", "number", "Opening centre X (host mm)."),
                         ("y", "number", "Opening centre Y (host mm).")),
                     "kind"),
@@ -621,6 +633,47 @@ namespace CarsonCore
                           ("mm_per_px", "number", "Millimetres per image pixel — pass ONLY when the plan has no " +
                                                   "printed dimensions but the user gave a known distance. Omit " +
                                                   "when the drawing is dimensioned; the printed dimensions win."))),
+
+                Def("generate_layout",
+                    "DESIGN a residential floor plan from a minimal brief with the deterministic layout " +
+                    "engine (Stages 29-30) — USE THIS instead of drawing walls yourself whenever the user " +
+                    "asks for a house/apartment/BHK design. It synthesizes the room program, solves a zoned " +
+                    "layout (living+balcony fronting, dining hub distributing through a COMPACT corridor " +
+                    "stub — never a space-wasting band — master + bedrooms at full depth, toilets stacked " +
+                    "back-to-back, corner-hinged doors, windows), FURNISHES every room (beds, wardrobes, " +
+                    "sofa, dining set, kitchen counter run, WC fixtures, a foyer shoe-rack/showcase at the " +
+                    "entrance) and STAGES it all as ghost candidates — NOTHING is built. Then: show the user " +
+                    "the listing, adjust via ingest_review/ingest_stage (reject unwanted furniture pieces), " +
+                    "and only after their explicit go-ahead call ingest_build confirm=true (rooms are staged " +
+                    "too — detect_rooms is NOT needed). After building, run critique_plan. Residential 1-4 " +
+                    "BHK only; anything else gets a teaching error routing to the manual draw_wall flow.",
+                    Props(("bhk", "number", "Bedroom count including the master, 1..4 ('3BHK' = 3)."),
+                          ("width_mm", "number", "Overall envelope width, mm. Omit BOTH width and depth to " +
+                                                 "derive a fitting footprint from the program."),
+                          ("depth_mm", "number", "Overall envelope depth, mm (the fronting edge is a width " +
+                                                 "edge)."),
+                          ("toilets", "number", "Total toilets (default 1BHK:1, 2/3BHK:2, 4BHK:3 — common + " +
+                                                "en-suites)."),
+                          ("extras", "string", "Comma list: balcony, no-balcony, study, utility. Balcony " +
+                                               "and utility come standard for 2BHK+ ('no-balcony' opts out)."),
+                          ("entrance", "string", "Envelope edge the plan FRONTS (balcony/living face): S " +
+                                                 "(default) | N | E | W. With a balcony the entrance door " +
+                                                 "lands on the adjacent side wall by the foyer."),
+                          ("base_x", "number", "Layout origin X (host mm); default 0."),
+                          ("base_y", "number", "Layout origin Y (host mm); default 0."),
+                          ("replace", "boolean", "true = discard an open staging session's unbuilt " +
+                                                 "candidates and stage this layout instead.")),
+                    "bhk"),
+
+                Def("critique_plan",
+                    "SCORE the design quality of the plan as built (Stage 29): grid-itis (rooms of different " +
+                    "programs at near-identical sizes), stretched proportions, habitable rooms without " +
+                    "daylight, scattered plumbing, bedrooms opening straight off the living, plus the full " +
+                    "circulation/adjacency/clearance roll-up — every finding carries the measured value and " +
+                    "the fixing call. ANALYSIS ONLY (fail points ghost-highlighted). Run it after building " +
+                    "or editing a design and FIX every FAIL finding before presenting the result.",
+                    Props(("floor", "string", "Floor to critique (name/index/file as read_drawing takes); " +
+                                              "omit to critique every floor (or the host plan)."))),
             };
         }
 
@@ -699,6 +752,8 @@ namespace CarsonCore
                 case "ingest_review": return IngestReview(a);
                 case "ingest_stage": return IngestStage(a);
                 case "ingest_build": return IngestBuild(a);
+                case "generate_layout": return GenerateLayout(a);
+                case "critique_plan": return CritiqueRunner.Run(Str(a, "floor"));
                 default:
                     return $"error: '{name}' is not a registered Glenley tool — only the deterministic CC command " +
                            "tools may be called (no free drawing, no raw entities).";
@@ -797,19 +852,22 @@ namespace CarsonCore
                 Point3d filePick = pick - hit.Offset;
                 List<Point3d> filePts = newPts.Select(p => p - hit.Offset).ToList();
                 string? error = null;
+                var reflow = new List<string>();
                 bool ok = ProjectEdit.EditFloor(hit.AbsPath, (t, d) =>
                 {
                     error = SetWallCenterline(t, d, filePick, filePts, newWidth);
                     if (error == null)
                     {
                         WallHealer.HealAll(t, d);
-                        RoomBuilder.RefreshDb(t, d);   // the floor's rooms follow the shifted wall
+                        // The floor's rooms — and their furniture — follow the shifted wall.
+                        reflow = RoomBuilder.RefreshDb(t, d);
                     }
                 });
                 if (!ok)
                     return $"error: wall edit in {hit.File} failed";
                 return error ?? $"wall centerline updated in {hit.File} ({newPts.Count} points); " +
-                                 "the xref reloads automatically";
+                                 "the xref reloads automatically" +
+                                 (reflow.Count > 0 ? "\n" + string.Join("\n", reflow) : "");
             }
 
             string? hostError = null;
@@ -818,10 +876,18 @@ namespace CarsonCore
             finally { WallReactor.Resume(); }
             if (hostError != null)
                 return hostError;
-            WallHealer.Heal();
+            var notes = new List<string>();
+            WallReactor.Suspend();
+            try
+            {
+                Txn.Run((tr, db) => WallHealer.HealAll(tr, db));
+                Txn.Run((tr, db) => notes = RoomBuilder.RefreshDb(tr, db));
+            }
+            finally { WallReactor.Resume(); }
             WallReactor.Start();
             return $"wall centerline updated: {newPts.Count} points" +
-                   (newWidth > 1.0 ? $", width {newWidth:0.#}" : "");
+                   (newWidth > 1.0 ? $", width {newWidth:0.#}" : "") +
+                   (notes.Count > 0 ? "\n" + string.Join("\n", notes) : "");
         }
 
         /// <summary>Find the wall nearest <paramref name="pick"/> and replace its centerline
@@ -1111,40 +1177,62 @@ namespace CarsonCore
             finally { LayerStandards.SetLocked(tr, db, RoomBuilder.BoundaryLayer, true); }
         }
 
-        /// <summary>Erase the wall(s) whose CENTERLINE runs within tolerance of any point (distance
-        /// to the axis, not bbox-centre — a long wall's bbox centre is rarely near the click). The
-        /// AXIS master lives on CENTERLINE, which is never locked, so no lock juggling is needed;
-        /// EXT/INT-WALLS unlock only around the caller's own WallHealer.Heal/HealAll regen. Openings
-        /// hosted on a deleted wall silently orphan on the next heal (WallHealer just skips them),
-        /// so their STORE RECORDS are removed here too — otherwise they linger invisibly forever.</summary>
+        /// <summary>Erase the wall NEAREST each point (centerline distance, not bbox-centre — a
+        /// long wall's bbox centre is rarely near the click). NEAREST-ONLY is the contract:
+        /// "delete the wall at this point" used to erase EVERY wall within tolerance, and aimed
+        /// at a 1 m scrap near the origin it also took the whole exterior loop (its centerline
+        /// ran 100 mm from the pick, well inside the 1000 mm default) plus every hosted door and
+        /// window — the field session then had to rebuild the shell by hand. Each deleted wall is
+        /// named in the result (role, length, span) so an unexpected victim is visible instantly.
+        /// The AXIS master lives on CENTERLINE, which is never locked, so no lock juggling is
+        /// needed; EXT/INT-WALLS unlock only around the caller's own WallHealer.Heal/HealAll
+        /// regen. Openings hosted on a deleted wall silently orphan on the next heal (WallHealer
+        /// just skips them), so their STORE RECORDS are removed here too — otherwise they linger
+        /// invisibly forever.</summary>
         private static int EraseWallsNear(Transaction tr, Database db, List<Point3d> pts, double tol,
             List<string> what)
         {
             var bt0 = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
             var ms0 = (BlockTableRecord)tr.GetObject(bt0[BlockTableRecord.ModelSpace], OpenMode.ForRead);
-            var toErase = new List<ObjectId>();
-            var wallIds = new HashSet<Guid>();
+            var axes = new List<(ObjectId Oid, Guid Id, string Role, double Width, List<Point3d> Cl)>();
             foreach (ObjectId oid in ms0)
             {
                 if (!(tr.GetObject(oid, OpenMode.ForRead) is Entity ent) || ent.IsErased
                     || WallXData.Marker(ent) != WallXData.AxisMarker)
                     continue;
-                if (!WallXData.ReadAxis(ent, out Guid id, out _, out double width, out _))
+                if (!WallXData.ReadAxis(ent, out Guid id, out string role, out double width, out _))
                     continue;
                 List<Point3d> cl = WallXData.ReadCenterline(ent);
                 if (cl.Count < 2)
                     continue;
-                bool hit = false;
-                foreach (Point3d p in pts)
+                axes.Add((oid, id, role, width, cl));
+            }
+
+            var toErase = new List<ObjectId>();
+            var wallIds = new HashSet<Guid>();
+            foreach (Point3d p in pts)
+            {
+                int best = -1;
+                double bestPerp = double.MaxValue;
+                for (int i = 0; i < axes.Count; i++)
                 {
-                    WallBuilder.ClosestAlong(cl, p, out _, out double perp);
-                    if (perp <= Math.Max(width / 2 + tol, tol))
-                    { hit = true; break; }
+                    WallBuilder.ClosestAlong(axes[i].Cl, p, out _, out double perp);
+                    if (perp <= Math.Max(axes[i].Width / 2 + tol, tol) && perp < bestPerp)
+                    {
+                        bestPerp = perp;
+                        best = i;
+                    }
                 }
-                if (!hit)
+                if (best < 0 || wallIds.Contains(axes[best].Id))
                     continue;
-                toErase.Add(oid);
-                wallIds.Add(id);
+                toErase.Add(axes[best].Oid);
+                wallIds.Add(axes[best].Id);
+                Point3d a = axes[best].Cl[0], b = axes[best].Cl[axes[best].Cl.Count - 1];
+                double len = 0;
+                for (int i = 0; i + 1 < axes[best].Cl.Count; i++)
+                    len += axes[best].Cl[i].DistanceTo(axes[best].Cl[i + 1]);
+                what.Add($"wall {axes[best].Role} {len / 1000.0:0.0}m " +
+                         $"({a.X:0},{a.Y:0})->({b.X:0},{b.Y:0})");
             }
             if (toErase.Count == 0)
                 return 0;
@@ -1175,7 +1263,8 @@ namespace CarsonCore
                     ent.Erase();
                 }
 
-            what.Add(goneOpenings.Count > 0 ? $"wall (+ {goneOpenings.Count} hosted opening(s))" : "wall");
+            if (goneOpenings.Count > 0)
+                what.Add($"+ {goneOpenings.Count} hosted opening(s)");
             return toErase.Count;
         }
 
@@ -1568,8 +1657,12 @@ namespace CarsonCore
 
         /// <summary>A section/elevation is a WHOLE-BUILDING view and lives in the HOST drawing.
         /// Generated while a project floor file is the active document, the view and its record
-        /// land in that floor's DWG — the misplaced-section bug. Detect it: the active file is
-        /// listed in a sibling project manifest (&lt;host&gt;.ccproj.json) as a member file.</summary>
+        /// land in that floor's DWG — the misplaced-section bug. Detect it by PARSING the sibling
+        /// manifests (&lt;host&gt;.ccproj.json) and matching the active file against their exact
+        /// member lists. Never substring-match and never assume the host is named "*.dwg": the
+        /// old check did both, so an unsaved host (acadiso.dwt — the manifest's own Host field)
+        /// was classified as a floor file OF ITS OWN PROJECT and every section/elevation in the
+        /// session was refused with advice to switch to a drawing that did not exist.</summary>
         private static string? ViewsBelongInHost()
         {
             try
@@ -1585,17 +1678,21 @@ namespace CarsonCore
                     return null;
                 foreach (string mf in System.IO.Directory.GetFiles(dir, "*.ccproj.json"))
                 {
-                    string fn = System.IO.Path.GetFileName(mf);
-                    string hostName = fn.Substring(0, fn.Length - ".ccproj.json".Length);
-                    if (string.Equals(hostName + ".dwg", name, StringComparison.OrdinalIgnoreCase))
-                        continue;   // the active file IS the host — correct place
-                    string text;
-                    try { text = System.IO.File.ReadAllText(mf); }
+                    ProjectManifest? m;
+                    try { m = ManifestJson.Parse(System.IO.File.ReadAllText(mf)); }
                     catch { continue; }
-                    if (text.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0)
-                        return $"error: the active drawing {name} is a FLOOR file of project '{hostName}' — " +
-                               "a section/elevation is a whole-building view and belongs in the HOST " +
-                               $"({hostName}.dwg). Ask the user to switch to the host drawing, then draw the view there.";
+                    if (m == null)
+                        continue;
+                    if (string.Equals(System.IO.Path.GetFileName(m.Host), name,
+                                      StringComparison.OrdinalIgnoreCase))
+                        continue;   // the active file IS this project's host — correct place
+                    bool isFloor = m.Floors.Any(f => string.Equals(
+                        System.IO.Path.GetFileName(f.File), name, StringComparison.OrdinalIgnoreCase));
+                    if (isFloor)
+                        return $"error: the active drawing {name} is a FLOOR file of project " +
+                               $"'{m.Project}' — a section/elevation is a whole-building view and " +
+                               $"belongs in the HOST ({m.Host}). Switch there first " +
+                               $"(switch_drawing name:\"{m.Host}\"), then draw the view.";
                 }
             }
             catch { }
@@ -2096,6 +2193,8 @@ namespace CarsonCore
         {
             var pt = new Point3d(Num(a, "x", 0), Num(a, "y", 0), 0);
             CarsonTypes.RegisterAll();
+            string libNote = "";
+            try { libNote = PresetLibrary.AutoImport(AcadApp.DocumentManager.MdiActiveDocument); } catch { }
             try { Txn.Run((tr, db) => PresetStore.ReloadInto(tr, db)); } catch { }
 
             RoomRecord? room = null;
@@ -2181,7 +2280,8 @@ namespace CarsonCore
                        ? $" — REPLACED the room's {replaced} existing item(s) (furnish_room redraws a " +
                          "furnished room in place; entity counts may not change and that is expected)"
                        : "") +
-                   (skipped.Count > 0 ? "; skipped (didn't fit): " + string.Join(", ", skipped) : "");
+                   (skipped.Count > 0 ? "; skipped (didn't fit): " + string.Join(", ", skipped) : "") +
+                   (libNote.Length > 0 ? "\n" + libNote : "");
         }
 
         // ---- stairs / structure / hatch / components / annotation ----
@@ -2838,6 +2938,14 @@ namespace CarsonCore
                     c.Center = new Point3d(Num(a, "x", 0), Num(a, "y", 0), 0);
                     c.Family = Str(a, "family", "door").ToLowerInvariant() == "window" ? "window" : "door";
                     c.Width = m.Cal.FromMm(Num(a, "width_mm", 900));
+                    string tk = Str(a, "type_key").Trim().ToLowerInvariant();
+                    if (tk.Length > 0)
+                    {
+                        if (!TypeCatalog.ForFamily(c.Family).Any(t => t.Key == tk))
+                            return $"error: unknown {c.Family} type '{tk}' — known: " +
+                                   string.Join(", ", TypeCatalog.ForFamily(c.Family).Select(t => t.Key));
+                        c.TypeKey = tk;
+                    }
                     break;
                 default:
                     return "error: kind must be wall, room or opening";
@@ -2847,6 +2955,76 @@ namespace CarsonCore
             c.Note = "staged by the assistant from the chat";
             IngestOverlay.Show(m);
             return $"staged {c.Label} [{c.Status}] {c.Describe(m.Cal.Factor)}\n" + IngestTail(m);
+        }
+
+        /// <summary>generate_layout — the Stage-29 design engine's tool face: brief → program →
+        /// solved plan → staged candidates. Creates the staging session itself (unlike
+        /// ingest_stage, which appends to one); the review/build tools then work unchanged. Every
+        /// engine refusal (bad brief, too-small footprint) surfaces verbatim — the teaching lives
+        /// in the engine's own errors.</summary>
+        private static string GenerateLayout(JsonObject a)
+        {
+            CandidateModel existing = IngestSession.Current;
+            bool unbuilt = existing != null && existing.Items.Any(c =>
+                c.Status != CandidateStatus.Rejected && c.BuiltId == Guid.Empty);
+            if (unbuilt && !Bool(a, "replace", false))
+                return "error: a staging session with UNBUILT candidates is already open " +
+                       $"({existing!.SourceDesc}) — finish it (ingest_review / ingest_build) or pass " +
+                       "replace=true to discard it and stage the new layout instead";
+
+            var brief = new ResidentialBrief
+            {
+                Bhk = (int)Num(a, "bhk", 0),
+                WidthMm = Num(a, "width_mm", 0),
+                DepthMm = Num(a, "depth_mm", 0),
+                Toilets = (int)Num(a, "toilets", 0),
+                Entrance = (Str(a, "entrance", "S").Trim().ToUpperInvariant() + "S")[0],
+            };
+            foreach (string x in Str(a, "extras").Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries))
+                brief.Extras.Add(x.Trim());
+            if (brief.Bhk < 1)
+                return "error: pass bhk 1..4 — the bedroom count including the master ('2BHK' = bhk:2); " +
+                       "add width_mm/depth_mm when the user gave a footprint, omit both to derive one";
+            if ((brief.WidthMm > 0) != (brief.DepthMm > 0))
+                return "error: pass width_mm AND depth_mm together (the overall envelope), or omit both " +
+                       "to derive a footprint from the program";
+
+            try
+            {
+                // The user's remembered block library upgrades the furnishing (kitchen counter
+                // runs, prettier fixtures) — load it BEFORE solving so the solver places with
+                // the presets' real footprints, not the procedural ones it would then swap.
+                CarsonTypes.RegisterAll();
+                string libNote = "";
+                try { libNote = PresetLibrary.AutoImport(AcadApp.DocumentManager.MdiActiveDocument); } catch { }
+                try { Txn.Run((tr, db) => PresetStore.ReloadInto(tr, db)); } catch { }
+
+                List<ProgramRow> program = ResidentialProgram.Synthesize(brief);
+                double w = brief.WidthMm, d = brief.DepthMm;
+                if (w <= 0 || d <= 0)
+                    (w, d) = ResidentialProgram.DeriveFootprint(program, LayoutSolver.ExtWallMm);
+                List<KbRule> kb;
+                List<KbAdjacency> adj;
+                try { kb = RulesKb.LoadFrom(RulesKb.KbPath(), out _); } catch { kb = new List<KbRule>(); }
+                try { adj = RulesKb.LoadAdjacencyFrom(RulesKb.KbPath(), out _); } catch { adj = new List<KbAdjacency>(); }
+
+                LayoutPlan plan = LayoutSolver.Solve(program, w, d, brief.Entrance,
+                    Num(a, "base_x", 0), Num(a, "base_y", 0), kb, adj);
+                CandidateModel m = LayoutSolver.ToCandidates(plan,
+                    $"generated layout — {brief.Bhk}BHK, {w:0}x{d:0} mm envelope, entrance {brief.Entrance}");
+                IngestSession.Current = m;
+                IngestOverlay.Show(m);
+                return (libNote.Length > 0 ? libNote + "\n" : "") + m.Listing() +
+                       "\nNOTHING is built yet — the ghosts show the solved layout (rooms are staged too, " +
+                       "detect_rooms is NOT needed). Walk the user through the rooms and sizes above, adjust " +
+                       "with ingest_review/ingest_stage if asked, and ONLY after their explicit go-ahead call " +
+                       "ingest_build confirm=true. After building, run critique_plan and fix any FAIL " +
+                       "findings before presenting.";
+            }
+            catch (InvalidOperationException ex)
+            {
+                return ex.Message;
+            }
         }
 
         private static string IngestBuild(JsonObject a)
@@ -2861,9 +3039,18 @@ namespace CarsonCore
             if (n == 0)
                 return "error: no ACCEPTED candidates to build — accept them first (ingest_review " +
                        "action=accept / accept_all)";
+            // The remembered preset library must be in THIS drawing before components draw —
+            // otherwise a learned kitchen/fixture would build as a bare footprint placeholder.
+            try { PresetLibrary.AutoImport(AcadApp.DocumentManager.MdiActiveDocument); } catch { }
             // The executor already checkpointed this turn before its first mutating tool, so the
             // whole AI change (staging fixes + build) restores as one unit.
-            return IngestBuilder.Build(m, takeCheckpoint: false);
+            string built = IngestBuilder.Build(m, takeCheckpoint: false);
+            // Stage 29: a generated layout gets its deterministic quality gate appended in-band —
+            // the same mechanism the SELF-TEST uses, no executor heuristics.
+            if (m.SourceDesc.StartsWith("generated layout", StringComparison.OrdinalIgnoreCase))
+                built += "\nQUALITY GATE: run critique_plan now and fix any FAIL findings before " +
+                         "presenting the design to the user.";
+            return built;
         }
 
         private static string IngestTail(CandidateModel m)

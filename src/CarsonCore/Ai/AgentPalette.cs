@@ -93,26 +93,45 @@ Working rules:
   rooms; reject wrong low-confidence openings); show the user the final set; and only after
   their explicit go-ahead call ingest_build confirm=true. The user can also review
   interactively with CCINGESTREVIEW / CCINGESTBUILD.
-- DESIGNING A PLAN FROM SCRATCH ('draw/design a house / 2BHK / office…') — work in THIS order,
-  verifying between steps with read_drawing (it lists the walls' real coordinates even in a
-  plain drawing — never read .lsp regions just to see geometry):
+- DESIGNING A PLAN FROM SCRATCH ('draw/design a house / 2BHK / office…'):
   (0) PLAN THE FILE/FLOOR STRUCTURE first: for a multi-storey building (or when the user names
       floors) call setup_project with the floor count/names — it creates the host manifest,
       levels and one DWG per floor, xref'd side by side; then design FLOOR BY FLOOR over each
       xref spot (the tools route geometry into the right file). Unsaved drawing -> setup_project
       says so: ask the user to save, or (single-floor sketch) draw directly in the host;
-  (1) the exterior shell as ONE closed draw_wall loop sized to the requested footprint;
-  (2) internal walls that leave a real CIRCULATION SPINE — a hall/corridor at least 1000 wide
-      connecting the entrance side to every room group; never a layout where rooms are only
-      reachable through other rooms (toilets attach to the corridor or their own bedroom);
-  (3) add_door: the main entrance (900+) plus a door for EVERY room off its corridor/hall;
-  (4) detect_rooms — it turns the enclosed wall loops into real room records (corridor-shaped
-      loops are typed corridor); rooms are what all later analysis and furnishing read;
-  (5) analyze_circulation and FIX what it flags (unreachable rooms, under-width corridors)
-      before reporting; (6) only then stairs, furnishing, tags and dimensions. A stair is a
-      folded U by default (just give draw_stair the entry point + first-flight direction) and
-      belongs inside the plan with one long side on an EXTERIOR wall — the engine refuses a
-      free-standing or wall-crossing stair, so plan its spot from read_drawing coordinates.
+  (1) RESIDENTIAL briefs (house / apartment / 1-4 BHK): call generate_layout with the brief —
+      bhk, width_mm/depth_mm when the user gave a footprint (omit both to derive one), extras
+      (balcony and utility come standard for 2BHK+; 'no-balcony' opts out; study), base_x/base_y
+      at the floor's spot. The deterministic engine designs the zoned layout (living+balcony
+      fronting the plan, dining hub distributing through a COMPACT corridor stub — circulation
+      ~5%, never a full-width band — toilets stacked back-to-back, corner-hinged doors, windows)
+      AND furnishes it (beds/wardrobes/sofa/dining set/kitchen run/WC fixtures + a foyer
+      shoe-rack/showcase at the entrance), staging everything as ghosts — NEVER hand-draw a
+      from-scratch residential layout wall by wall. Walk the user through the staged rooms and
+      sizes, adjust via ingest_review/ingest_stage (reject furniture pieces they don't want),
+      and after their explicit go-ahead call ingest_build confirm=true (rooms are staged too —
+      detect_rooms is NOT needed; cased connections build as real leafless openings and the
+      balcony sits outside the envelope behind a railing). Then critique_plan (it also scores
+      circulation share) and fix every FAIL finding (edit_wall / add_door / add_window /
+      swap_opening, or regenerate with replace=true) before presenting. When edit_wall reshapes
+      a furnished room, its furniture follows automatically — the tool result names any piece
+      that could not fit; relay that to the user instead of leaving it silent. Room dims prefer
+      the 0.5 m grid automatically (a note says when a brief could not honor it). If the user
+      imported a block library (CCLIBIMPORT) its presets auto-load into every furnish/generate —
+      a preset facing the wrong way is fixed once with CCPRESETROT (persists for all placements);
+  (2) NON-residential briefs (office/clinic/shop…) — generate_layout refuses them; build
+      manually in THIS order, verifying between steps with read_drawing (it lists the walls'
+      real coordinates even in a plain drawing — never read .lsp regions just to see geometry):
+      the exterior shell as ONE closed draw_wall loop; internal walls leaving a CIRCULATION
+      SPINE at least 1000 wide connecting the entrance side to every room group (never rooms
+      only reachable through other rooms); add_door for the main entrance (900+) plus EVERY
+      room off its corridor/hall; detect_rooms (corridor-shaped loops are typed corridor);
+      then analyze_circulation AND critique_plan and FIX what they flag before reporting;
+  (3) only then stairs, furnishing, tags and dimensions. A stair is a folded U by default
+      (just give draw_stair the entry point + first-flight direction) and belongs inside the
+      plan with one long side on an EXTERIOR wall — the engine refuses a free-standing or
+      wall-crossing stair, so plan its spot from read_drawing coordinates.
+- hatch_area fills a room from its stored boundary (pass the room's centre point; works at
   any zoom) and takes an optional color (e.g. yellow); for a non-room region pass explicit
   corners. 'Hatch all rooms' = one hatch_area call per room centre.
 - furnish_room REPLACES a furnished room's furniture in place — an unchanged entity count after
@@ -175,7 +194,14 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
                 DockEnabled = DockSides.Right | DockSides.Left,
                 MinimumSize = new System.Drawing.Size(320, 420),
                 Size = new System.Drawing.Size(380, 800),
-                KeepFocus = false,
+                // KeepFocus=false makes the docked editor auto-reclaim focus the moment the mouse
+                // leaves the PaletteSet's screen rect. The image-attach <input type=file> spawns
+                // WebView2's native Open dialog as a separate top-level window elsewhere on screen —
+                // "outside the palette" by that rule — so AutoCAD kept stealing focus back from it,
+                // and every click on Open/Cancel/X raced against the steal (needed 2 clicks, or the
+                // dialog wouldn't close at all). KeepFocus=true stops that reclaim; commands still
+                // get the drawing's focus explicitly via SendStringToExecute's activate flag.
+                KeepFocus = true,
                 Visible = true,
             };
             paletteSet.Add("Glenley AI", control);
@@ -230,6 +256,10 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
                 {
                     case "ready":
                         PushStatus();
+                        StartUpdateCheck();
+                        break;
+                    case "update":
+                        InstallUpdate();
                         break;
                     case "provider":
                         LlmAuth.SetProvider(msg?["value"]?.GetValue<string>() == "api" ? "api" : "subscription");
@@ -566,6 +596,74 @@ Be concise; plain text only (no markdown); this is a narrow side panel.";
         /// (called by the CCPICK* commands when their prompt completes).</summary>
         internal static void PushPick(string text)
             => Push(new JsonObject { ["type"] = "pick", ["text"] = text });
+
+        // ---- self-serve updates (field ask: stop re-sending the bundle zip by hand) ----
+
+        private static bool updateChecked;            // one check per session is plenty
+        private static volatile bool updateRunning;   // one install at a time
+
+        /// <summary>Once per session, off the UI thread: ask the gateway whether a newer bundle
+        /// is published and surface the palette's UPDATE bar. SILENT on every failure — the
+        /// update feed must never break or delay the chat (the CCUPDATE command is the loud,
+        /// on-demand path). Also sweeps *.ccold leftovers a previous update renamed aside.</summary>
+        private static void StartUpdateCheck()
+        {
+            if (updateChecked || CarsonApp.Headless || !LlmAuth.UseGateway)
+                return;
+            updateChecked = true;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    string? bundle = UpdateChecker.InstalledBundle();
+                    if (bundle != null)
+                        UpdateChecker.SweepOld(bundle);
+                    UpdateChecker.LatestInfo? latest = await UpdateChecker.FetchLatestAsync();
+                    if (latest != null && UpdateChecker.IsNewer(latest.Version, UpdateChecker.CurrentVersion))
+                        Push(new JsonObject
+                        {
+                            ["type"] = "update",
+                            ["version"] = latest.Version,
+                            ["current"] = UpdateChecker.CurrentVersion,
+                            ["size_mb"] = Math.Round(latest.Size / 1048576.0, 1),
+                        });
+                }
+                catch { /* background check — never surfaces */ }
+            });
+        }
+
+        /// <summary>The UPDATE bar's INSTALL click: download + verify + swap the bundle on a
+        /// background thread (pure file work — no drawing access, so a running turn is safe).
+        /// Progress and the outcome land as chat notes; 'update_done' ok=false re-arms the bar
+        /// so the user can retry after a network hiccup.</summary>
+        private static void InstallUpdate()
+        {
+            if (updateRunning)
+                return;
+            updateRunning = true;
+            _ = Task.Run(async () =>
+            {
+                bool ok = false;
+                try
+                {
+                    string msg = await UpdateChecker.DownloadAndInstallAsync(
+                        n => Push(new JsonObject { ["type"] = "note", ["text"] = "update: " + n }));
+                    ok = true;
+                    Push(new JsonObject { ["type"] = "note", ["text"] = msg });
+                }
+                catch (Exception ex)
+                {
+                    // A note, not an 'error' event — the error path also unlocks the composer,
+                    // which would corrupt the busy state if a turn is streaming right now.
+                    Push(new JsonObject { ["type"] = "note", ["text"] = "update failed: " + ex.Message });
+                }
+                finally
+                {
+                    Push(new JsonObject { ["type"] = "update_done", ["ok"] = ok });
+                    updateRunning = false;
+                }
+            });
+        }
 
         // ---- 19e: one-click restore of the last AI checkpoint ----
 

@@ -191,7 +191,14 @@ namespace CarsonCore
     {
         // ---- resolving "which floor" ----
 
-        /// <summary>Every file-bound floor of the project (manifest + levels), with its host shift.</summary>
+        /// <summary>Every file-bound floor of the project (manifest + levels), with its host shift
+        /// — PLUS a "(host drawing)" pseudo-floor whenever the host database itself still holds CC
+        /// walls. Without it, registering floor files made host-resident geometry invisible to
+        /// every floor-scoped consumer at once (field failure: a full two-storey plan drawn in the
+        /// host before/despite setup_project, and analyze_circulation / check_adjacency /
+        /// resolve_target / draw_section all answered "No X found in the searched floor(s)" while
+        /// the geometry sat in plain sight). The host entry reads through the normal
+        /// <see cref="Read"/> path (File = "", shift zero), so reports name it "(host drawing)".</summary>
         public static List<FloorTarget> All(Transaction tr, Database hostDb)
         {
             var list = new List<FloorTarget>();
@@ -213,6 +220,9 @@ namespace CarsonCore
                 }
                 list.Add(t);
             }
+            if (list.Count > 0 && list.All(t => t.File.Length > 0)
+                && WallBuilder.EnumerateMasters(tr, hostDb).Count > 0)
+                list.Add(new FloorTarget { Level = -1, LevelName = "(host drawing)" });
             return list;
         }
 

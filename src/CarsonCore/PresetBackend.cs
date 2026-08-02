@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.Geometry;
 
@@ -20,7 +21,6 @@ namespace CarsonCore
         public string Key { get; }             // == BlockName (unique within the role)
         public string Display { get; }
         public string Role => Family;
-        public Footprint Footprint { get; }
         public PlacementHint Hint { get; }
         public bool IsPreset => true;
         public string FurnitureLayer { get; }
@@ -29,18 +29,34 @@ namespace CarsonCore
         public double OffsetX { get; }         // block-extents centre, so we can centre on the origin
         public double OffsetY { get; }
 
+        /// <summary>Quarter-turn correction (0/90/180/270°), baked into every draw/preview: a
+        /// library author draws a block facing whichever way the file happened to be laid out,
+        /// and the placement engine cannot see "front" in raw linework — so the user teaches it
+        /// ONCE per preset (CCPRESETROT) and the fix persists with the preset. The solver's
+        /// back-to-wall convention (+Y = back) then holds for learned blocks too.</summary>
+        public int RotDeg { get; set; }
+
+        /// <summary>The footprint as MEASURED on the un-rotated block — what the store persists.</summary>
+        public Footprint RawFootprint { get; }
+
+        /// <summary>The placement footprint: W/D swap under an odd quarter-turn correction.</summary>
+        public Footprint Footprint
+            => RotDeg % 180 == 0 ? RawFootprint : new Footprint(RawFootprint.Depth, RawFootprint.Width);
+
         public PresetBlockType(string role, string blockName, string display, Footprint fp,
-                               double offX, double offY, PlacementHint hint, string layer)
+                               double offX, double offY, PlacementHint hint, string layer,
+                               int rotDeg = 0)
         {
             Family = role;
             BlockName = blockName;
             Key = blockName;
             Display = string.IsNullOrEmpty(display) ? blockName : display;
-            Footprint = fp;
+            RawFootprint = fp;
             OffsetX = offX;
             OffsetY = offY;
             Hint = hint;
             FurnitureLayer = layer;
+            RotDeg = ((rotDeg % 360) + 360) % 360;
         }
 
         /// <summary>Render the learned block's geometry to a pen (used by the preview): every
@@ -54,6 +70,8 @@ namespace CarsonCore
                 return;
             }
             var def = (BlockTableRecord)tr.GetObject(bt[BlockName], OpenMode.ForRead);
+            double rad = RotDeg * Math.PI / 180.0;
+            double rc = Math.Cos(rad), rs = Math.Sin(rad);
             foreach (ObjectId id in def)
             {
                 if (!(tr.GetObject(id, OpenMode.ForRead) is Curve cv))
@@ -68,7 +86,8 @@ namespace CarsonCore
                     {
                         double t = iv.LowerBound + (iv.UpperBound - iv.LowerBound) * i / N;
                         Point3d q = ge.EvaluatePoint(t);
-                        pts[i] = (q.X - OffsetX, q.Y - OffsetY);
+                        double px = q.X - OffsetX, py = q.Y - OffsetY;
+                        pts[i] = (px * rc - py * rs, px * rs + py * rc);   // centre, then quarter-turn fix
                     }
                     pen.Poly(false, pts);
                 }
@@ -82,8 +101,13 @@ namespace CarsonCore
             var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
             if (bt.Has(BlockName))
             {
-                // Insert the learned block, shifted so its extents centre sits on the local origin.
-                var br = new BlockReference(new Point3d(-OffsetX, -OffsetY, 0), bt[BlockName]) { Layer = "0" };
+                // Insert the learned block centred on the local origin with the persisted
+                // quarter-turn fix: local point b must land at R·(b − C), and a BlockReference
+                // maps b → Position + R·b, so Position = R·(−C).
+                double rad = RotDeg * Math.PI / 180.0;
+                double rc = Math.Cos(rad), rs = Math.Sin(rad);
+                var pos = new Point3d(-(OffsetX * rc - OffsetY * rs), -(OffsetX * rs + OffsetY * rc), 0);
+                var br = new BlockReference(pos, bt[BlockName]) { Layer = "0", Rotation = rad };
                 btr.AppendEntity(br);
                 tr.AddNewlyCreatedDBObject(br, true);
             }
@@ -214,12 +238,15 @@ namespace CarsonCore
                 new TypedValue((int)DxfCode.Text, t.BlockName),
                 new TypedValue((int)DxfCode.Text, t.Role),
                 new TypedValue((int)DxfCode.Text, t.Display),
-                new TypedValue((int)DxfCode.Real, t.Footprint.Width),
-                new TypedValue((int)DxfCode.Real, t.Footprint.Depth),
+                // RAW footprint (as measured on the un-rotated block): the type re-derives the
+                // placement footprint from RotDeg, so persisting the swapped one would double-swap.
+                new TypedValue((int)DxfCode.Real, t.RawFootprint.Width),
+                new TypedValue((int)DxfCode.Real, t.RawFootprint.Depth),
                 new TypedValue((int)DxfCode.Real, t.OffsetX),
                 new TypedValue((int)DxfCode.Real, t.OffsetY),
                 new TypedValue((int)DxfCode.Int16, (short)t.Hint),
-                new TypedValue((int)DxfCode.Text, t.FurnitureLayer));
+                new TypedValue((int)DxfCode.Text, t.FurnitureLayer),
+                new TypedValue((int)DxfCode.Int16, (short)t.RotDeg));
             var xrec = new Xrecord { Data = rb };
             dict.SetAt(t.BlockName, xrec);
             tr.AddNewlyCreatedDBObject(xrec, true);
@@ -259,12 +286,87 @@ namespace CarsonCore
                     offX: Convert.ToDouble(v[5].Value),
                     offY: Convert.ToDouble(v[6].Value),
                     hint: (PlacementHint)Convert.ToInt16(v[7].Value),
-                    layer: Convert.ToString(v[8].Value));
+                    layer: Convert.ToString(v[8].Value),
+                    rotDeg: v.Length >= 10 ? Convert.ToInt16(v[9].Value) : 0);   // pre-Stage-32 records: 0
             }
             catch
             {
                 return null;
             }
+        }
+    }
+
+    /// <summary>
+    /// Machine-level memory of the user's block library (field fix: "we had imported presets —
+    /// use those assets"). Learned presets live PER-DRAWING (NOD records + the block definitions
+    /// themselves), so a fresh drawing had none and every furnish fell back to the procedural
+    /// symbols even though the user had a beautiful library. CCLIBIMPORT remembers the library
+    /// file here; every furnish/generate/build entry point then auto-imports it into a drawing
+    /// that has no presets yet. Interactive only — headless (the eval) never auto-imports, so
+    /// acceptance runs stay deterministic regardless of what a dev machine remembers.
+    /// </summary>
+    public static class PresetLibrary
+    {
+        // Drawings already checked this session — the auto-import must not re-read the library
+        // file on every furnish call.
+        private static readonly HashSet<string> Checked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        internal static string ConfigPath
+            => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                            "CarsonCore", "preset-library.txt");
+
+        /// <summary>Remember the library file the user imported (called by CCLIBIMPORT → File).</summary>
+        public static void Remember(string libraryPath) => Remember(libraryPath, ConfigPath);
+
+        internal static void Remember(string libraryPath, string configPath)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(configPath));
+                File.WriteAllText(configPath, libraryPath ?? string.Empty);
+            }
+            catch { /* remembering is best-effort — the import itself already succeeded */ }
+        }
+
+        /// <summary>The remembered library path, or null when none is set or the file is gone.</summary>
+        public static string Remembered() => Remembered(ConfigPath);
+
+        internal static string Remembered(string configPath)
+        {
+            try
+            {
+                if (!File.Exists(configPath))
+                    return null;
+                string p = File.ReadAllText(configPath).Trim();
+                return p.Length > 0 && File.Exists(p) ? p : null;
+            }
+            catch { return null; }
+        }
+
+        /// <summary>Ensure the remembered library's presets exist in this document's drawing.
+        /// No-op headless, with no remembered library, when the drawing already carries presets,
+        /// or when this drawing was checked earlier in the session. Returns a short note for the
+        /// tool result / command line ("" = nothing to report).</summary>
+        public static string AutoImport(Document doc)
+        {
+            if (CarsonApp.Headless || doc == null)
+                return string.Empty;
+            string lib = Remembered();
+            if (lib == null || !Checked.Add(doc.Name ?? string.Empty))
+                return string.Empty;
+
+            bool hasPresets = false;
+            try { Txn.Run((tr, db) => hasPresets = PresetStore.ReloadInto(tr, db) > 0); } catch { }
+            if (hasPresets)
+                return string.Empty;
+            try
+            {
+                LibImportResult res = PresetAutoRouter.ImportFromFile(doc, lib);
+                return res.Registered > 0
+                    ? $"preset library auto-loaded: {res.Registered} block(s) from {Path.GetFileName(lib)}"
+                    : string.Empty;
+            }
+            catch { return string.Empty; }   // a broken library must never block furnishing
         }
     }
 

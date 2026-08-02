@@ -30,7 +30,14 @@ namespace CarsonCore
 
                 var sb = new StringBuilder();
                 sb.AppendLine("CURRENT DRAWING (live summary, read-only):");
-                sb.AppendLine("file: " + SafeName(doc));
+                // An unsaved drawing reports its TEMPLATE as the file name (acadiso.dwt) with
+                // nothing marking it unsaved — the field session chased "please save" loops for
+                // several turns because neither the model nor the user could see the state.
+                sb.AppendLine("file: " + SafeName(doc)
+                    + (ProjectModel.IsSavedDwg(doc.Database) ? "" :
+                       "  [UNSAVED — still running on its template. setup_project/export_sheets " +
+                       "need a real saved .dwg: ask the user to File > Save As, then re-read to " +
+                       "confirm the file name changed]"));
 
                 using (doc.LockDocument())
                 using (Transaction tr = doc.Database.TransactionManager.StartTransaction())
@@ -55,15 +62,24 @@ namespace CarsonCore
         {
             try
             {
-                if (FloorReader.All(tr, db).Any(t => t.File.Length > 0))
-                    return;   // real project: the per-floor reads carry the geometry instead
+                bool project = FloorReader.All(tr, db).Any(t => t.File.Length > 0);
                 FloorModel m = FloorReader.Read(tr, db, new FloorTarget());
                 if (m.Walls.Count + m.Rooms.Count + m.Stairs.Count + m.Columns.Count
                     + m.Openings.Count + m.Components.Count == 0)
                     return;
                 sb.AppendLine();
-                sb.AppendLine("PLAN CONTENTS (this drawing holds the plan directly — geometry below is " +
-                              "authoritative, use these coordinates instead of reading .lsp regions):");
+                // In a real project the floors' geometry comes from the per-floor reads — but CC
+                // content sitting DIRECTLY in the host of a project is mis-filed (drawn before or
+                // despite setup_project) and used to vanish from every summary: the field model
+                // could only see raw entity counts while its whole plan sat here. Show it, say so.
+                sb.AppendLine(project
+                    ? "PLAN CONTENTS — WARNING, MIS-FILED: this geometry sits DIRECTLY in the HOST " +
+                      "while the project's floors live in their own files. It was drawn before/" +
+                      "despite setup_project; analyses read it as floor '(host drawing)'. To file " +
+                      "it properly, rebuild it inside a floor (draw over the floor's xref spot) " +
+                      "and delete the host copy:"
+                    : "PLAN CONTENTS (this drawing holds the plan directly — geometry below is " +
+                      "authoritative, use these coordinates instead of reading .lsp regions):");
                 sb.Append(m.Summary());
             }
             catch { /* summary enrichment is best-effort */ }

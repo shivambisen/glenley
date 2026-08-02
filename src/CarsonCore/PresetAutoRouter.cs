@@ -56,10 +56,30 @@ namespace CarsonCore
             bool corner = Has("CORNER") || Has("L_SHAPE") || Has("L-SHAPE");
             PlacementHint Wall() => corner ? PlacementHint.Corner : PlacementHint.AgainstWall;
 
+            // Specific kitchen pieces BEFORE the whole-run check: "KITCHEN_SINK" is a sink, not
+            // a full counter. (Field fix: the user's library carries cooktop/sink/fridge blocks
+            // that fell through as "unrecognized".)
+            if (Has("SINK"))                  return RouteResult.To("sink", PlacementHint.AgainstWall, ComponentCatalog.Fixt);
+            if (Has("HOB") || Has("STOVE") || Has("COOKTOP") || Has("COOK_TOP") || Has("BURNER") || Has("GAS"))
+                return RouteResult.To("hob", PlacementHint.AgainstWall, ComponentCatalog.Eqpm);
+            if (Has("FRIDGE") || Has("REFRIGERATOR"))
+                return RouteResult.To("fridge", PlacementHint.AgainstWall, ComponentCatalog.Eqpm);
+
             // Whole kitchen counter runs (note the "kithen" misspelling in some libraries).
             if (Has("KITCHEN") || Has("KITHEN")) return RouteResult.To("kitchen-counter", PlacementHint.AgainstWall, ComponentCatalog.Furn);
 
             if (Has("GYM") && Has("MACHINE")) return RouteResult.To("gym-equipment", PlacementHint.Free, ComponentCatalog.Eqpm);
+            if (Has("WARDROBE") || Has("ALMIRAH")) return RouteResult.To("wardrobe", Wall(), ComponentCatalog.Furn);
+            if (Has("SHOWER"))                return RouteResult.To("shower", Wall(), ComponentCatalog.Fixt);
+            if (Has("MIRROR"))                return RouteResult.To("mirror", PlacementHint.WallMounted, ComponentCatalog.Furn);
+            if (Has("TELEVISION") || u == "TV" || Has("TV_") || Has("_TV"))
+                return RouteResult.To("tv", PlacementHint.WallMounted, ComponentCatalog.Eqpm);
+            if (Has("SHOE"))                  return RouteResult.To("shoe-rack", PlacementHint.AgainstWall, ComponentCatalog.Furn);
+            if (Has("SHOWCASE"))              return RouteResult.To("showcase", PlacementHint.AgainstWall, ComponentCatalog.Furn);
+            if (Has("CENTER_TABLE") || Has("CENTRE_TABLE") || Has("COFFEE"))
+                return RouteResult.To("coffee-table", PlacementHint.Centered, ComponentCatalog.Furn);
+            if (Has("DESK") || (Has("STUDY") && Has("TABLE")))
+                return RouteResult.To("desk", Wall(), ComponentCatalog.Furn);
             if (Has("WASHING_MACHINE"))       return RouteResult.To("washing-machine", PlacementHint.AgainstWall, ComponentCatalog.Eqpm);
             if (Has("URINAL"))                return RouteResult.To("urinal", PlacementHint.AgainstWall, ComponentCatalog.Fixt);
             if (Has("TOILET"))                return RouteResult.To("wc", PlacementHint.AgainstWall, ComponentCatalog.Fixt);

@@ -189,8 +189,23 @@ namespace CarsonCore
                     continue;
                 Vector3d n = WallNormalAt(host, o.Center);
                 double off = host.Width / 2.0 + ProbeBeyondFace;
-                int a = SideNode(g, m, roomIndex, o.Center + n * off, host);
-                int b = SideNode(g, m, roomIndex, o.Center - n * off, host);
+                Point3d pA = o.Center + n * off, pB = o.Center - n * off;
+                int a = SideNode(g, m, roomIndex, pA, host);
+                int b = SideNode(g, m, roomIndex, pB, host);
+                // BOTH sides "Outside" happens only when an exterior door's INNER room is
+                // untraced (stale/deleted record): the a == b drop below then erased the door
+                // from the graph entirely and the report said "entrance: NONE — no door found
+                // on an exterior wall" while the door plainly existed (the field session's
+                // flapping entrance, healed each time the living room was re-traced). The wall
+                // extents tell the sides apart: the inner probe joins the honest untraced node,
+                // so the entrance edge survives and the rooms still read unreachable/unknown.
+                if (a == CircGraph.OutsideIndex && b == CircGraph.OutsideIndex)
+                {
+                    if (InsideWallExtents(m, pA))
+                        a = UntracedNode(g);
+                    else if (InsideWallExtents(m, pB))
+                        b = UntracedNode(g);
+                }
                 if (a == b)
                     continue;   // both probes landed in the same space — no traversal, no edge
                 g.Edges.Add(new CircEdge
@@ -233,12 +248,37 @@ namespace CarsonCore
                     return roomIndex[i];
             if (host.Role.StartsWith("EXT", StringComparison.OrdinalIgnoreCase))
                 return CircGraph.OutsideIndex;
+            return UntracedNode(g);
+        }
+
+        /// <summary>The shared untraced node, created on first use.</summary>
+        private static int UntracedNode(CircGraph g)
+        {
             if (g.UntracedIndex < 0)
             {
                 g.Nodes.Add(new CircNode { Kind = CircNodeKind.Untraced, Name = "(untraced space)" });
                 g.UntracedIndex = g.Nodes.Count - 1;
             }
             return g.UntracedIndex;
+        }
+
+        /// <summary>Rough building-interior test: inside the bounding box of every wall
+        /// centerline. Only arbitrates the both-sides-Outside case below — a perimeter door's
+        /// outside probe sits half a wall + 150 mm beyond the outermost centerline (outside this
+        /// box) while its inside probe sits the same distance within it.</summary>
+        private static bool InsideWallExtents(FloorModel m, Point3d p)
+        {
+            double minX = double.MaxValue, minY = double.MaxValue;
+            double maxX = double.MinValue, maxY = double.MinValue;
+            foreach (WallInfo w in m.Walls)
+                foreach (Point3d q in w.Centerline)
+                {
+                    if (q.X < minX) minX = q.X;
+                    if (q.X > maxX) maxX = q.X;
+                    if (q.Y < minY) minY = q.Y;
+                    if (q.Y > maxY) maxY = q.Y;
+                }
+            return minX <= maxX && p.X >= minX && p.X <= maxX && p.Y >= minY && p.Y <= maxY;
         }
 
         /// <summary>Unit normal of the wall segment nearest the door centre.</summary>

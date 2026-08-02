@@ -162,6 +162,8 @@ namespace CarsonCore
         public double Rotation;                           // furniture rotation, radians
         public string Role = "";                          // wall: EXT-WALLS/INT-WALLS · furniture: catalog role
         public string Family = "";                        // opening: door | window
+        public string TypeKey = "";                       // opening: catalog type key ("" = family default;
+                                                          // "opening" = cased, no leaf — Stage 31)
         public int Hand;                                  // opening: resolved swing (0..3) — 0 until the build orients it
         public Point3d? SwingHint;                        // opening: a point on the side the leaf opens toward (AI/arc read)
         public Point3d? HingeHint;                        // opening: the hinge/pivot point (AI/arc read)

@@ -31,10 +31,19 @@ namespace CarsonCore
                 height = Config.FloorToFloorHeight;
 
             var doc = AcadApp.DocumentManager.MdiActiveDocument;
-            if (doc == null || ProjectModel.ProjectDir(doc.Database) == null)
-                return "error: the drawing is UNSAVED — the project (manifest + floor files) lives next " +
-                       "to the host DWG on disk. Ask the user to save the drawing first, then call " +
-                       "setup_project again.";
+            // ProjectDir alone is NOT an unsaved check: an unsaved drawing's db.Filename points
+            // at its .dwt template — rooted, real directory — so the old guard passed and the
+            // whole scaffold (manifest, floor files, xrefs) landed next to the TEMPLATE while
+            // the user's geometry stayed in the host (field failure). IsSavedDwg checks what
+            // actually matters: a saved .dwg on disk for the floor files to live beside.
+            if (doc == null || ProjectModel.ProjectDir(doc.Database) == null
+                || !ProjectModel.IsSavedDwg(doc.Database))
+                return "error: the drawing is UNSAVED — it still runs on its template (" +
+                       (doc == null ? "no document" : Path.GetFileName(doc.Database.Filename)) +
+                       "), and the project's manifest + floor files must live NEXT TO the host " +
+                       ".dwg on disk. Ask the user to File > Save As a real .dwg (its own project " +
+                       "folder is best), wait for their confirmation, then call setup_project " +
+                       "again. Nothing was set up.";
 
             string[] names = (namesCsv ?? "").Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)
                 .Select(s => s.Trim()).Where(s => s.Length > 0).ToArray();

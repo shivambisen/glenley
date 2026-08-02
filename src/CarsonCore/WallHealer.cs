@@ -54,7 +54,13 @@ namespace CarsonCore
                 Txn.Run((tr, db) => HealAll(tr, db, dirtyPoints));
                 // Re-trace rooms against the now-committed walls (boundary tracing must run outside
                 // the heal transaction). Reactor stays suspended so the redraw doesn't re-trigger.
-                try { RoomBuilder.Refresh(doc); } catch { }
+                // Stage 31: the refresh may re-home furniture behind a moved wall — say so.
+                try
+                {
+                    foreach (string note in RoomBuilder.Refresh(doc))
+                        doc.Editor.WriteMessage("\n" + note);
+                }
+                catch { }
             }
             catch (Exception ex)
             {

@@ -57,10 +57,20 @@ namespace CarsonCore
     /// / WallMounted / CounterRun / GridUnit / Perimeter) and clearances. High-priority items go
     /// first; whatever can't fit is returned in <see cref="SolveResult.Skipped"/> (never overlapped).
     /// Variants give alternate valid arrangements. Pure — no AutoCAD, no drawing.
+    ///
+    /// ORIENTATION CONTRACT (field fix — "toilet seats 180° rotated"): a component's local frame
+    /// puts its BACK on the +Y side (bed pillows, sofa backrest, WC cistern, basin tap — see
+    /// ComponentCatalog) and its front toward −Y. Every wall-based rule therefore rotates by the
+    /// edge angle PLUS π, so +Y presses against the wall and the piece faces the room; the edge
+    /// angle alone put every asymmetric symbol back-to-front.
     /// </summary>
     public static class FurnishingSolver
     {
         private const double DefaultGap = 75.0;   // breathing gap between items, mm
+        // Wall-based placements stand 1 mm off the boundary: a knife-edge ON the boundary makes
+        // strict containment tests flip on floating-point noise (sin π ≈ 1e-16 pushed corners
+        // 1e-13 OUTSIDE, and the room re-sync then saw settled furniture as displaced forever).
+        private const double WallGap = 1.0;
         public const int VariantCount = 3;
 
         private struct Edge { public Vec2 A, B, Dir, Normal; public double Len; }
@@ -138,10 +148,10 @@ namespace CarsonCore
             foreach (Edge e in OrderEdges(edges, variant))
             {
                 if (e.Len < item.W) continue;
-                double rot = e.Dir.Angle;
+                double rot = e.Dir.Angle + Math.PI;   // back (+Y) to the wall
                 foreach (double t in SlideStops(e.Len, item.W, variant))
                 {
-                    Vec2 c = e.A + e.Dir * (t + item.W / 2) + e.Normal * (item.D / 2);
+                    Vec2 c = e.A + e.Dir * (t + item.W / 2) + e.Normal * (item.D / 2 + WallGap);
                     yield return (c, rot);
                 }
             }
@@ -152,8 +162,8 @@ namespace CarsonCore
             foreach (Edge e in OrderEdges(edges, variant))
             {
                 if (e.Len < item.W) continue;
-                Vec2 c = e.A + e.Dir * (e.Len / 2) + e.Normal * (item.D / 2);
-                yield return (c, e.Dir.Angle);
+                Vec2 c = e.A + e.Dir * (e.Len / 2) + e.Normal * (item.D / 2 + WallGap);
+                yield return (c, e.Dir.Angle + Math.PI);   // back (+Y) to the wall
             }
         }
 
@@ -162,11 +172,11 @@ namespace CarsonCore
             foreach (Edge e in OrderEdges(edges, variant))
             {
                 int n = (int)Math.Floor(e.Len / item.W);
-                double rot = e.Dir.Angle;
+                double rot = e.Dir.Angle + Math.PI;   // back (+Y) to the wall
                 for (int k = 0; k < n; k++)
                 {
                     double t = k * item.W;
-                    Vec2 c = e.A + e.Dir * (t + item.W / 2) + e.Normal * (item.D / 2);
+                    Vec2 c = e.A + e.Dir * (t + item.W / 2) + e.Normal * (item.D / 2 + WallGap);
                     yield return (c, rot);
                 }
             }
@@ -183,8 +193,8 @@ namespace CarsonCore
                 // convex interior corner (CCW): left turn
                 double cross = dNext.X * dPrev.Y - dNext.Y * dPrev.X;
                 if (cross <= 0) continue;
-                Vec2 c = v + dNext * (item.W / 2) + dPrev * (item.D / 2);
-                yield return (c, dNext.Angle);
+                Vec2 c = v + dNext * (item.W / 2 + WallGap) + dPrev * (item.D / 2 + WallGap);
+                yield return (c, dNext.Angle + Math.PI);   // back (+Y) to the corner's near wall
             }
         }
 
@@ -197,13 +207,13 @@ namespace CarsonCore
                 yield return (ctr, pa);
                 yield return (ctr, pa + Math.PI / 2);
             }
-            else // e.g. a bed: centred on the longest wall, back to it
+            else // e.g. a bed: centred on the longest wall, headboard (+Y back) pressed to it
             {
                 foreach (Edge e in edges.OrderByDescending(e => e.Len))
                 {
                     if (e.Len < item.W) continue;
-                    Vec2 c = e.A + e.Dir * (e.Len / 2) + e.Normal * (item.D / 2);
-                    yield return (c, e.Dir.Angle);
+                    Vec2 c = e.A + e.Dir * (e.Len / 2) + e.Normal * (item.D / 2 + WallGap);
+                    yield return (c, e.Dir.Angle + Math.PI);
                 }
             }
         }
@@ -235,8 +245,8 @@ namespace CarsonCore
             int n = Math.Max(item.Count, 1);
             foreach (Vec2 p in SamplePerimeter(anchor.Center, hx, hy, anchor.Rotation, n, variant))
             {
-                double face = (anchor.Center - p).Angle; // local +Y faces the table
-                yield return (p, face - Math.PI / 2);
+                double face = (anchor.Center - p).Angle; // front (−Y) faces the table, back away
+                yield return (p, face + Math.PI / 2);
             }
         }
 

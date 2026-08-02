@@ -53,8 +53,16 @@ namespace CarsonCore
         /// post-heal room refresh — pure data in, exact coordinates out, no view involved.</summary>
         internal static List<List<Point3d>> LoopBoundaries(Transaction tr, Database db,
             double minAreaMm2 = MinRoomAreaMm2)
+            => LoopsWithAreas(tr, db, minAreaMm2).Select(l => l.Boundary).ToList();
+
+        /// <summary>The loops with their FACE (centerline-loop) areas — the size measure every
+        /// threshold here uses. The inset boundary is always smaller than its face (a 1.35 m²
+        /// face insets to ~1.0 m²), so deciding create-vs-skip on the inset polygon would
+        /// silently reclassify smallish rooms; callers that partition by size must use FaceMm2.</summary>
+        internal static List<(List<Point3d> Boundary, double FaceMm2)> LoopsWithAreas(
+            Transaction tr, Database db, double minAreaMm2)
         {
-            var found = new List<List<Point3d>>();
+            var found = new List<(List<Point3d> Boundary, double FaceMm2)>();
             List<WallMaster> masters = WallBuilder.EnumerateMasters(tr, db);
             if (masters.Count == 0)
                 return found;
@@ -78,7 +86,7 @@ namespace CarsonCore
                 if (poly.Count < 3)
                     continue;
                 List<Point3d> inset = CenterlineNet.InsetLoop(poly, halfW, InsetClampMm);
-                found.Add(inset.Count >= 3 ? inset : poly);
+                found.Add((inset.Count >= 3 ? inset : poly, face.Signed));
             }
             return found;
         }
@@ -108,7 +116,11 @@ namespace CarsonCore
             List<RoomRecord> existing = RoomStore.LoadAll(tr, db);
             int made = 0, covered = 0, corridors = 0;
             var lines = new List<string>();
-            foreach (List<Point3d> boundary in LoopBoundaries(tr, db))
+            var skipped = new List<string>();
+            // Walk every loop down to the pointed threshold so the under-1.5 m² ones can be
+            // REPORTED instead of silently dropped: the field plan's two ~1.1 m² toilets simply
+            // never appeared and the model was left guessing why 5 of 7 rooms existed.
+            foreach ((List<Point3d> boundary, double faceMm2) in LoopsWithAreas(tr, db, MinPointedLoopMm2))
             {
                 Point3d cen = RoomGeometry.Centroid(boundary);
 
@@ -119,6 +131,11 @@ namespace CarsonCore
                             || RoomGeometry.Contains(boundary, RoomGeometry.Centroid(x.Boundary)))))
                 {
                     covered++;
+                    continue;
+                }
+                if (faceMm2 < MinRoomAreaMm2)
+                {
+                    skipped.Add($"{RoomGeometry.Area(boundary) / 1e6:0.0} m2 at ({cen.X:0},{cen.Y:0})");
                     continue;
                 }
 
@@ -143,13 +160,21 @@ namespace CarsonCore
                           $"{rec.Area / 1e6:0.0} m2, {rec.Doors.Count} door(s), centre ({cen.X:0},{cen.Y:0})");
             }
 
+            // Never silent: an under-threshold loop is exactly where the model would otherwise
+            // guess ("why did only 5 of my 7 rooms appear?") — name each one and teach the fix.
+            string skippedNote = skipped.Count == 0 ? "" :
+                $"\n{skipped.Count} enclosed loop(s) under 1.5 m2 were NOT made into rooms (WC/shaft-" +
+                "sized pockets): " + string.Join("; ", skipped) + " — for each that IS a room " +
+                "(a small toilet), call create_room with x,y at its centre.";
+
             if (made == 0)
-                return covered > 0
-                    ? $"nothing to do: all {covered} enclosed loop(s) already have rooms — detect_rooms is " +
-                      "idempotent. To reshape a room, delete it (delete_objects kind=room) and re-detect."
+                return (covered > 0
+                    ? $"nothing to do: all {covered} enclosed loop(s) of room size already have rooms — " +
+                      "detect_rooms is idempotent. To reshape a room, delete it (delete_objects " +
+                      "kind=room) and re-detect."
                     : "error: the walls enclose no loop of at least 1.5 m2 — the layout is not closed. " +
                       "Check the wall endpoints meet (read_drawing lists the centerlines), close the gaps " +
-                      "with draw_wall/edit_wall, then re-run detect_rooms.";
+                      "with draw_wall/edit_wall, then re-run detect_rooms.") + skippedNote;
 
             var sb = new StringBuilder();
             sb.AppendLine($"{made} room(s) created from the walls' enclosed loops" +
@@ -158,7 +183,8 @@ namespace CarsonCore
                 sb.AppendLine(l);
             sb.Append("Names/types are defaults — set real ones per room with create_room (same corners, " +
                       "name/room_type) or ask the user; corridor typing feeds the circulation checks. " +
-                      "Next: add_door for missing doors, then analyze_circulation to verify reachability.");
+                      "Next: add_door for missing doors, then analyze_circulation to verify reachability." +
+                      skippedNote);
             return sb.ToString();
         }
     }

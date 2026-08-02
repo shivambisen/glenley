@@ -43,7 +43,7 @@ dotnet build src\CarsonCore\CarsonCore.csproj -v q     # must end 0 Warnings / 0
   user must **restart AutoCAD + NETLOAD** to pick up a new build. Say so in your report.
 - Distribution: `deploy\make-bundle.ps1` builds Release and packs the AutoCAD autoloader bundle
   (`deploy\out\GlenleyCore-<version>.zip`, manifest from `deploy\PackageContents.template.xml`);
-  `deploy\install.ps1` installs it to `%APPDATA%\Autodesk\ApplicationPlugins`. A machine uses
+  `deploy\Core.ps1` installs it to `%APPDATA%\Autodesk\ApplicationPlugins`. A machine uses
   EITHER the bundle OR NETLOAD, never both (duplicate command names abort registration).
 - Bump `<Version>` in `src\CarsonCore\CarsonCore.csproj` once per stage (0.<stage>.0), and
   verify the eval log's `Glenley Core loaded vX.Y.Z` line matches — a stale version means the
@@ -71,6 +71,11 @@ Everything is `namespace CarsonCore` (flat, one assembly — `internal` is freel
 - Columns: `ColumnCommands.PlaceColumn(tr, db, centre, a, b, round, poche)`.
 - Furniture: `PresetRouting.Resolve(role)` → `IComponentType` → `ComponentRecord` +
   `ComponentStore.Save` + `ComponentBuilder.Draw`. Layer comes from `type.FurnitureLayer`.
+  **Local-frame contract (Stage 32): +Y = the piece's BACK** (headboard/cistern/tap side);
+  wall rules rotate edge-angle+π and stand 1 mm off the wall — draw new symbols to this.
+  Learned presets auto-import from the `CCLIBIMPORT`-remembered library (`PresetLibrary`,
+  interactive only — never headless); `PresetBlockType.RotDeg` is the persisted facing fix
+  (`CCPRESETROT`). Layout dims soft-snap to the 0.5 m grid (nearest, ≤200 mm, living exempt).
 - Persistence pattern: NOD `DBDictionary` + `Xrecord` keyed by `Guid.ToString("N")` — copy
   `RoomStore` when adding a store. Entity↔record link via `WallXData` markers.
 - `LayerStandards.EnsureLayer` is creation-only (never recolors); `Config.cs` holds mm defaults.
@@ -102,6 +107,16 @@ Everything is `namespace CarsonCore` (flat, one assembly — `internal` is freel
   cards, per-user rollup, filterable recent-requests table. Gated separately from chat (which has
   no allowlist): `/admin/api/*` and `/v1/requests` check the signed-in email against
   `ADMIN_EMAILS` (`AdminAuth.cs`) — everyone else gets 403 even with a valid Google sign-in.
+  Sign-in bridges the plugin's own Google session into the browser rather than a token
+  paste or a second OAuth client: `CCADMIN` (`Ai/AgentCommands.cs`) POSTs its id_token to
+  `/admin/session/mint`, opens the browser at the returned one-time `/admin/enter?code=`
+  (`AdminSession.cs` — single-use, IP-bound, ~2 min), which sets an HttpOnly session cookie.
+- Plugin auto-update: the gateway serves an update feed (`/v1/update/latest` + `/download`,
+  `UpdateFeed.cs`) fed by dropping `deploy\make-bundle.ps1`'s zip into `<data>/updates/`;
+  the palette checks once per session and offers an UPDATE bar, `CCUPDATE` is the command-line
+  twin, and `Ai/UpdateChecker.cs` does the sha256-verified bundle swap (locked DLLs rename to
+  `*.ccold`; the new build loads at the next AutoCAD start). Bundle installs only — NETLOAD
+  dev builds refuse.
 - The gateway is a separate dotnet project — build it with
   `dotnet build server\CarsonGateway\CarsonGateway.csproj` when touching it; the client build
   and the eval do not cover it.
@@ -164,8 +179,10 @@ Everything is `namespace CarsonCore` (flat, one assembly — `internal` is freel
   Stage 24 at x≈60000, edit_wall at x≈15000/80000, Stage 26 at x≈100000, Stage 28 at x≈120000,
   detect_rooms at x≈140000, stair-site guard at x≈160000, wall-graph rooms + stair-form rules
   + room-store integrity at x≈180000–190500, delete_objects kind=wall at x≈190600–196600,
-  room-follow wall-shift at x≈200000–208000, schedule delete round-trip at x≈210000; next free
-  slot x≈215000) so they coexist with the
+  room-follow wall-shift at x≈200000–208000, schedule delete round-trip at x≈210000,
+  nearest-wall delete at x≈215000–221000, generated-layout build at x≈222000–232000,
+  furniture-follow wall-shift at x≈240000–246000; next free
+  slot x≈250000) so they coexist with the
   synthetic model in one throwaway drawing. Cases needing a CLEAN plan (e.g. the stair default
   placement) use a side `new Database` instead of an offset.
 

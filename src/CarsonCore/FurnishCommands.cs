@@ -29,6 +29,9 @@ namespace CarsonCore
         {
             Editor ed = Doc.Editor;
             CarsonTypes.RegisterAll();
+            string libNote = PresetLibrary.AutoImport(Doc);
+            if (libNote.Length > 0)
+                ed.WriteMessage("\n" + libNote);
             try { Txn.Run((tr, db) => PresetStore.ReloadInto(tr, db)); } catch { }
 
             // 1) pick a room
@@ -165,7 +168,7 @@ namespace CarsonCore
                 GridGapY = tmpl.GridGapY,
             };
 
-            foreach (TemplateItem ti in tmpl.Items)
+            foreach (TemplateItem ti in FurnishingTemplates.EffectiveItems(tmpl))
             {
                 IComponentType t = PresetRouting.Resolve(ti.Role);
                 if (t == null) { unresolved.Add(ti.Role); continue; }

@@ -74,6 +74,28 @@ namespace CarsonCore
             catch { return null; }
         }
 
+        /// <summary>Whether the drawing is a real SAVED .dwg on disk. An unsaved drawing is NOT
+        /// "no path": its db.Filename points at the TEMPLATE it was cloned from (acadiso.dwt in
+        /// the AutoCAD program folders) — rooted, with a perfectly valid directory — so any
+        /// path-presence check (<see cref="ProjectDir"/> != null) passes and file-per-floor
+        /// scaffolding lands NEXT TO THE TEMPLATE. Field failure: a whole project was scaffolded
+        /// beside acadiso.dwt, the floors stayed empty, and every floor-scoped read/analysis went
+        /// blind for the rest of the session. The extension is the reliable tell — a database
+        /// still backed by a .dwt (or an unrooted name) was never saved as a drawing.</summary>
+        public static bool IsSavedDwg(Database db)
+        {
+            try
+            {
+                string f = db.Filename;
+                if (string.IsNullOrEmpty(f) || !Path.IsPathRooted(f))
+                    return false;
+                if (!string.Equals(Path.GetExtension(f), ".dwg", StringComparison.OrdinalIgnoreCase))
+                    return false;
+                return File.Exists(f);
+            }
+            catch { return false; }
+        }
+
         /// <summary>Manifest path: `&lt;host&gt;.ccproj.json` next to the host DWG.</summary>
         public static string ManifestPath(Database db)
         {

@@ -161,7 +161,16 @@ namespace CarsonCore
                     PromptResult pr = ed.GetString("\nPath to library .dwg/.dxf: ");
                     if (pr.Status != PromptStatus.OK || string.IsNullOrWhiteSpace(pr.StringResult))
                         return;
-                    res = PresetAutoRouter.ImportFromFile(Doc, pr.StringResult.Trim().Trim('"'));
+                    string path = pr.StringResult.Trim().Trim('"');
+                    res = PresetAutoRouter.ImportFromFile(Doc, path);
+                    if (res.Registered > 0)
+                    {
+                        // Remember the library machine-wide: from now on every furnish/generate
+                        // in ANY drawing auto-imports these presets (Stage 32 field fix).
+                        PresetLibrary.Remember(path);
+                        ed.WriteMessage("\nLibrary remembered — new drawings load these presets " +
+                                        "automatically when furnishing.");
+                    }
                 }
             }
             catch (System.Exception ex)
@@ -171,6 +180,66 @@ namespace CarsonCore
                 return;
             }
             Report(ed, res, imported: true);
+        }
+
+        /// <summary>CCPRESETROT — teach a learned preset which way it faces (Stage 32 field fix:
+        /// "toilet seats 180° rotated… there might be issue with each preset"). A library block's
+        /// authored orientation is arbitrary and raw linework cannot reveal its front, so the user
+        /// turns it a quarter at a time; the correction persists WITH the preset (every future
+        /// placement in every drawing uses it) and all placed instances redraw immediately.</summary>
+        [CommandMethod("CCPRESETROT")]
+        public void CcPresetRot()
+        {
+            Editor ed = Doc.Editor;
+            EnsureCatalog();
+            if (CarsonApp.Headless)
+            {
+                ed.WriteMessage("\nCCPRESETROT is interactive — pick a placed preset in a session with a UI.");
+                return;
+            }
+
+            var peo = new PromptEntityOptions("\nPick the placed preset that faces the wrong way: ");
+            peo.SetRejectMessage("\nMust be a block reference.");
+            peo.AddAllowedClass(typeof(BlockReference), exactMatch: false);
+            PromptEntityResult per = ed.GetEntity(peo);
+            if (per.Status != PromptStatus.OK)
+                return;
+
+            ComponentRecord rec = null;
+            Txn.Run((tr, db) =>
+            {
+                if (tr.GetObject(per.ObjectId, OpenMode.ForRead) is Entity ent
+                    && WallXData.TryReadId(ent, WallXData.CompMarker, out Guid id))
+                    rec = ComponentStore.Load(tr, db, id);
+            });
+            if (rec == null)
+            {
+                ed.WriteMessage("\nNot a Glenley component.");
+                return;
+            }
+            if (!(TypeCatalog.Get(rec.Family, rec.TypeKey) is PresetBlockType preset))
+            {
+                ed.WriteMessage($"\n'{rec.TypeKey}' is a procedural symbol — those already follow the " +
+                                "back-to-wall convention; to turn ONE instance use CCSWAP.");
+                return;
+            }
+
+            preset.RotDeg = (preset.RotDeg + 90) % 360;
+            int redrawn = 0;
+            Txn.Run((tr, db) =>
+            {
+                PresetStore.Save(tr, db, preset);
+                foreach (ComponentRecord c in ComponentStore.LoadAll(tr, db)
+                             .Where(c => string.Equals(c.Family, preset.Family, StringComparison.OrdinalIgnoreCase)
+                                      && string.Equals(c.TypeKey, preset.Key, StringComparison.OrdinalIgnoreCase)))
+                {
+                    ComponentBuilder.Regenerate(tr, db, c);
+                    redrawn++;
+                }
+            });
+            ed.WriteMessage($"\n'{preset.Display}' correction is now {preset.RotDeg}° (persisted — every " +
+                            $"future placement uses it); {redrawn} placed instance(s) redrawn. " +
+                            "Run CCPRESETROT again for another quarter turn.");
         }
 
         [CommandMethod("CCLIBREPORT")]

@@ -188,25 +188,54 @@ namespace CarsonCore
             }
         }
 
+        /// <summary>The tag reads like a drafter wrote it (field fix): the room NAME alone (the
+        /// type only stands in when no name exists — "Master Toilet", never "Master Toilet ·
+        /// Toilet / Bath"), and the second line gives LENGTH × WIDTH for a rectangular room —
+        /// the number a builder actually uses — falling back to the area only when the shape
+        /// has no honest single width.</summary>
         private static void DrawTag(Transaction tr, Database db, BlockTableRecord ms, RoomRecord r)
         {
             LayerStandards.EnsureLayer(tr, db, "A-ANNO");
-            double h = Math.Max(2.5 * Config.AnnotationScale, 100.0);
+            double h = Math.Max(1.5 * Config.AnnotationScale, 75.0);
 
             string title = r.Name;
-            string typeDisp = RoomTypes.Display(r.Type);
             if (string.IsNullOrEmpty(title))
+            {
+                string typeDisp = RoomTypes.Display(r.Type);
                 title = string.IsNullOrEmpty(typeDisp) ? "Room" : typeDisp;
-            else if (!string.IsNullOrEmpty(typeDisp))
-                title = $"{title} · {typeDisp}";
+            }
 
-            string area = $"{r.Area / 1.0e6:0.00} m²"; // mm² → m²
+            // ASCII only: the tag renders in simplex.shx (a plain stroke font with no ×/² glyphs
+            // — they came out as "?" in the field), so the separator is a lowercase x and the
+            // area unit is spelled sq.m.
+            string second = AxisRect(r.Boundary, out double w, out double d)
+                ? $"{w / 1000.0:0.00} x {d / 1000.0:0.00} m"
+                : $"{r.Area / 1.0e6:0.00} sq.m"; // mm² → m²
 
-            Text(tr, ms, new Point3d(r.TagLoc.X, r.TagLoc.Y + h * 0.8, 0), h, title, r.Id);
-            Text(tr, ms, new Point3d(r.TagLoc.X, r.TagLoc.Y - h * 0.8, 0), h, area, r.Id);
+            Text(tr, db, ms, new Point3d(r.TagLoc.X, r.TagLoc.Y + h * 0.8, 0), h, title, r.Id);
+            Text(tr, db, ms, new Point3d(r.TagLoc.X, r.TagLoc.Y - h * 0.8, 0), h, second, r.Id);
         }
 
-        private static void Text(Transaction tr, BlockTableRecord ms, Point3d pos, double h, string s, Guid id)
+        /// <summary>An axis-aligned rectangle (4 corners, every edge parallel to an axis within
+        /// 1 mm) — the only shape whose "length × width" is honest.</summary>
+        private static bool AxisRect(IList<Point3d> b, out double w, out double d)
+        {
+            w = d = 0;
+            if (b == null || b.Count != 4)
+                return false;
+            for (int i = 0; i < 4; i++)
+            {
+                Point3d a = b[i], q = b[(i + 1) % 4];
+                if (Math.Abs(a.X - q.X) > 1.0 && Math.Abs(a.Y - q.Y) > 1.0)
+                    return false;
+            }
+            w = b.Max(p => p.X) - b.Min(p => p.X);
+            d = b.Max(p => p.Y) - b.Min(p => p.Y);
+            return w > 1 && d > 1;
+        }
+
+        private static void Text(Transaction tr, Database db, BlockTableRecord ms, Point3d pos,
+            double h, string s, Guid id)
         {
             var t = new DBText
             {
@@ -218,6 +247,7 @@ namespace CarsonCore
                 Position = pos,
                 AlignmentPoint = pos,
             };
+            t.TextStyleId = LayerStandards.EnsureAnnoStyle(tr, db);
             ms.AppendEntity(t);
             tr.AddNewlyCreatedDBObject(t, true);
             t.XData = WallXData.IdXData(WallXData.RoomTagMarker, id);
@@ -242,11 +272,13 @@ namespace CarsonCore
         /// AutoCAD's modal "Boundary Definition Error" dialog, once per room per heal (the field
         /// user saw it "many times" while the agent drew). The centerline face walk gives the same
         /// loop from stored data: no view, no dialog, no zoom flicker.</summary>
-        public static void Refresh(Document doc)
+        public static List<string> Refresh(Document doc)
         {
+            var notes = new List<string>();
             if (doc == null)
-                return;
-            Txn.Run((tr, d) => RefreshDb(tr, d));
+                return notes;
+            Txn.Run((tr, d) => notes = RefreshDb(tr, d));
+            return notes;
         }
 
         /// <summary>The database-scoped refresh — usable inside an EditFloor lambda, so a wall
@@ -263,11 +295,13 @@ namespace CarsonCore
         /// re-anchored inside the new shape. A room whose loop truly vanished (walls deleted/
         /// opened) keeps its old boundary, straightened at openings, exactly as the failed
         /// trace used to.</summary>
-        public static void RefreshDb(Transaction tr, Database d)
+        public static List<string> RefreshDb(Transaction tr, Database d)
         {
+            var notes = new List<string>();
             List<RoomRecord> rooms = RoomStore.LoadAll(tr, d);
+            SweepOrphanGraphics(tr, d, rooms);
             if (rooms.Count == 0)
-                return;
+                return notes;
             // Pointed threshold: a room's loop can be legitimately tiny (a 1.3 m² WC), so it
             // must keep refreshing like any other.
             List<List<Point3d>> loops = RoomDetect.LoopBoundaries(tr, d, RoomDetect.MinPointedLoopMm2);
@@ -325,6 +359,153 @@ namespace CarsonCore
                 r.Doors = FindBoundaryDoors(tr, d, r.Boundary);
                 RoomStore.Save(tr, d, r);
                 Draw(tr, d, r);
+                if (b != null)
+                    ReflowFurniture(tr, d, r, notes);
+            }
+            return notes;
+        }
+
+        /// <summary>Stage 31 — furniture FOLLOWS the room (field failure: the AI reshaped the
+        /// kitchen with the user's blessing and the counter run stayed put, overlapping the moved
+        /// wall). Conflict-driven, never a blind re-solve: only pieces whose footprint fell
+        /// outside the re-synced boundary are re-placed (a template re-solve would resurrect
+        /// furniture the user deleted and churn arrangements on every heal); a piece with no
+        /// clear spot STAYS PUT and is reported — never silently deleted.</summary>
+        private static void ReflowFurniture(Transaction tr, Database d, RoomRecord room, List<string> notes)
+        {
+            List<ComponentRecord> mine = ComponentStore.LoadAll(tr, d)
+                .Where(c => c.RoomId == room.Id).ToList();
+            if (mine.Count == 0)
+                return;
+
+            var displaced = new List<(ComponentRecord Rec, IComponentType Type)>();
+            var settled = new List<(ComponentRecord Rec, IComponentType Type)>();
+            foreach (ComponentRecord c in mine)
+            {
+                IComponentType t = PresetRouting.Resolve(c.Family);
+                if (t == null)
+                    continue;   // unknown footprint — cannot judge honestly, leave it alone
+                Point3d[] rect = PlacementGeometry.RectCorners(c.Position,
+                    t.Footprint.Width * c.Scale, t.Footprint.Depth * c.Scale, c.Rotation);
+                // 1 mm slack: a corner ON the boundary (wall-hugging furniture) must never read
+                // as displaced — rotation trig noise puts it 1e-13 outside, and a strict test
+                // would then re-solve settled pieces on every heal (churn).
+                if (rect.All(p => RoomGeometry.Contains(room.Boundary, p)
+                                  || RoomGeometry.DistanceToEdges(room.Boundary, p) < 1.0))
+                    settled.Add((c, t));
+                else
+                    displaced.Add((c, t));
+            }
+            if (displaced.Count == 0)
+                return;
+
+            var req = new SolveRequest();
+            req.Boundary.AddRange(room.Boundary.Select(p => new Vec2(p.X, p.Y)));
+            foreach ((ComponentRecord c, IComponentType t) in settled)
+                req.Obstacles.Add(PlacementGeometry.RectCorners(c.Position,
+                        t.Footprint.Width * c.Scale, t.Footprint.Depth * c.Scale, c.Rotation)
+                    .Select(p => new Vec2(p.X, p.Y)).ToArray());
+            Vec2 ctr = Geo2.Centroid(req.Boundary);
+            foreach (Guid did in room.Doors)
+            {
+                OpeningRecord o = OpeningStore.Load(tr, d, did);
+                if (o == null)
+                    continue;
+                WallMaster host = WallBuilder.GetMaster(tr, d, o.HostId);
+                if (host == null || !WallBuilder.PointAtDist(host.Centerline, o.PosDist,
+                        out Point3d c3, out Vector3d al))
+                    continue;
+                var dc = new Vec2(c3.X, c3.Y);
+                Vec2 u = new Vec2(al.X, al.Y).Unit;
+                Vec2 inward = (ctr - dc).Dot(u.Perp) >= 0 ? u.Perp : u.Perp * -1;
+                double hw = o.Width / 2;
+                req.Obstacles.Add(new[]
+                    { dc - u * hw, dc + u * hw, dc + u * hw + inward * o.Width, dc - u * hw + inward * o.Width });
+            }
+            foreach ((ComponentRecord c, IComponentType t) in displaced)
+                req.Items.Add(new SolveItem
+                {
+                    Role = c.Family, TypeKey = c.TypeKey, Layer = c.Layer, IsPreset = t.IsPreset,
+                    Rule = RuleFor(t.Hint), Hint = t.Hint, Priority = 1, Count = 1,
+                    W = t.Footprint.Width * c.Scale, D = t.Footprint.Depth * c.Scale,
+                });
+
+            SolveResult res = FurnishingSolver.Solve(req, 0);
+            var pool = new List<PlacedItem>(res.Placed);
+            var stuck = new List<string>();
+            foreach ((ComponentRecord c, IComponentType _) in displaced)
+            {
+                PlacedItem hit = pool.FirstOrDefault(p => p.Role == c.Family);
+                if (hit == null)
+                {
+                    stuck.Add(c.Family);
+                    continue;
+                }
+                pool.Remove(hit);
+                c.Position = new Point3d(hit.Center.X, hit.Center.Y, 0);
+                c.Rotation = hit.Rotation;
+                ComponentStore.Save(tr, d, c);
+                ComponentBuilder.Erase(tr, d, c.Id);
+                ComponentBuilder.Draw(tr, d, c);
+            }
+            string name = room.Name.Length > 0 ? room.Name : "the room";
+            if (displaced.Count > stuck.Count)
+                notes.Add($"{name}: re-placed {displaced.Count - stuck.Count} furniture piece(s) to " +
+                          "follow the new boundary");
+            if (stuck.Count > 0)
+                notes.Add($"{name}: no clear spot for {string.Join(", ", stuck)} — it overlaps the " +
+                          "moved wall; move or delete it manually (delete_objects kind=furniture)");
+        }
+
+        /// <summary>A displaced piece keeps its catalog PLACEMENT character when re-homed — a
+        /// wall cabinet stays wall-mounted, a table stays centred.</summary>
+        private static PlacementRule RuleFor(PlacementHint h)
+        {
+            switch (h)
+            {
+                case PlacementHint.AgainstWall: return PlacementRule.AgainstWall;
+                case PlacementHint.WallMounted: return PlacementRule.WallMounted;
+                case PlacementHint.Corner: return PlacementRule.Corner;
+                case PlacementHint.Centered: return PlacementRule.Centered;
+                case PlacementHint.GridUnit: return PlacementRule.GridUnit;
+                default: return PlacementRule.Free;
+            }
+        }
+
+        /// <summary>Erase room graphics whose RECORD no longer exists. The store is the truth and
+        /// boundary/tag/floor-tile entities are derived — but a record that disappears without
+        /// its graphics (undo desync, an older build's degenerate-save loss, a crash mid-delete)
+        /// left ROOM/ROOMTAG orphans stacking under every re-created room: the field user saw
+        /// "text overlapping, written twice" as tag counts climbed 14 → 20 → 34 over one session.
+        /// Runs on every refresh, INCLUDING an empty store — that is exactly the state orphans
+        /// linger in.</summary>
+        private static void SweepOrphanGraphics(Transaction tr, Database d, List<RoomRecord> rooms)
+        {
+            var live = new HashSet<Guid>(rooms.Select(r => r.Id));
+            var bt = (BlockTable)tr.GetObject(d.BlockTableId, OpenMode.ForRead);
+            var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+            var orphans = new List<ObjectId>();
+            foreach (ObjectId oid in ms)
+            {
+                if (!(tr.GetObject(oid, OpenMode.ForRead) is Entity ent) || ent.IsErased)
+                    continue;
+                bool roomTagged = WallXData.TryReadId(ent, WallXData.RoomMarker, out Guid g)
+                               || WallXData.TryReadId(ent, WallXData.RoomTagMarker, out g)
+                               || WallXData.TryReadId(ent, WallXData.FurnishMarker, out g);
+                if (roomTagged && !live.Contains(g))
+                    orphans.Add(oid);
+            }
+            if (orphans.Count == 0)
+                return;
+            LayerStandards.SetLocked(tr, d, BoundaryLayer, false);
+            try
+            {
+                foreach (ObjectId oid in orphans)
+                    ((Entity)tr.GetObject(oid, OpenMode.ForWrite)).Erase();
+            }
+            finally
+            {
+                LayerStandards.SetLocked(tr, d, BoundaryLayer, true);
             }
         }
 

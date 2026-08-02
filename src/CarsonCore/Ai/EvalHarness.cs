@@ -54,6 +54,7 @@ namespace CarsonCore
             BrainPureCases(r);
             CirculationPureCases(r);
             PlacementPureCases(r);
+            LayoutPureCases(r);
             AdvisorPureCases(r);
             FieldFixPureCases(r);
             SheetCases(r);      // side databases + temp files only — needs no synthetic model
@@ -67,6 +68,8 @@ namespace CarsonCore
                 IngestToolCases(r);
                 CirculationBuildCase(r);
                 AdvisorBuildCase(r);
+                LayoutBuildCase(r);
+                FurnitureFollowCase(r);
                 FieldFixCases(r);   // LAST: detect_rooms fills every roomless loop in the drawing
             }
             else
@@ -204,7 +207,14 @@ namespace CarsonCore
                        && ToolRegistry.StagesOnly("ingest_image_plan")   // self-test exempt
                        && !ToolRegistry.StagesOnly("draw_wall")
                        && ToolRegistry.IsMutating("export_sheets")       // writes a file (checkpointed)
-                       && ToolRegistry.StagesOnly("export_sheets");      // …but moves no drawing count
+                       && ToolRegistry.StagesOnly("export_sheets")       // …but moves no drawing count
+                       // Pure UI: classified mutating, the clarify gate blocked the very tool
+                       // that asks the user, and every question tripped checkpoint + self-test.
+                       && !ToolRegistry.IsMutating("ask_user")
+                       // Stage 29: generate_layout only stages (session/overlay), critique_plan
+                       // only reads — mutating classification would trip checkpoint + self-test.
+                       && !ToolRegistry.IsMutating("generate_layout")
+                       && !ToolRegistry.IsMutating("critique_plan");
                 return Expect(ok, "a tool is classified on the wrong side of the mutation gate");
             });
 
@@ -1408,6 +1418,855 @@ namespace CarsonCore
         // ---- group 10: the agent-side staged-ingest tools — stage, review, confirm-gated build
         // (at x≈80000, the next free slot) ----
 
+        // ---- group: Stage 29 — generative layout engine + plan critique (pure) ----
+
+        private static List<KbAdjacency> AdjKb() => RulesKb.ParseAdjacency(RulesKb.DefaultJson());
+
+        private static void LayoutPureCases(Result r)
+        {
+            var habitable = new HashSet<string> { "living", "dining", "master-bed", "bedroom", "study", "kitchen" };
+
+            Case(r, "layout: 2BHK brief -> full program (hub, wet rooms, en-suite as data)", () =>
+            {
+                List<ProgramRow> rows = ResidentialProgram.Synthesize(new ResidentialBrief { Bhk = 2 });
+                bool names = new[] { "Living", "Dining", "Kitchen", "Utility", "Master Bedroom",
+                                     "Bedroom 2", "Common Toilet", "Master Toilet", "Balcony" }
+                    .All(n => rows.Any(x => x.Name == n));
+                ProgramRow master = rows.First(x => x.Kind == "master-bed");
+                ProgramRow bed = rows.First(x => x.Kind == "bedroom");
+                ProgramRow ens = rows.First(x => x.Name == "Master Toilet");
+                return Expect(names && rows.Count == 9 && master.TargetM2 > bed.TargetM2
+                              && ens.AttachedTo == "Master Bedroom"
+                              && rows.All(x => RoomTaxonomy.IsKnownRoomType(x.Type)),
+                    $"program: {string.Join(", ", rows.Select(x => x.Name))}");
+            });
+
+            Case(r, "layout: program standards never undercut the KB ROOM-01 minima", () =>
+            {
+                KbRule room1 = CircKb().First(x => x.Id == "ROOM-01");
+                double habM2 = room1.Values["habitable_min_m2"], habDim = room1.Values["habitable_min_dim_mm"];
+                bool ok = new[] { "living", "bedroom", "master-bed" }.All(k =>
+                              ResidentialProgram.Std(k).MinM2 >= habM2
+                              && ResidentialProgram.Std(k).MinWmm >= habDim)
+                          && ResidentialProgram.Std("kitchen").MinM2 >= room1.Values["kitchen_min_m2"]
+                          && ResidentialProgram.Std("kitchen").MinWmm >= room1.Values["kitchen_min_width_mm"]
+                          && ResidentialProgram.Std("toilet").MinM2 >= room1.Values["bath_min_m2"]
+                          && ResidentialProgram.StandardKinds.All(k =>
+                              ResidentialProgram.Std(k).TargetM2 >= ResidentialProgram.Std(k).MinM2);
+                return Expect(ok, "a standards row sits under the KB legal minimum it must respect");
+            });
+
+            Case(r, "layout: garbage briefs fail closed with teaching errors", () =>
+            {
+                string? a = Throws(() => ResidentialProgram.Synthesize(new ResidentialBrief { Bhk = 0 }));
+                string? b = Throws(() => ResidentialProgram.Synthesize(
+                    new ResidentialBrief { Bhk = 2, Extras = { "swimming-pool" } }));
+                string? c = Throws(() => ResidentialProgram.Synthesize(
+                    new ResidentialBrief { Bhk = 2, Toilets = 4 }));
+                return Expect(a != null && a.Contains("bhk") && b != null && b.Contains("extra")
+                              && c != null && c.Contains("toilets"),
+                    $"bhk0='{Trunc(a ?? "NO THROW")}' extra='{Trunc(b ?? "NO THROW")}' " +
+                    $"toilets='{Trunc(c ?? "NO THROW")}'");
+            });
+
+            Case(r, "layout: a footprint-less brief derives one that actually solves", () =>
+            {
+                List<ProgramRow> rows = ResidentialProgram.Synthesize(new ResidentialBrief { Bhk = 2 });
+                (double w, double d) = ResidentialProgram.DeriveFootprint(rows, LayoutSolver.ExtWallMm);
+                double ratio = (w - 2 * LayoutSolver.ExtWallMm) * (d - 2 * LayoutSolver.ExtWallMm) / 1e6
+                               / rows.Sum(x => x.TargetM2);
+                LayoutPlan p = LayoutSolver.Solve(rows, w, d, 'S', 0, 0, CircKb(), AdjKb());
+                return Expect(ratio >= 1.2 && ratio <= 1.6 && p.Rooms.Count >= 9,
+                    $"clear/target ratio {ratio:0.00}, rooms {p.Rooms.Count}");
+            });
+
+            Case(r, "layout: sample 2BHK — every program room placed at/above its floor", () =>
+            {
+                LayoutPlan p = LayoutSample.Solve(LayoutSample.Brief2Bhk(), 0, 0);
+                foreach (ProgramRow row in ResidentialProgram.Synthesize(LayoutSample.Brief2Bhk()))
+                {
+                    LayoutRoom? room = p.Rooms.FirstOrDefault(x => x.Name == row.Name);
+                    if (room == null)
+                        return $"program room '{row.Name}' was not placed";
+                    double area = RoomGeometry.Area(room.Boundary) / 1e6;
+                    double dim = Circulation.MinDimension(room.Boundary);
+                    if (area < row.MinM2 - 0.05)
+                        return $"{row.Name}: {area:0.0} m2 under its {row.MinM2:0.0} m2 floor";
+                    if (dim < row.MinWmm - 1)
+                        return $"{row.Name}: {dim:0} mm under its {row.MinWmm:0} mm floor";
+                }
+                return Expect(p.Rooms.Any(x => x.Type == "corridor"), "no corridor room in the plan");
+            });
+
+            Case(r, "layout: 2BHK circulation — entrance, corridor >= 1000, zero violations", () =>
+            {
+                FloorModel m = LayoutSolver.ToFloorModel(LayoutSample.Solve(LayoutSample.Brief2Bhk(), 0, 0));
+                CirculationReport rep = Circulation.Analyze(m, CircKb());
+                double corridor = Circulation.MinDimension(m.Rooms.First(x => x.Type == "corridor").Boundary);
+                return Expect(rep.Violations.Count == 0 && rep.Entrance.Length > 0 && corridor >= 999,
+                    $"violations={rep.Violations.Count} corridor={corridor:0}: " +
+                    Trunc(string.Join(" | ", rep.Violations)));
+            });
+
+            Case(r, "layout: anti-grid — sizes follow the program, never an equal grid", () =>
+            {
+                FloorModel fm = LayoutSolver.ToFloorModel(LayoutSample.Solve(LayoutSample.Brief2Bhk(), 0, 0));
+                var hab = fm.Rooms
+                    .Select(x => (Type: Circulation.EffectiveType(x.Type, x.Name), x.Name, Area: x.AreaM2))
+                    .Where(x => habitable.Contains(x.Type)).ToList();
+                double mean = hab.Average(x => x.Area);
+                double cv = Math.Sqrt(hab.Sum(x => Math.Pow(x.Area - mean, 2)) / hab.Count) / mean;
+                double master = hab.First(x => x.Type == "master-bed").Area;
+                double bed = hab.First(x => x.Name == "Bedroom 2").Area;
+                string biggest = hab.OrderByDescending(x => x.Area).First().Type;
+                return Expect(cv >= 0.10 && master > bed && (biggest == "living" || biggest == "dining"),
+                    $"cv={cv:0.00} master={master:0.0} bed2={bed:0.0} biggest={biggest}");
+            });
+
+            Case(r, "layout: toilets stack back-to-back in ONE wet column, a plumbing hop from the kitchen", () =>
+            {
+                LayoutPlan p = LayoutSample.Solve(LayoutSample.Brief2Bhk(), 0, 0);
+                (double x0, double y0, double x1, double y1) Box(string name)
+                {
+                    List<Point3d> b = p.Rooms.First(x => x.Name == name).Boundary;
+                    return (b.Min(q => q.X), b.Min(q => q.Y), b.Max(q => q.X), b.Max(q => q.Y));
+                }
+                var t1 = Box("Common Toilet");
+                var t2 = Box("Master Toilet");
+                var k = Box("Kitchen");
+                bool sameColumn = Math.Abs(t1.x0 - t2.x0) < 1 && Math.Abs(t1.x1 - t2.x1) < 1;
+                // Back-to-back: the cells stack across one internal wall, sharing the wet wall.
+                bool backToBack = Math.Abs(t2.y0 - t1.y1 - 115) < 1 || Math.Abs(t1.y0 - t2.y1 - 115) < 1;
+                double colY0 = Math.Min(t1.y0, t2.y0), colY1 = Math.Max(t1.y1, t2.y1);
+                double dx = Math.Max(0, Math.Max(k.x0 - t1.x1, t1.x0 - k.x1));
+                double dy = Math.Max(0, Math.Max(k.y0 - colY1, colY0 - k.y1));
+                double gap = Math.Sqrt(dx * dx + dy * dy);
+                CritiqueReport rep = PlanCritique.Run(LayoutSolver.ToFloorModel(p), CircKb(), AdjKb());
+                return Expect(sameColumn && backToBack && gap <= 2500
+                              && rep.Findings.All(f => f.Aspect != "plumbing"),
+                    $"sameColumn={sameColumn} backToBack={backToBack} kitchenGap={gap:0}");
+            });
+
+            Case(r, "layout: every habitable room lights from its own frontage (or its balcony)", () =>
+            {
+                LayoutPlan p = LayoutSample.Solve(LayoutSample.Brief2Bhk(), 0, 0);
+                List<Point3d> balc = p.Rooms.First(x => x.Type == "balcony").Boundary;
+                foreach (string name in new[] { "Living", "Dining", "Kitchen", "Master Bedroom", "Bedroom 2" })
+                {
+                    List<Point3d> b = p.Rooms.First(x => x.Name == name).Boundary;
+                    bool lit = p.Openings.Any(o => o.Family == "window"
+                        && (RoomGeometry.Contains(b, o.Center)
+                            || RoomGeometry.DistanceToEdges(b, o.Center) < 320));
+                    bool balcDoor = p.Openings.Any(o => o.Family == "door"
+                        && RoomGeometry.DistanceToEdges(b, o.Center) < 320
+                        && RoomGeometry.DistanceToEdges(balc, o.Center) < 320);
+                    if (!lit && !balcDoor)
+                        return $"'{name}' has neither a window nor a balcony door on its boundary";
+                }
+                return null;
+            });
+
+            Case(r, "layout: opening centers sit ON one wall axis, clear of every other", () =>
+            {
+                LayoutPlan p = LayoutSample.Solve(LayoutSample.Brief2Bhk(), 0, 0);
+                double DistToPath(List<Point3d> path, Point3d q)
+                {
+                    double best = double.MaxValue;
+                    for (int i = 0; i + 1 < path.Count; i++)
+                    {
+                        double dx = path[i + 1].X - path[i].X, dy = path[i + 1].Y - path[i].Y;
+                        double len2 = dx * dx + dy * dy;
+                        double t = len2 < 1e-9 ? 0
+                            : ((q.X - path[i].X) * dx + (q.Y - path[i].Y) * dy) / len2;
+                        t = Math.Max(0, Math.Min(1, t));
+                        best = Math.Min(best, Math.Sqrt(
+                            Math.Pow(q.X - (path[i].X + t * dx), 2) + Math.Pow(q.Y - (path[i].Y + t * dy), 2)));
+                    }
+                    return best;
+                }
+                foreach (LayoutOpening o in p.Openings)
+                {
+                    List<double> d = p.Walls.Select(w => DistToPath(w.Path, o.Center))
+                        .OrderBy(x => x).ToList();
+                    if (d[0] > 1.0)
+                        return $"{o.Family} @({o.Center.X:0},{o.Center.Y:0}) is {d[0]:0} mm OFF its wall axis";
+                    if (d[1] < 600)
+                        return $"{o.Family} @({o.Center.X:0},{o.Center.Y:0}) is only {d[1]:0} mm from a " +
+                               "second wall — FindHostWall could mis-host it";
+                }
+                return null;
+            });
+
+            Case(r, "layout: impossible footprint fails closed teaching the minimum", () =>
+            {
+                List<ProgramRow> rows = ResidentialProgram.Synthesize(new ResidentialBrief { Bhk = 2 });
+                string? err = Throws(() => LayoutSolver.Solve(rows, 6000, 5000, 'S', 0, 0, CircKb(), AdjKb()));
+                return Expect(err != null && err.Contains("needs at least") && err.Contains("width_mm"),
+                    "small footprint did not teach: " + Trunc(err ?? "NO THROW"));
+            });
+
+            Case(r, "layout: determinism — one brief always solves to the identical plan", () =>
+            {
+                string Sig(LayoutPlan p) =>
+                    string.Join("|", p.Walls.Select(w =>
+                        string.Join(",", w.Path.Select(q => $"{q.X:0.0},{q.Y:0.0}")))) + "#" +
+                    string.Join("|", p.Openings.Select(o => $"{o.Center.X:0.0},{o.Center.Y:0.0},{o.WidthMm:0}")) + "#" +
+                    string.Join("|", p.Rooms.Select(x => $"{x.Name}:{RoomGeometry.Area(x.Boundary):0}")) + "#" +
+                    string.Join("|", p.Furniture.Select(x =>
+                        $"{x.Role}@{x.Center.X:0.0},{x.Center.Y:0.0},{x.Rotation:0.00}"));
+                string one = Sig(LayoutSample.Solve(LayoutSample.Brief2Bhk(), 0, 0));
+                string two = Sig(LayoutSample.Solve(LayoutSample.Brief2Bhk(), 0, 0));
+                return Expect(one == two, "two solves of the same brief differ");
+            });
+
+            Case(r, "critique: the solver's own output passes its own critic", () =>
+            {
+                List<KbRule> kb = CircKb();
+                List<KbAdjacency> adj = AdjKb();
+                CritiqueReport two = PlanCritique.Run(
+                    LayoutSolver.ToFloorModel(LayoutSample.Solve(LayoutSample.Brief2Bhk(), 0, 0)), kb, adj);
+                CritiqueReport three = PlanCritique.Run(
+                    LayoutSolver.ToFloorModel(LayoutSample.Solve(LayoutSample.Brief3Bhk(), 0, 0)), kb, adj);
+                return Expect(two.Verdict == "PASS"
+                              && three.Findings.All(f => f.Severity != CritiqueSeverity.Fail),
+                    $"2BHK={two.Verdict} ({Trunc(two.Summary())}); 3BHK ({Trunc(three.Summary())})");
+            });
+
+            Case(r, "critique: a naive equal grid FAILs — grid, daylight, plumbing, zoning named", () =>
+            {
+                // The field failure as a model: four equal slices, no windows, toilet and kitchen
+                // at opposite ends, the bedroom straight off the living, no corridor.
+                var m = new FloorModel();
+                Guid west = CirculationSample.Wall(m, 0, 0, 0, 6000, "EXT-WALLS");
+                CirculationSample.Wall(m, 0, 0, 12000, 0, "EXT-WALLS");
+                CirculationSample.Wall(m, 12000, 0, 12000, 6000, "EXT-WALLS");
+                CirculationSample.Wall(m, 0, 6000, 12000, 6000, "EXT-WALLS");
+                Guid d1 = CirculationSample.Wall(m, 3000, 0, 3000, 6000, "INT-WALLS");
+                Guid d2 = CirculationSample.Wall(m, 6000, 0, 6000, 6000, "INT-WALLS");
+                Guid d3 = CirculationSample.Wall(m, 9000, 0, 9000, 6000, "INT-WALLS");
+                CirculationSample.Room(m, "Kitchen", "kitchen", 100, 100, 2900, 5900);
+                CirculationSample.Room(m, "Living", "living", 3100, 100, 5900, 5900);
+                CirculationSample.Room(m, "Bedroom", "bedroom", 6100, 100, 8900, 5900);
+                CirculationSample.Room(m, "Toilet", "toilet", 9100, 100, 11900, 5900);
+                CirculationSample.Door(m, west, 0, 3000, 1000);
+                CirculationSample.Door(m, d1, 3000, 3000, 900);
+                CirculationSample.Door(m, d2, 6000, 3000, 900);
+                CirculationSample.Door(m, d3, 9000, 3000, 750);
+
+                CritiqueReport rep = PlanCritique.Run(m, CircKb(), AdjKb());
+                bool grid = rep.Findings.Any(f => f.Aspect == "grid" && f.Severity == CritiqueSeverity.Fail);
+                bool day = rep.Findings.Count(f => f.Aspect == "daylight"
+                                                   && f.Severity == CritiqueSeverity.Fail) >= 2;
+                bool plumb = rep.Findings.Any(f => f.Aspect == "plumbing");
+                bool zone = rep.Findings.Any(f => f.Aspect == "zoning");
+                return Expect(rep.Verdict == "FAIL" && grid && day && plumb && zone,
+                    $"grid={grid} daylight={day} plumbing={plumb} zoning={zone}: " + Trunc(rep.Summary()));
+            });
+
+            Case(r, "layout: circulation is a stub, not a band — rooms absorb the saving", () =>
+            {
+                LayoutPlan p = LayoutSample.Solve(LayoutSample.Brief2Bhk(), 0, 0);
+                double total = p.Rooms.Sum(x => RoomGeometry.Area(x.Boundary)) / 1e6;
+                LayoutRoom cor = p.Rooms.First(x => x.Type == "corridor");
+                double corArea = RoomGeometry.Area(cor.Boundary) / 1e6;
+                double share = corArea / total;
+                // Master and the leftmost bedroom run the FULL private depth: their boundary
+                // reaches down to the corridor's own bottom line (the spine wall).
+                double corY0 = cor.Boundary.Min(q => q.Y);
+                bool masterFull = Math.Abs(p.Rooms.First(x => x.Name == "Master Bedroom")
+                    .Boundary.Min(q => q.Y) - corY0) < 1;
+                bool bedFull = Math.Abs(p.Rooms.First(x => x.Name == "Bedroom 2")
+                    .Boundary.Min(q => q.Y) - corY0) < 1;
+                return Expect(share <= 0.08 && Circulation.MinDimension(cor.Boundary) >= 1000
+                              && masterFull && bedFull,
+                    $"share={share:P1} corridor={corArea:0.0} m2 masterFull={masterFull} bedFull={bedFull}");
+            });
+
+            Case(r, "layout: balcony is standard for 2BHK+ and honestly removable", () =>
+            {
+                bool std = ResidentialProgram.Synthesize(new ResidentialBrief { Bhk = 2 })
+                    .Any(x => x.Kind == "balcony");
+                bool removed = !ResidentialProgram.Synthesize(
+                        new ResidentialBrief { Bhk = 2, Extras = { "no-balcony" } })
+                    .Any(x => x.Kind == "balcony");
+                bool oneOptIn = ResidentialProgram.Synthesize(
+                        new ResidentialBrief { Bhk = 1, Extras = { "balcony" } })
+                    .Any(x => x.Kind == "balcony");
+                bool oneDefault = !ResidentialProgram.Synthesize(new ResidentialBrief { Bhk = 1 })
+                    .Any(x => x.Kind == "balcony");
+                return Expect(std && removed && oneOptIn && oneDefault,
+                    $"std={std} removed={removed} 1bhkOptIn={oneOptIn} 1bhkDefault={oneDefault}");
+            });
+
+            Case(r, "layout: the balcony fronts the plan; the entrance takes the side wall", () =>
+            {
+                LayoutPlan p = LayoutSample.Solve(LayoutSample.Brief2Bhk(), 0, 0);
+                LayoutOpening ent = p.Openings.First(o => o.Note.StartsWith("main entrance", StringComparison.Ordinal));
+                List<Point3d> dining = p.Rooms.First(x => x.Name == "Dining").Boundary;
+                bool sideDoor = Math.Abs(ent.Center.X - LayoutSolver.ExtWallMm / 2) < 1;
+                bool diningWindow = p.Openings.Any(o => o.Family == "window"
+                    && RoomGeometry.DistanceToEdges(dining, o.Center) < 320);
+                return Expect(sideDoor && diningWindow,
+                    $"entrance @({ent.Center.X:0},{ent.Center.Y:0}) sideDoor={sideDoor} diningWindow={diningWindow}");
+            });
+
+            Case(r, "layout: the plan comes FURNISHED — beds, sofa, dining set, kitchen run, foyer", () =>
+            {
+                CarsonTypes.RegisterAll();
+                LayoutPlan p = LayoutSample.Solve(LayoutSample.Brief2Bhk(), 0, 0);
+                foreach (LayoutFurniture f in p.Furniture)
+                {
+                    if (PresetRouting.Resolve(f.Role) == null)
+                        return $"furniture role '{f.Role}' does not resolve in the catalog";
+                    List<Point3d> room = p.Rooms.First(x => x.Name == f.Room).Boundary;
+                    if (!RoomGeometry.Contains(room, f.Center))
+                        return $"{f.Role} sits outside its room '{f.Room}'";
+                }
+                int In(string room, string role) => p.Furniture.Count(f => f.Room == room && f.Role == role);
+                bool ok = In("Bedroom 2", "bed-double") == 1 && In("Master Bedroom", "bed-king") == 1
+                          && In("Bedroom 2", "wardrobe") == 1 && In("Master Bedroom", "wardrobe") == 1
+                          && In("Living", "sofa") == 1 && In("Dining", "dining-table") == 1
+                          && p.Furniture.Count(f => f.Room == "Kitchen" && f.Role == "kitchen-base") >= 3
+                          && p.Furniture.Count(f => f.Role == "wc") == 2
+                          && p.Furniture.Count(f => f.Role == "washbasin") == 2
+                          && p.Furniture.Any(f => f.Role == "shoe-rack" || f.Role == "showcase");
+                return Expect(ok, "missing pieces: " + string.Join(", ",
+                    p.Furniture.GroupBy(f => f.Role).Select(g => $"{g.Key}x{g.Count()}")));
+            });
+
+            Case(r, "layout: every furnishing template role resolves in the catalog", () =>
+            {
+                CarsonTypes.RegisterAll();
+                List<(string RoomType, string Role)> bad = FurnishingTemplates.Validate();
+                return Expect(bad.Count == 0,
+                    "unresolvable template roles: " + string.Join(", ", bad.Select(x => $"{x.RoomType}/{x.Role}")));
+            });
+
+            Case(r, "layout: doors hinge near corners — furniture walls stay unbroken", () =>
+            {
+                LayoutPlan p = LayoutSample.Solve(LayoutSample.Brief2Bhk(), 0, 0);
+                foreach (string name in new[] { "Master Bedroom", "Bedroom 2", "Common Toilet" })
+                {
+                    List<Point3d> b = p.Rooms.First(x => x.Name == name).Boundary;
+                    LayoutOpening door = p.Openings.First(o => o.Family == "door" && o.ToRoom == name);
+                    double corner = b.Min(q => q.DistanceTo(door.Center));
+                    if (corner > 1000)
+                        return $"'{name}' door is {corner:0} mm from its nearest room corner (mid-wall again)";
+                    if (door.HingeHint == null)
+                        return $"'{name}' door carries no hinge hint";
+                }
+                return null;
+            });
+
+            Case(r, "clearance: companion furniture is exempt, real walking gaps still fire", () =>
+            {
+                var m = new FloorModel();
+                CirculationSample.Wall(m, 0, 0, 8000, 0, "EXT-WALLS");
+                CirculationSample.Room(m, "Room", "living", 100, 100, 7900, 7900);
+                void Comp(string fam, double x, double y, double w, double d)
+                    => m.Components.Add(new ComponentInfo
+                    { Id = Guid.NewGuid(), Family = fam, Position = new Point3d(x, y, 0), W = w, D = d });
+                Comp("dining-table", 2000, 2000, 1600, 900);
+                Comp("chair", 2000, 2500, 500, 500);          // tucked at the table — by design
+                Comp("bed-double", 5000, 5000, 1500, 2000);
+                Comp("bedside-table", 5800, 4200, 450, 400);  // touches the bed — by design
+                Comp("sofa", 2000, 3400, 2100, 900);          // ~450 mm from the table — walking gap
+                ClearanceReport rep = ClearanceCheck.Run(m, CircKb());
+                bool sofaFires = rep.Violations.Any(v => v.Contains("sofa") && v.Contains("dining-table"));
+                bool chairSilent = !rep.Violations.Any(v => v.Contains("chair"));
+                bool bedsideSilent = !rep.Violations.Any(v => v.Contains("bedside"));
+                return Expect(sofaFires && chairSilent && bedsideSilent,
+                    $"sofa={sofaFires} chair={chairSilent} bedside={bedsideSilent}: " +
+                    Trunc(string.Join(" | ", rep.Violations)));
+            });
+
+            Case(r, "critique: a corridor-heavy plan is flagged by its measured share", () =>
+            {
+                var m = new FloorModel();
+                CirculationSample.Wall(m, 0, 0, 10000, 0, "EXT-WALLS");
+                CirculationSample.Room(m, "Living", "living", 100, 100, 4900, 5900);
+                CirculationSample.Room(m, "Bedroom", "bedroom", 5100, 100, 9900, 5900);
+                CirculationSample.Room(m, "Corridor", "corridor", 100, 6100, 9900, 7100);   // ~14.5%
+                CritiqueReport rep = PlanCritique.Run(m, CircKb(), AdjKb());
+                bool warned = rep.Findings.Any(f => f.Aspect == "circulation-share"
+                                                    && f.Severity == CritiqueSeverity.Warn
+                                                    && f.Text.Contains("%"));
+                return Expect(warned, "14.5% circulation did not warn: " + Trunc(rep.Summary()));
+            });
+
+            Case(r, "layout: the balcony sits OUTSIDE the envelope — railing edges, EXT living wall", () =>
+            {
+                LayoutPlan p = LayoutSample.Solve(LayoutSample.Brief2Bhk(), 0, 0);
+                LayoutWall ext = p.Walls[0];
+                bool notched = ext.Path.Count >= 7 && ext.Role == "EXT-WALLS";
+                bool railing = p.Walls.Any(w => w.WidthMm <= 100 && w.Path.Count >= 3);
+                LayoutOpening fd = p.Openings.First(o => o.Note.Contains("french"));
+                bool fdExt = p.Walls[fd.HostWall].Role == "EXT-WALLS"
+                             && Math.Abs(p.Walls[fd.HostWall].WidthMm - 230) < 1;
+                bool typed = p.Openings.Count(o => o.TypeKey == "opening") >= 2
+                             && fd.TypeKey == "double-swing";
+                return Expect(notched && railing && fdExt && typed,
+                    $"notched={notched} railing={railing} frenchOnExt={fdExt} typeKeys={typed}");
+            });
+
+            Case(r, "tags: name-only title; L×W for rectangles, area for irregular; drafting style", () =>
+            {
+                CarsonTypes.RegisterAll();
+                // DBText alignment evaluates against the WORKING database — same dance as the
+                // stair side-db case, or the aligned tag text dies with eKeyNotFound.
+                Database prevWdb = HostApplicationServices.WorkingDatabase;
+                try
+                {
+                    using (var db = new Database(true, true))
+                    using (Transaction tr = db.TransactionManager.StartTransaction())
+                    {
+                        HostApplicationServices.WorkingDatabase = db;
+                        var rect = new RoomRecord
+                    {
+                        Id = Guid.NewGuid(), Name = "Master Bedroom", Type = "master-bed",
+                        Seed = new Point3d(1800, 2100, 0), TagLoc = new Point3d(1800, 2100, 0), HasTag = true,
+                    };
+                    rect.Boundary.AddRange(new[]
+                    {
+                        new Point3d(0, 0, 0), new Point3d(3600, 0, 0),
+                        new Point3d(3600, 4200, 0), new Point3d(0, 4200, 0),
+                    });
+                    RoomBuilder.Draw(tr, db, rect);
+
+                    var ell = new RoomRecord
+                    {
+                        Id = Guid.NewGuid(), Name = "", Type = "living",
+                        Seed = new Point3d(6000, 1000, 0), TagLoc = new Point3d(6000, 1000, 0), HasTag = true,
+                    };
+                    ell.Boundary.AddRange(new[]
+                    {
+                        new Point3d(5000, 0, 0), new Point3d(9000, 0, 0), new Point3d(9000, 4000, 0),
+                        new Point3d(7000, 4000, 0), new Point3d(7000, 2000, 0), new Point3d(5000, 2000, 0),
+                    });
+                    RoomBuilder.Draw(tr, db, ell);
+
+                    var texts = new List<DBText>();
+                    var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+                    var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+                    foreach (ObjectId oid in ms)
+                        if (tr.GetObject(oid, OpenMode.ForRead) is DBText t)
+                            texts.Add(t);
+
+                    bool nameOnly = texts.Any(t => t.TextString == "Master Bedroom")
+                                    && texts.All(t => !t.TextString.Contains("·"));
+                    bool typeFallback = texts.Any(t => t.TextString == "Living room"
+                                                       || t.TextString == "Living");
+                    // ASCII-only glyphs: simplex.shx has no ×/² — they rendered as "?" in the field.
+                    bool dims = texts.Any(t => t.TextString == "3.60 x 4.20 m");
+                    bool areaFallback = texts.Any(t => t.TextString.EndsWith("sq.m"));
+                    bool ascii = texts.All(t => t.TextString.All(ch => ch < 128));
+                    bool styled = texts.All(t =>
+                        ((TextStyleTableRecord)tr.GetObject(t.TextStyleId, OpenMode.ForRead))
+                        .Name == "CARSON-ANNO");
+                        tr.Commit();
+                        return Expect(nameOnly && typeFallback && dims && areaFallback && ascii && styled,
+                            $"nameOnly={nameOnly} typeFallback={typeFallback} dims={dims} " +
+                            $"area={areaFallback} ascii={ascii} styled={styled}: " +
+                            Trunc(string.Join(" | ", texts.Select(t => t.TextString))));
+                    }
+                }
+                finally
+                {
+                    HostApplicationServices.WorkingDatabase = prevWdb;
+                }
+            });
+
+            Case(r, "layers: skin-tone furnishing + hidden A-AREA; CCLAYERSYNC upgrades existing drawings", () =>
+            {
+                LayerDef Def(string n) => LayerStandards.Standard.First(x => x.Name == n);
+                // Furnishing reads warm/soft (field fix: white merged into the walls); doors stay
+                // cyan, glazing blue, annotation white; A-AREA is derived data — off by default.
+                bool table = Def("A-FURN").Aci == 31 && Def("A-FLOR-FIXT").Aci == 31
+                             && Def("A-EQPM").Aci == 31 && Def("A-ANNO").Aci == 7
+                             && Def("A-DOOR").Aci == 4 && Def("A-GLAZ").Aci == 5
+                             && Def("A-AREA").Hidden && !Def("A-FURN").Hidden;
+                using (var db = new Database(true, true))
+                using (Transaction tr = db.TransactionManager.StartTransaction())
+                {
+                    ObjectId id = LayerStandards.EnsureLayer(tr, db, "A-FURN");
+                    var ltr = (LayerTableRecord)tr.GetObject(id, OpenMode.ForWrite);
+                    ltr.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(
+                        Autodesk.AutoCAD.Colors.ColorMethod.ByAci, 3);   // the old loud green
+                    var area = (LayerTableRecord)tr.GetObject(
+                        LayerStandards.EnsureLayer(tr, db, "A-AREA"), OpenMode.ForWrite);
+                    bool bornHidden = area.IsOff;
+                    area.IsOff = false;                                  // an old drawing shows it
+                    int n = LayerStandards.SyncColors(tr, db);
+                    bool resynced = ltr.Color.ColorIndex == 31 && n >= 2;
+                    bool rehidden = area.IsOff;                          // the sync turns it back off
+                    tr.Commit();
+                    return Expect(table && resynced && bornHidden && rehidden,
+                        $"table={table} resynced={resynced} bornHidden={bornHidden} rehidden={rehidden} n={n}");
+                }
+            });
+
+            Case(r, "furnish: back-to-wall convention — WC faces the room, chairs face the table", () =>
+            {
+                CarsonTypes.RegisterAll();
+                // Square room, CCW; the longest-edge tie breaks to the BOTTOM edge (dir +X), so
+                // the WC must sit on it: centre D/2 up, rotated π so its cistern (+Y back)
+                // presses the wall and the bowl faces the room. The old edge-angle rotation put
+                // every asymmetric fixture back-to-front (the field's "seats 180° rotated").
+                var wcReq = new SolveRequest();
+                wcReq.Boundary.AddRange(new[]
+                    { new Vec2(0, 0), new Vec2(3000, 0), new Vec2(3000, 3000), new Vec2(0, 3000) });
+                wcReq.Items.Add(new SolveItem
+                {
+                    Role = "wc", TypeKey = "wc", Layer = "A-FLOR-FIXT", Rule = PlacementRule.AgainstWall,
+                    Hint = PlacementHint.AgainstWall, Priority = 1, Count = 1, W = 400, D = 680,
+                });
+                PlacedItem? wc = FurnishingSolver.Solve(wcReq, 0).Placed.FirstOrDefault();
+                bool wcOk = wc != null && Math.Abs(wc.Center.Y - 340) < 5   // D/2 + the 1 mm wall stand-off
+                            && Math.Abs(Math.Cos(wc.Rotation) + 1) < 1e-9;  // rot ≡ π: back points at y=0
+
+                var dinReq = new SolveRequest();
+                dinReq.Boundary.AddRange(new[]
+                    { new Vec2(0, 0), new Vec2(4200, 0), new Vec2(4200, 4200), new Vec2(0, 4200) });
+                dinReq.Items.Add(new SolveItem
+                {
+                    Role = "dining-table", TypeKey = "dining-table", Layer = "A-FURN",
+                    Rule = PlacementRule.Centered, Hint = PlacementHint.Centered,
+                    Priority = 1, Count = 1, W = 1600, D = 900,
+                });
+                dinReq.Items.Add(new SolveItem
+                {
+                    Role = "chair", TypeKey = "chair", Layer = "A-FURN", Rule = PlacementRule.Perimeter,
+                    Hint = PlacementHint.Free, Priority = 2, Count = 4, W = 500, D = 500,
+                });
+                SolveResult din = FurnishingSolver.Solve(dinReq, 0);
+                PlacedItem? tbl = din.Placed.FirstOrDefault(p => p.Role == "dining-table");
+                List<PlacedItem> chairs = din.Placed.Where(p => p.Role == "chair").ToList();
+                bool chairsFace = tbl != null && chairs.Count >= 2 && chairs.All(p =>
+                {
+                    double fx = Math.Sin(p.Rotation), fy = -Math.Cos(p.Rotation);   // local −Y (front)
+                    return fx * (tbl.Center.X - p.Center.X) + fy * (tbl.Center.Y - p.Center.Y) > 0;
+                });
+                return Expect(wcOk && chairsFace,
+                    $"wcOk={wcOk} (rot={wc?.Rotation:0.00} y={wc?.Center.Y:0}) chairs={chairs.Count} face={chairsFace}");
+            });
+
+            Case(r, "layout: dims prefer the 0.5 m grid — bounded, never at the hierarchy's cost", () =>
+            {
+                double W(LayoutRoom rm) => rm.Boundary.Max(q => q.X) - rm.Boundary.Min(q => q.X);
+                double D(LayoutRoom rm) => rm.Boundary.Max(q => q.Y) - rm.Boundary.Min(q => q.Y);
+                bool G(double v) => Math.Abs(v - Math.Round(v / 500.0) * 500.0) < 0.6;
+
+                // The 3BHK has width slack: dining lands 0.5 m-round in BOTH dims, the master
+                // width and kitchen depth round too — while the living slice never rounds (it
+                // holds the biggest-room contract, asserted by the anti-grid case).
+                LayoutPlan p3 = LayoutSample.Solve(LayoutSample.Brief3Bhk(), 0, 0);
+                bool kept3 = !p3.Notes.Any(n => n.Contains("rounding preference was dropped"));
+                LayoutRoom din3 = p3.Rooms.First(x => x.Type == "dining");
+                LayoutRoom mas3 = p3.Rooms.First(x => x.Type == "master-bed");
+                int onGrid3 = p3.Rooms.Sum(rm => (G(W(rm)) ? 1 : 0) + (G(D(rm)) ? 1 : 0));
+                bool three = kept3 && G(W(din3)) && G(D(din3)) && G(W(mas3)) && onGrid3 >= 4;
+
+                // The tight 2BHK rounds only what its envelope honestly allows (master width,
+                // kitchen depth) — and must not fall back wholesale.
+                LayoutPlan p2 = LayoutSample.Solve(LayoutSample.Brief2Bhk(), 0, 0);
+                bool kept2 = !p2.Notes.Any(n => n.Contains("rounding preference was dropped"));
+                int onGrid2 = p2.Rooms.Sum(rm => (G(W(rm)) ? 1 : 0) + (G(D(rm)) ? 1 : 0));
+                bool two = kept2 && onGrid2 >= 2;
+
+                return Expect(three && two,
+                    $"3bhk kept={kept3} dining={W(din3):0}x{D(din3):0} master={W(mas3):0}x{D(mas3):0} " +
+                    $"onGrid={onGrid3}; 2bhk kept={kept2} onGrid={onGrid2} | 3bhk rooms: " +
+                    Trunc(string.Join(" ", p3.Rooms.Select(rm => $"{rm.Name}:{W(rm):0}x{D(rm):0}"))));
+            });
+
+            Case(r, "presets: quarter-turn correction persists with the preset and swaps its footprint", () =>
+            {
+                var t = new PresetBlockType("wc", "EVAL_WC_BLK", "eval wc", new Footprint(400, 680),
+                    10, 20, PlacementHint.AgainstWall, "A-FLOR-FIXT", rotDeg: 90);
+                bool swap = Math.Abs(t.Footprint.Width - 680) < 1e-9 && Math.Abs(t.Footprint.Depth - 400) < 1e-9
+                            && Math.Abs(t.RawFootprint.Width - 400) < 1e-9;
+                bool roundTrip;
+                using (var db = new Database(true, true))
+                using (Transaction tr = db.TransactionManager.StartTransaction())
+                {
+                    PresetStore.Save(tr, db, t);
+                    TypeCatalog.Unregister("wc", "EVAL_WC_BLK");
+                    int n = PresetStore.ReloadInto(tr, db);
+                    var back = TypeCatalog.Get("wc", "EVAL_WC_BLK") as PresetBlockType;
+                    roundTrip = n >= 1 && back != null && back.RotDeg == 90
+                                && Math.Abs(back.Footprint.Width - 680) < 1e-9;
+                    tr.Commit();
+                }
+                TypeCatalog.Unregister("wc", "EVAL_WC_BLK");   // never leak a preset into later cases
+                return Expect(swap && roundTrip, $"swap={swap} roundTrip={roundTrip}");
+            });
+
+            Case(r, "presets: a library kitchen-counter preset replaces the itemized run", () =>
+            {
+                CarsonTypes.RegisterAll();
+                FurnishingTemplate k = FurnishingTemplates.For("kitchen");
+                List<TemplateItem> without = FurnishingTemplates.EffectiveItems(k);
+                bool baseline = without.All(i => i.Role != "kitchen-counter")
+                                && without.Any(i => i.Role == "sink") && without.Any(i => i.Role == "hob");
+                var preset = new PresetBlockType("kitchen-counter", "EVAL_KITCHEN_RUN", "eval kitchen",
+                    new Footprint(2400, 600), 0, 0, PlacementHint.AgainstWall, "A-FURN");
+                TypeCatalog.Register(preset);
+                List<TemplateItem> with;
+                try { with = FurnishingTemplates.EffectiveItems(k); }
+                finally { TypeCatalog.Unregister("kitchen-counter", "EVAL_KITCHEN_RUN"); }
+                bool swapped = with.Any(i => i.Role == "kitchen-counter")
+                               && with.All(i => i.Role != "sink" && i.Role != "hob"
+                                                && i.Role != "kitchen-base" && i.Role != "kitchen-overhead")
+                               && with.Any(i => i.Role == "fridge");
+                bool valid = !FurnishingTemplates.Validate()
+                    .Any(b => b.Role == "kitchen-counter");   // preset-only roles are exempt by design
+                return Expect(baseline && swapped && valid,
+                    $"baseline={baseline} swapped={swapped} validateExempt={valid}");
+            });
+
+            Case(r, "presets: the library path is remembered machine-wide and vanishes honestly", () =>
+            {
+                string cfg = Path.Combine(Path.GetTempPath(), "carson-eval-preset-lib.txt");
+                string lib = Path.Combine(Path.GetTempPath(), "carson-eval-lib.dwg");
+                try
+                {
+                    File.WriteAllText(lib, "stub");
+                    PresetLibrary.Remember(lib, cfg);
+                    bool found = PresetLibrary.Remembered(cfg) == lib;
+                    File.Delete(lib);
+                    bool gone = PresetLibrary.Remembered(cfg) == null;   // a moved library never half-loads
+                    return Expect(found && gone, $"found={found} gone={gone}");
+                }
+                finally
+                {
+                    try { File.Delete(cfg); } catch { }
+                    try { if (File.Exists(lib)) File.Delete(lib); } catch { }
+                }
+            });
+
+            Case(r, "presets: library block names route — cooktop/sink/fridge/wardrobe find roles", () =>
+            {
+                bool ok = PresetAutoRouter.Classify("GAS_STOVE_2B").Role == "hob"
+                          && PresetAutoRouter.Classify("KITCHEN_SINK_DOUBLE").Role == "sink"
+                          && PresetAutoRouter.Classify("MODULAR_KITCHEN_PLAN").Role == "kitchen-counter"
+                          && PresetAutoRouter.Classify("REFRIGERATOR_700").Role == "fridge"
+                          && PresetAutoRouter.Classify("WARDROBE_SLIDING").Role == "wardrobe"
+                          && !PresetAutoRouter.Classify("STAIRCASE_DOG_LEG").Place;
+                return Expect(ok, "a library name routed to the wrong role (see PresetAutoRouter.Classify)");
+            });
+
+            Case(r, "critique: stretched rooms + roomless plans get teaching findings", () =>
+            {
+                var strip = new FloorModel();
+                Guid south = CirculationSample.Wall(strip, 0, 0, 1700, 0, "EXT-WALLS");
+                Guid east = CirculationSample.Wall(strip, 1700, 0, 1700, 6200, "EXT-WALLS");
+                CirculationSample.Wall(strip, 1700, 6200, 0, 6200, "EXT-WALLS");
+                CirculationSample.Wall(strip, 0, 6200, 0, 0, "EXT-WALLS");
+                CirculationSample.Room(strip, "Bedroom", "bedroom", 100, 100, 1600, 6100);
+                CirculationSample.Door(strip, south, 850, 0, 900);
+                strip.Openings.Add(new OpeningInfo
+                {
+                    Id = Guid.NewGuid(), Family = "window", Width = 1200,
+                    WallId = east, Center = new Point3d(1700, 3100, 0),
+                });
+                CritiqueReport rep = PlanCritique.Run(strip, CircKb(), AdjKb());
+                bool prop = rep.Findings.Any(f => f.Aspect == "proportion" && f.Text.Contains("aspect"));
+
+                var bare = new FloorModel();
+                CirculationSample.Wall(bare, 0, 0, 5000, 0, "EXT-WALLS");
+                CritiqueReport rep2 = PlanCritique.Run(bare, CircKb(), AdjKb());
+                bool teach = rep2.Verdict == "FAIL" && rep2.Findings.Any(f => f.Text.Contains("detect_rooms"));
+                return Expect(prop && teach, $"proportion={prop} roomless-teaching={teach}");
+            });
+        }
+
+        /// <summary>The generated-layout build acceptance at x≈222000 (the far-offset slot after
+        /// nearest-wall delete): stage → replace-guard → confirm-gated build → every candidate
+        /// materialized with zero BuildErrors. Whole-drawing critique is NOT asserted here — the
+        /// other offsets' geometry pollutes a FloorModel read; critique correctness is proven by
+        /// the pure cases above.</summary>
+        private static void LayoutBuildCase(Result r)
+        {
+            Case(r, "layout: generate 2BHK @x=222000 -> replace guard -> build -> all real, no BuildErrors", () =>
+            {
+                IngestSession.Current = null;
+                string staged = ToolRegistry.Execute("generate_layout", new JsonObject
+                {
+                    ["bhk"] = 2, ["width_mm"] = 9600, ["depth_mm"] = 9400,
+                    ["base_x"] = 222000, ["base_y"] = 0,
+                });
+                CandidateModel? m = IngestSession.Current;
+                if (staged.StartsWith("error") || m == null)
+                    return "generate_layout failed: " + Trunc(staged);
+                if (m.Items.Any(c => c.Status != CandidateStatus.Accepted))
+                    return "generated candidates must stage as ACCEPTED (deterministic output)";
+
+                string second = ToolRegistry.Execute("generate_layout", new JsonObject { ["bhk"] = 1 });
+                if (!second.StartsWith("error") || !second.Contains("replace"))
+                    return "an unbuilt session was silently replaced: " + Trunc(second);
+
+                string blocked = ToolRegistry.Execute("ingest_build", new JsonObject());
+                if (!blocked.StartsWith("error"))
+                    return "ingest_build ran without confirmation";
+                string report = ToolRegistry.Execute("ingest_build", new JsonObject { ["confirm"] = true });
+
+                int bad = m.Items.Count(c => c.Status == CandidateStatus.Accepted
+                                             && (c.BuiltId == Guid.Empty || c.BuildError.Length > 0));
+                bool wallsOk = Txn.Run((tr, db) => m.Items.Where(c => c.Kind == CandidateKind.Wall)
+                    .All(c => WallBuilder.GetMaster(tr, db, c.BuiltId) != null));
+                bool openingsOk = Txn.Run((tr, db) =>
+                {
+                    var ids = new HashSet<Guid>(OpeningStore.LoadAll(tr, db).Select(o => o.Id));
+                    return m.Items.Where(c => c.Kind == CandidateKind.Opening).All(c => ids.Contains(c.BuiltId));
+                });
+                bool roomsOk = Txn.Run((tr, db) =>
+                {
+                    var ids = new HashSet<Guid>(RoomStore.LoadAll(tr, db).Select(x => x.Id));
+                    return m.Items.Where(c => c.Kind == CandidateKind.Room).All(c => ids.Contains(c.BuiltId));
+                });
+                int doors = m.Items.Count(c => c.Kind == CandidateKind.Opening && c.Family == "door");
+                int windows = m.Items.Count(c => c.Kind == CandidateKind.Opening && c.Family == "window");
+                // Stage 30: the furniture materializes too, each piece owned by its room.
+                List<Candidate> furn = m.Items.Where(c => c.Kind == CandidateKind.Furniture).ToList();
+                bool furnOk = furn.Count >= 15 && Txn.Run((tr, db) =>
+                {
+                    List<ComponentRecord> comps = ComponentStore.LoadAll(tr, db);
+                    return furn.All(c => comps.Any(x => x.Id == c.BuiltId && x.RoomId != Guid.Empty));
+                });
+                // Stage 31: typed openings survive the build — cased gaps stay leafless.
+                bool typedOk = Txn.Run((tr, db) =>
+                {
+                    List<OpeningRecord> recs = OpeningStore.LoadAll(tr, db);
+                    List<Candidate> typed = m.Items.Where(c => c.Kind == CandidateKind.Opening
+                                                               && c.TypeKey.Length > 0).ToList();
+                    return typed.Count >= 3 && typed.All(c =>
+                        recs.Any(o => o.Id == c.BuiltId && o.TypeKey == c.TypeKey));
+                });
+                IngestSession.Current = null;
+                return Expect(bad == 0 && wallsOk && openingsOk && roomsOk && doors >= 8 && windows >= 5
+                              && furnOk && typedOk
+                              && report.Contains("built and verified") && report.Contains("QUALITY GATE"),
+                    $"bad={bad} walls={wallsOk} openings={openingsOk} rooms={roomsOk} doors={doors} " +
+                    $"windows={windows} furn={furn.Count}/{furnOk} typed={typedOk} report: {Trunc(report)}");
+            });
+        }
+
+        /// <summary>Stage 31 — furniture FOLLOWS a moved wall (x≈240000): a wardrobe against a
+        /// divider gets re-homed when edit_wall shrinks its room; an unaffected bed must NOT
+        /// move (conflict-driven, no churn), and the tool result says what happened.</summary>
+        private static void FurnitureFollowCase(Result r)
+        {
+            Case(r, "field: edit_wall re-homes the furniture the wall moved over (no churn)", () =>
+            {
+                CarsonTypes.RegisterAll();
+                var roomId = Guid.NewGuid();
+                var wardrobeId = Guid.NewGuid();
+                var bedId = Guid.NewGuid();
+                WallReactor.Suspend();
+                try
+                {
+                    Txn.Run((tr, db) =>
+                    {
+                        WallBuilder.CreateAxis(tr, db, new List<Point3d>
+                        {
+                            new Point3d(240000, 0, 0), new Point3d(246000, 0, 0),
+                            new Point3d(246000, 4000, 0), new Point3d(240000, 4000, 0),
+                            new Point3d(240000, 0, 0),
+                        }, 200, "EXT-WALLS", false);
+                        WallBuilder.CreateAxis(tr, db, new List<Point3d>
+                        {
+                            new Point3d(243000, 0, 0), new Point3d(243000, 4000, 0),
+                        }, 150, "INT-WALLS", false);
+                        WallHealer.HealAll(tr, db);
+
+                        var room = new RoomRecord
+                        {
+                            Id = roomId, Name = "Study A", Type = "study",
+                            Seed = new Point3d(241000, 2000, 0),
+                            TagLoc = new Point3d(241000, 2000, 0), HasTag = true,
+                        };
+                        room.Boundary.AddRange(new[]
+                        {
+                            new Point3d(240100, 100, 0), new Point3d(242925, 100, 0),
+                            new Point3d(242925, 3900, 0), new Point3d(240100, 3900, 0),
+                        });
+                        RoomStore.Save(tr, db, room);
+                        RoomBuilder.Draw(tr, db, room);
+
+                        // The right cell gets a room too — a roomless loop here would change
+                        // what the LAST-running detect_rooms field case counts.
+                        var roomB = new RoomRecord
+                        {
+                            Id = Guid.NewGuid(), Name = "Study B", Type = "study",
+                            Seed = new Point3d(244500, 2000, 0),
+                            TagLoc = new Point3d(244500, 2000, 0), HasTag = true,
+                        };
+                        roomB.Boundary.AddRange(new[]
+                        {
+                            new Point3d(243075, 100, 0), new Point3d(245900, 100, 0),
+                            new Point3d(245900, 3900, 0), new Point3d(243075, 3900, 0),
+                        });
+                        RoomStore.Save(tr, db, roomB);
+                        RoomBuilder.Draw(tr, db, roomB);
+
+                        // Wardrobe hugging the divider (will be overrun); bed well clear (must stay).
+                        var wardrobe = new ComponentRecord
+                        {
+                            Id = wardrobeId, Family = "wardrobe", TypeKey = "procedural",
+                            Position = new Point3d(242570, 2000, 0), Rotation = Math.PI / 2,
+                            Layer = "A-FURN", RoomId = roomId,
+                        };
+                        ComponentStore.Save(tr, db, wardrobe);
+                        ComponentBuilder.Draw(tr, db, wardrobe);
+                        var bed = new ComponentRecord
+                        {
+                            Id = bedId, Family = "bed-double", TypeKey = "procedural",
+                            Position = new Point3d(240900, 2000, 0), Rotation = 0,
+                            Layer = "A-FURN", RoomId = roomId,
+                        };
+                        ComponentStore.Save(tr, db, bed);
+                        ComponentBuilder.Draw(tr, db, bed);
+                    });
+                }
+                finally
+                {
+                    WallReactor.Resume();
+                }
+
+                string res = ToolRegistry.Execute("edit_wall", new JsonObject
+                {
+                    ["at"] = new JsonArray { new JsonArray { 243000, 2000 } },
+                    ["points"] = new JsonArray
+                    {
+                        new JsonArray { 242000, 0 }, new JsonArray { 242000, 4000 },
+                    },
+                });
+                if (res.StartsWith("error"))
+                    return "edit_wall failed: " + Trunc(res);
+
+                ComponentRecord? w = null, bd = null;
+                List<Point3d>? boundary = null;
+                Txn.Run((tr, db) =>
+                {
+                    w = ComponentStore.Load(tr, db, wardrobeId);
+                    bd = ComponentStore.Load(tr, db, bedId);
+                    boundary = RoomStore.LoadAll(tr, db).First(x => x.Id == roomId).Boundary;
+                });
+                if (w == null || bd == null || boundary == null)
+                    return "records vanished after the wall edit";
+                bool shrunk = boundary.Max(p => p.X) < 242050;
+                IComponentType wt = PresetRouting.Resolve("wardrobe");
+                bool wardrobeIn = PlacementGeometry
+                    .RectCorners(w.Position, wt.Footprint.Width, wt.Footprint.Depth, w.Rotation)
+                    .All(p => RoomGeometry.Contains(boundary, p));
+                bool bedStayed = bd.Position.DistanceTo(new Point3d(240900, 2000, 0)) < 1;
+                bool reported = res.Contains("re-placed");
+                return Expect(shrunk && wardrobeIn && bedStayed && reported,
+                    $"shrunk={shrunk} wardrobeIn={wardrobeIn} bedStayed={bedStayed} " +
+                    $"reported={reported}: {Trunc(res)}");
+            });
+        }
+
         private static void IngestToolCases(Result r)
         {
             Case(r, "ingest tools: stage wall/opening/room -> review -> confirm-gated build", () =>
@@ -1659,6 +2518,26 @@ namespace CarsonCore
                            $"throughPrivate={bed1.ThroughPrivate} enSuite={bed1.EnSuite}";
                 return Expect(rep.Violations.Any(v => v.Contains("CIRC-01") && v.Contains("Bedroom 1")),
                     "no [CIRC-01] through-room violation names Bedroom 1: " + string.Join(" | ", rep.Violations));
+            });
+
+            Case(r, "circ: the entrance survives a stale/untraced room (field: flapping 'entrance: NONE')", () =>
+            {
+                // The field session's entrance flapped: the exterior door's INNER room record
+                // went stale (wall edits), both door probes resolved to Outside, and the edge
+                // was dropped — "entrance: NONE — no door found on an exterior wall" while the
+                // door plainly existed. The inner side must fall to the untraced node instead.
+                FloorModel m = CirculationSample.TwoBhk();
+                m.Rooms.RemoveAll(x => x.Name == "Living");   // the entrance opens into this room
+                CirculationReport rep = Circulation.Analyze(m, CircKb());
+                if (rep.Entrance.Length == 0 || !rep.Entrance.Contains("1000"))
+                    return "the 1000mm exterior door must still read as the entrance: '" + rep.Entrance + "'";
+
+                // And with NO rooms traced at all, the entrance must still be reported.
+                FloorModel bare = CirculationSample.TwoBhk();
+                bare.Rooms.Clear();
+                CirculationReport rep2 = Circulation.Analyze(bare, CircKb());
+                return Expect(rep2.Entrance.Length > 0,
+                    "with zero traced rooms the exterior door vanished from the graph again");
             });
 
             Case(r, "circ: 800mm corridor under the KB minimum [CIRC-02]; dead-end corridor [CIRC-03]", () =>
@@ -1947,6 +2826,29 @@ namespace CarsonCore
 
         private static void FieldFixPureCases(Result r)
         {
+            Case(r, "update: version compare + bundle-root detection (self-serve updater)", () =>
+            {
+                // IsNewer drives the palette's UPDATE bar — a wrong comparison either nags
+                // forever ("0.28.10" zip vs "0.28.10.0" assembly reading as different) or
+                // never offers a real update; garbage from the feed must never read as newer.
+                if (!UpdateChecker.IsNewer("0.29.0", "0.28.10.0"))
+                    return "0.29.0 must be newer than assembly 0.28.10.0";
+                if (UpdateChecker.IsNewer("0.28.10", "0.28.10.0"))
+                    return "the zip's 0.28.10 IS the assembly's 0.28.10.0 — must not re-offer itself";
+                if (UpdateChecker.IsNewer("0.28.9", "0.28.10.0"))
+                    return "an older publish must never read as an update";
+                if (UpdateChecker.IsNewer("banana", "0.28.10.0") || UpdateChecker.IsNewer("", "0.28.10.0"))
+                    return "unparseable feed versions must never trigger an install";
+
+                // Bundle-root detection separates the swappable install from a dev NETLOAD build.
+                string? root = UpdateChecker.BundleRootFrom(
+                    @"C:\Users\t\AppData\Roaming\Autodesk\ApplicationPlugins\GlenleyCore.bundle\Contents\Windows\CarsonCore.dll");
+                if (root == null || !root.EndsWith("GlenleyCore.bundle", StringComparison.OrdinalIgnoreCase))
+                    return "bundle DLL path did not resolve to its .bundle root: " + (root ?? "(null)");
+                return Expect(UpdateChecker.BundleRootFrom(@"C:\dev\carson_2\load\CarsonCore.dll") == null,
+                    "a dev load\\ path must NOT read as an updatable bundle install");
+            });
+
             Case(r, "field: thinking blocks survive the stream into the history (signature intact)", () =>
             {
                 JsonArray blocks = LlmClient.ParseSseForTest(new[]
@@ -2036,6 +2938,15 @@ namespace CarsonCore
                         {
                             new Point3d(144000, 1500, 0), new Point3d(144000, 5000, 0),
                         }, 150, "INT-WALLS", false);
+                        // A 1.2 m² WC-sized pocket (under the 1.5 m² room threshold) inside the
+                        // NE room — field regression: such loops were skipped SILENTLY and the
+                        // model was left guessing why its toilets never became rooms.
+                        WallBuilder.CreateAxis(tr, db, new List<Point3d>
+                        {
+                            new Point3d(146000, 3000, 0), new Point3d(147200, 3000, 0),
+                            new Point3d(147200, 4000, 0), new Point3d(146000, 4000, 0),
+                            new Point3d(146000, 3000, 0),
+                        }, 100, "INT-WALLS", false);
                         WallHealer.HealAll(tr, db);
                     });
                 }
@@ -2051,6 +2962,9 @@ namespace CarsonCore
                 int made = Before() - before;
                 if (made != 3)
                     return $"expected 3 rooms in the x≈140000 layout (corridor + 2 rooms), got {made}";
+                if (!report.Contains("NOT made into rooms") || !report.Contains("create_room"))
+                    return "the under-threshold pocket must be REPORTED with the create_room fix, " +
+                           "never skipped silently: " + Trunc(report);
                 bool corridorTyped = Txn.Run((tr, db) => RoomStore.LoadAll(tr, db)
                     .Any(x => x.Type == "corridor" && x.Boundary.Count >= 3
                               && RoomGeometry.Centroid(x.Boundary).X > 139000
@@ -2382,6 +3296,52 @@ namespace CarsonCore
                     "the door hosted on the deleted wall must not linger as an orphan record");
             });
 
+            // FIELD REGRESSION — kind=wall erased EVERY wall within tolerance of the point, not
+            // the one meant: aimed at a short scrap, it also took the exterior shell 100 mm away
+            // (well inside the 1000 mm default) plus all its hosted doors/windows, and the whole
+            // shell had to be rebuilt by hand. The contract is nearest-only, with each victim
+            // named in the result.
+            Case(r, "field: delete_objects kind=wall takes only the NEAREST wall, and names it", () =>
+            {
+                Guid longId = Guid.Empty, shortId = Guid.Empty;
+                WallReactor.Suspend();
+                try
+                {
+                    Txn.Run((tr, db) =>
+                    {
+                        longId = WallBuilder.CreateAxis(tr, db, new List<Point3d>
+                        {
+                            new Point3d(215000, 0, 0), new Point3d(221000, 0, 0),
+                        }, 200, "EXT-WALLS", false);
+                        shortId = WallBuilder.CreateAxis(tr, db, new List<Point3d>
+                        {
+                            new Point3d(215000, 300, 0), new Point3d(216000, 300, 0),
+                        }, 150, "INT-WALLS", false);
+                        WallHealer.HealAll(tr, db);
+                    });
+                }
+                finally { WallReactor.Resume(); }
+
+                bool Alive(Guid id) => Txn.Run((tr, db) =>
+                    WallBuilder.EnumerateMasters(tr, db).Any(w => w.Id == id));
+
+                // (215500,300): on the short wall's centerline, 300 mm from the long one —
+                // BOTH are inside the default tolerance; only the nearest may go.
+                string del = ToolRegistry.Execute("delete_objects", new JsonObject
+                {
+                    ["points"] = new JsonArray { new JsonArray { 215500.0, 300.0 } },
+                    ["kind"] = "wall",
+                });
+                if (del.StartsWith("error", StringComparison.OrdinalIgnoreCase))
+                    return "the nearest-wall delete failed: " + Trunc(del);
+                if (Alive(shortId))
+                    return "the aimed-at wall survived the delete";
+                if (!Alive(longId))
+                    return "the delete took the NEIGHBOURING wall too (nearest-only contract broken)";
+                return Expect(del.Contains("INT-WALLS"),
+                    "the result must NAME the deleted wall (role/length/span): " + Trunc(del));
+            });
+
             Case(r, "field: delete_objects kind=schedule removes the CCSCHED stack for good (no points needed)", () =>
             {
                 // Field failure: erased schedule tables resurrected on the next heal, and the AI
@@ -2576,8 +3536,19 @@ namespace CarsonCore
                     FloorTarget? t = FloorReader.Resolve(tr, db, "Ground", out string err);
                     return t == null ? new FloorModel() : FloorReader.Read(tr, db, t);
                 });
-                return Expect(m.Walls.Count == 1,
-                    $"expected the routed wall inside eval-L0.dwg, found {m.Walls.Count}");
+                if (m.Walls.Count != 1)
+                    return $"expected the routed wall inside eval-L0.dwg, found {m.Walls.Count}";
+
+                // FIELD REGRESSION — registering floor files used to make HOST-resident CC
+                // geometry (this eval drawing is full of it) invisible to every floor-scoped
+                // consumer at once: analyze_circulation / check_adjacency / resolve_target /
+                // draw_section all answered "No X found in the searched floor(s)" while a whole
+                // two-storey plan sat in the host. The host must appear as a searchable floor.
+                bool hostListed = Txn.Run((tr, db) =>
+                    FloorReader.All(tr, db).Any(t => t.File.Length == 0));
+                return Expect(hostListed,
+                    "host-resident walls must surface as a '(host drawing)' floor target " +
+                    "alongside the file-bound floors");
             });
         }
 
@@ -2946,6 +3917,14 @@ namespace CarsonCore
         }
 
         private static string? Expect(bool ok, string why) => ok ? null : why;
+
+        /// <summary>The fail-closed assertion helper: the engine's teaching message, or null when
+        /// nothing threw (which the caller then reports as the failure).</summary>
+        private static string? Throws(Action act)
+        {
+            try { act(); return null; }
+            catch (InvalidOperationException ex) { return ex.Message; }
+        }
 
         private static string Trunc(string s) => s.Length <= 120 ? s : s.Substring(0, 120) + "…";
     }

@@ -7,6 +7,11 @@ namespace CarsonCore
     /// Family is its generic ROLE; the preset backend registers learned blocks under the same
     /// roles, and the arrangement engine resolves a role to the best available (preset first).
     /// Add a component = add a registration here, not new code.
+    ///
+    /// LOCAL FRAME CONTRACT (see FurnishingSolver): origin at the footprint centre, +X = width;
+    /// the piece's BACK is the +Y side (headboard, backrest, cistern, tap wall) and its front
+    /// faces −Y. Wall-based placement presses +Y against the wall — a symbol drawn back-to-front
+    /// here shows up 180° rotated in EVERY plan, so keep new symbols to this contract.
     /// </summary>
     public static class ComponentCatalog
     {
@@ -46,6 +51,11 @@ namespace CarsonCore
                 p => { p.Outline(); p.InsetRect(60); });
             Reg("console", "Console table", 1200, 350, PlacementHint.AgainstWall, Furn,
                 p => { p.Outline(); p.Line(-p.HW, 0, p.HW, 0); });
+            // Stage 30 — foyer pieces: what makes the entrance a place, not a hole in a wall.
+            Reg("shoe-rack", "Shoe rack", 900, 300, PlacementHint.AgainstWall, Furn,
+                p => { p.Outline(); p.Line(-p.HW, -p.HD / 3, p.HW, -p.HD / 3); p.Line(-p.HW, p.HD / 3, p.HW, p.HD / 3); });
+            Reg("showcase", "Showcase / display unit", 1500, 450, PlacementHint.AgainstWall, Furn,
+                p => { p.Outline(); p.Line(-p.HW / 3, -p.HD, -p.HW / 3, p.HD); p.Line(p.HW / 3, -p.HD, p.HW / 3, p.HD); });
             Reg("mirror", "Mirror", 600, 40, PlacementHint.WallMounted, Furn,
                 p => { p.Outline(); p.Line(-p.HW, -p.HD, p.HW, p.HD); });
             Reg("plant", "Plant", 600, 600, PlacementHint.Free, Furn, Plant);
@@ -58,7 +68,7 @@ namespace CarsonCore
 
             // ---- kitchen ----
             Reg("kitchen-base", "Kitchen base cabinet", 600, 600, PlacementHint.AgainstWall, Furn,
-                p => { p.Outline(); p.Line(-p.HW, p.HD - 40, p.HW, p.HD - 40); });
+                p => { p.Outline(); p.Line(-p.HW, -p.HD + 40, p.HW, -p.HD + 40); }); // counter nosing at the front (−Y)
             Reg("kitchen-overhead", "Kitchen overhead cabinet", 600, 350, PlacementHint.WallMounted, Furn,
                 p => { p.Outline(); p.Line(-p.HW, -p.HD, p.HW, p.HD); p.Line(-p.HW, p.HD, p.HW, -p.HD); });
             Reg("sink", "Kitchen sink", 800, 500, PlacementHint.AgainstWall, Fixt, Sink);
@@ -120,8 +130,8 @@ namespace CarsonCore
         {
             p.Outline();
             p.Line(0, -p.HD, 0, p.HD);                          // door split
-            p.Line(-p.HW, -p.HD, 0, p.HD);                      // open-swing indicator (left)
-            p.Line(p.HW, -p.HD, 0, p.HD);                       // open-swing indicator (right)
+            p.Line(-p.HW, p.HD, 0, -p.HD);                      // open-swing indicator toward the front (−Y)
+            p.Line(p.HW, p.HD, 0, -p.HD);
         }
 
         private static void Desk(ComponentPen p)
@@ -179,8 +189,8 @@ namespace CarsonCore
         private static void Fridge(ComponentPen p)
         {
             p.Outline();
-            p.Line(-p.HW, p.HD * 0.0, p.HW, p.HD * 0.0);       // door line (across)
-            p.Line(-p.HW * 0.7, p.HD * 0.0, -p.HW * 0.7, p.HD); // handle
+            p.Line(-p.HW, p.HD * 0.0, p.HW, p.HD * 0.0);        // door line (across)
+            p.Line(-p.HW * 0.7, -p.HD, -p.HW * 0.7, p.HD * 0.0); // handle on the front half (−Y)
         }
 
         private static void Car(ComponentPen p)

@@ -329,6 +329,30 @@ namespace CarsonCore
             }
         }
 
+        /// <summary>Pieces designed to sit together (or hang above the floor): a chair tucks
+        /// under its table, a bedside table touches the bed, a counter run tiles edge to edge,
+        /// bathroom fixtures cluster — their small gaps are the arrangement, not a blocked
+        /// walking route. CLR-03 predates furnished generated plans (Stage 30); without this
+        /// exemption every real furnishing template reads as a violation.</summary>
+        private static readonly HashSet<string> Accent = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            { "chair", "bedside-table", "coffee-table", "plant", "shoe-rack", "showcase", "console" };
+        private static readonly HashSet<string> Mounted = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            { "tv", "mirror", "kitchen-overhead" };
+        private static readonly HashSet<string> KitchenRun = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            { "kitchen-base", "sink", "hob", "fridge" };
+        private static readonly HashSet<string> BathSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            { "wc", "washbasin", "shower", "bathtub" };
+
+        private static bool Companions(string a, string b)
+            => Accent.Contains(a) || Accent.Contains(b)
+               || Mounted.Contains(a) || Mounted.Contains(b)
+               || (KitchenRun.Contains(a) && KitchenRun.Contains(b))
+               || (BathSet.Contains(a) && BathSet.Contains(b))
+               // The wardrobe fronts the bed across the dressing gap — that gap IS the
+               // arrangement (the reference plans run 400-500 mm there), not a blocked route.
+               || (a.Equals("wardrobe", StringComparison.OrdinalIgnoreCase) && b.StartsWith("bed-", StringComparison.OrdinalIgnoreCase))
+               || (b.Equals("wardrobe", StringComparison.OrdinalIgnoreCase) && a.StartsWith("bed-", StringComparison.OrdinalIgnoreCase));
+
         private static void FurnitureGaps(FloorModel m, List<KbRule> kb, ClearanceReport rep)
         {
             double min = KbVal(kb, "CLR-03", "min_gap_mm", 600);
@@ -336,6 +360,8 @@ namespace CarsonCore
             for (int i = 0; i < furn.Count; i++)
                 for (int j = i + 1; j < furn.Count; j++)
                 {
+                    if (Companions(furn[i].Family, furn[j].Family))
+                        continue;
                     double gap = PlacementGeometry.RectGap(
                         PlacementGeometry.RectCorners(furn[i].Position, furn[i].W, furn[i].D, furn[i].Rotation),
                         PlacementGeometry.RectCorners(furn[j].Position, furn[j].W, furn[j].D, furn[j].Rotation));

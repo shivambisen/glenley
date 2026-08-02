@@ -35,7 +35,8 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCSHEETS` | **Publish a plot-ready sheet set** into a NEW dwg beside the drawing (`<drawing>-sheets.dwg`): a cover sheet (project title + sheet index), one titled plan sheet per floor (the plan **xref'd** in through a locked viewport at a standard scale), and a schedules sheet (door/window/stair/room tables). Generic title block on every sheet — each field (PROJECT, CLIENT, SCALE, DATE, DRAWN BY, SHEET NO) is an **editable text placeholder**. The drawing itself is untouched; re-running regenerates the sheet file (a non-Glenley file at that path is never overwritten). Also the `export_sheets` AI tool. |
 | `CCPLACE` | Place a furnishing **component** by role (bed-double, sofa, wc, car…): resolves the role to the best catalog entry (**learned preset first, procedural fallback**), pick insertion point + rotation, draws the plan symbol on its furniture layer. |
 | `CCPRESETIMPORT` | Learn a **single preset block** into the catalog — pick an existing named block *or* a `.dwg/.dxf` file → **measures its footprint** → routes it to a role. `CCPLACE`/furnishing then prefer it over the procedural symbol. |
-| `CCLIBIMPORT` | **Batch-import a whole block library** (`File` = a `.dwg/.dxf`; `Current` = the open drawing). Every block is **auto-routed by name** to a role (sofa, wc, bed, car…), its footprint measured, and registered as a learned preset. Plan symbols only — elevations, doors, stairs and annotation are skipped (drawn by their own tools). |
+| `CCLIBIMPORT` | **Batch-import a whole block library** (`File` = a `.dwg/.dxf`; `Current` = the open drawing). Every block is **auto-routed by name** to a role (sofa, wc, bed, car, sink, hob/cooktop, fridge, wardrobe…), its footprint measured, and registered as a learned preset. Plan symbols only — elevations, doors, stairs and annotation are skipped (drawn by their own tools). A `File` import is **remembered machine-wide** (Stage 32): every later furnish/generate in any drawing auto-loads the library's presets. |
+| `CCPRESETROT` | **Teach a learned preset which way it faces** (Stage 32): pick a placed preset → its block turns a quarter (90°) — the correction **persists with the preset** (every future placement in every drawing) and all placed instances redraw. Run again for further quarter turns. Procedural symbols never need it (they follow the back-to-wall convention). |
 | `CCLIBREPORT` | Dry-run of the auto-router over the current drawing's blocks — prints where each block *would* route (by role) and what's skipped, **without importing**. |
 | `CCCOMPONENTS` | List every component role, its procedural footprint + placement hint, and whether a learned preset is routed to it (★). |
 | `CCROOM` | Pick a point inside an enclosed space → traces the closed loop of CC walls around it → creates a **Room** (boundary polygon on `A-AREA`, optional name + type, and the openings on its boundary). |
@@ -63,6 +64,8 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | *(rooms auto-update)* | When a bounding wall moves, each room **re-traces its boundary** and the area/tag update (via the heal cycle). |
 | *(CCSWAP / double-click a component)* | Property editor with a **live plan preview** of the selected variant — switch between catalog variants (**learned preset ↔ procedural**) and edit **rotation** + **size %**; regenerated in place. |
 | `CCAGENT` | Open the **Glenley AI chat palette** (WebView2, monochrome): streamed Claude chat with per-message **token/cache badges**, a **provider toggle** (Claude subscription ↔ billed API key) and a live **drawing summary** as context. Since **Stage 17 it ACTS**: the model calls the registered CC command tools (walls, columns, sections, elevations, doors/windows, rooms, furnish, stairs, beams/slabs, hatch, dims/tags) in a multi-round **agentic loop** — dry-run first, confirm, execute, **self-verify** — with every tool call shown as a ✓/✗ chip in the transcript. |
+| `CCADMIN` | **Gateway mode only.** Sign in to the gateway's admin dashboard (`/admin`) from your browser — bridges the palette's own Google session across (no token to paste), opens the dashboard already signed in. 403s if your account isn't in the gateway's `ADMIN_EMAILS`. |
+| `CCUPDATE` | **Self-serve update** (gateway mode, bundle installs): check the gateway's update feed, download + sha256-verify the newest published bundle and swap it into the installed `GlenleyCore.bundle` — AutoCAD keeps running the old build (locked DLLs rename aside as `*.ccold`), the new version loads at the next start. The palette does the same on its own: it checks once when opened and shows an **UPDATE — INSTALL** bar when a newer bundle is published (publishing runbook: `server/README.md`). Dev NETLOAD builds are refused (git pull + build instead). |
 | `CCINDEX` | Build/refresh the **Building Index** over **all project files** (host + side-loaded floors/components): every CC object → `{handle, file, level, type, layer, room, bbox, params, provenance}` + a short description embedded **locally** for NL retrieval. `Update` (default) rescans only **stale** files (tracker-touched or changed on disk), `Rebuild` scans all, `Status` reports staleness. Persists to `<host>.ccindex.json`. |
 | `CCINDEXQ` | Query the index from the command line (the target finder's API): `level=1 type=stair`, `type=door room=kitchen`, `file=L2`, `top=10`, plus free words as a **semantic text query** over the descriptions. |
 | `CCFLOORREAD` | **Read a floor through the xref** (Stage 16A): resolve a floor ("ground", `L2`, a level index/name; Enter = the active floor file) → its source DWG is side-loaded and the REAL contents print — walls with centerlines/widths, rooms with areas, doors/windows resolved onto their walls, stairs, columns, structure, fixtures — without opening the file. The chat palette does the same automatically when a message mentions a floor, so the AI sees inside the xref instead of "one block reference". |
@@ -84,9 +87,11 @@ An AutoCAD plugin for YQArch-style architectural drafting (metric / millimetres)
 | `CCADOPT` | **Adopt a non-Glenley DWG as CC objects** (Stage 24): scan the active drawing (`All`/`Selection`) or a side-loaded `File` — double-line walls recover from parallel-line pairs at their **measured** widths, single lines via the Stage-22 path, columns/swings/blocks/labels via the shared classifier; collinear runs **merge into one wall** through junctions and across door gaps, EXT/INT comes from **loop adjacency**, enclosed loops become named rooms, dimensions verify the recovered geometry, source layers map to standards. Already-built objects are skipped — **re-running is idempotent**. Review/build via `CCINGESTREVIEW` / `CCINGESTBUILD`; unknown geometry is flagged, never dropped. |
 | `CCADOPTTEST` | Draw the built-in **vanilla 2BHK** (every wall as two plain face lines, swings, labels, true dims, a column square, a `MYSTERY-01` block) and adopt it — the Stage-24 acceptance loop. |
 | `CCCIRC` / `CCCIRCTEST` | **Circulation & connectivity analysis** (Stage 26): `CCCIRC` builds the deterministic room/door graph for every floor (entrance, rooms, corridors, stair as nodes; doors as edges, probed through the real wall faces) and prints the report — per-room **reachability from the entrance**, the **narrowest width** along each best route (widest-bottleneck routing), **room-through-room** detection (en-suite excepted), **dead-end corridors**, corridor/door widths vs the **KB minimums**, stair reachability per floor + the multi-storey **vertical-link** summary — every violation citing its KB rule id; failing rooms/doors ghost-highlight transiently. The AI calls the same engine as the read-only `analyze_circulation` tool. `CCCIRCTEST` runs the built-in sample plans (healthy 2BHK, blocked room, through-room, 800 mm corridor, dead end) through the engine — no drawing needed. |
-| `CCDETECTROOMS` | **Rooms from the wall graph** (field fix): walks the CC wall centerlines (the Stage-22 planar-face machinery — view-independent, exact, headless-safe), finds every enclosed loop ≥ 1.5 m² with no room yet and creates it as a room record + boundary + area tag + its boundary doors; **corridor-shaped loops are typed `corridor`** (a stated default). Idempotent — re-running fills only new loops. The AI's `detect_rooms` tool is the same engine (with floor routing); it is the step that turns a freshly drawn wall layout into rooms the circulation/adjacency analyses and furnishing can read. |
+| `CCDETECTROOMS` | **Rooms from the wall graph** (field fix): walks the CC wall centerlines (the Stage-22 planar-face machinery — view-independent, exact, headless-safe), finds every enclosed loop ≥ 1.5 m² with no room yet and creates it as a room record + boundary + area tag + its boundary doors; **corridor-shaped loops are typed `corridor`** (a stated default), and smaller enclosed pockets (a 1.1 m² WC) are **reported by size and centre with the `create_room` fix** instead of skipped silently. Idempotent — re-running fills only new loops. The AI's `detect_rooms` tool is the same engine (with floor routing); it is the step that turns a freshly drawn wall layout into rooms the circulation/adjacency analyses and furnishing can read. |
 | `CCDESIGNCHECK` / `CCPLACETEST` | **Placement scoring + adjacency + clearances** (Stage 27): `CCDESIGNCHECK` runs the **adjacency check** (the KB's desired-adjacency matrix per building type vs the plan's real door/wall topology — "toilet opens into the kitchen" [ADJ-02], "kitchen not near dining" [ADJ-01]) and the **clearance/offset checks** (door swings that cannot open 90° on any hinge [CLR-02], sliver wall offsets [CLR-04], plot **setbacks** when a SITE/BOUNDARY polyline exists [CLR-01], furniture gaps from real catalog footprints [CLR-03]) over every floor, with measured mm values; failures ghost-highlight. The AI drives the same engines via the read-only `check_adjacency` / `check_clearances` / `score_placement` tools — the last one **scores candidate locations** (stair/room/column…) per aspect (reachability, centrality, fit, not-blocking-openings, grid alignment, vertical stacking) and can **auto-generate ranked candidates** from the plan's public rooms; analysis only, nothing placed. `CCPLACETEST` runs the built-in sample plans through all three engines — no drawing needed. |
 | `CCPROPOSE` / `CCPROPOSEPICK` / `CCPROPOSECLEAR` | **Advisory propose-and-place** (Stage 28): `CCPROPOSE` ghosts ranked stair placements (footprint rectangles + centre stars, transient) and prints the **advisory brief** — recommendation with the per-aspect why (rules cited, values measured), pros/cons, alternatives; **nothing is built**. `CCPROPOSEPICK` places one option after an explicit Yes (checkpointed); `CCPROPOSECLEAR` discards. In chat the brain uses the same session via `propose_placements` (ghosts + brief) and the **confirm-gated** `place_proposal` — which refuses without a session, without the user's pick, or without `confirm=true`, and places the pick at the proposal's exact stored coordinates through the deterministic stair/column engine. |
+| `CCLAYOUTTEST` / `CCCRITIQUE` | **Generative residential layout + plan critique** (Stages 29-30): `CCLAYOUTTEST` solves the built-in 2BHK brief through the deterministic layout engine — program synthesis (authored standards table: target areas, minima, zones, plumbing) → zoned plan (living+balcony fronting, dining hub distributing through a **compact corridor stub** (~4%, never a full-width band), master/outer bedroom at full depth, one back-to-back wet toilet column, corner-hinged doors, windows) → **furnished** (beds/wardrobes/sofa/dining set/kitchen run/WC fixtures + a foyer shoe-rack/showcase at the entrance) — and **stages it all as ghost candidates** in the standard ingest session (review with `CCINGESTREVIEW`, build with `CCINGESTBUILD`; nothing is built unreviewed). The palette drives the same engine via `generate_layout` for any "design a house / N-BHK" brief. `CCCRITIQUE` scores the plan as built (PASS/WARN/FAIL): **grid-itis** (different programs at near-identical sizes), stretched proportions, habitable rooms without daylight [ROOM-02], scattered plumbing [ADJ-04], bedrooms straight off the living [ADJ-03], **circulation share** (corridor % of floor), plus the full circulation/adjacency/clearance roll-up — every finding measured and carrying its fixing call; the AI twin is `critique_plan`. |
+| `CCLAYERSYNC` | **Re-apply the standard layer palette** (Stage 31) to every standard layer that already exists in the drawing (colors + linetypes; lock states untouched). `EnsureLayer` itself never recolors — this is the explicit upgrade path for drawings created before a palette change. |
 | *(palette brain icon)* / `CCBRAINKB` | **Architect Brain** (Stage 25): the brain icon in the chat palette toggles architect mode on/off (per session, off by default). On → the architect persona wraps the executor prompt and the **rules KB** loads: design questions ("is this stair wide enough?", "can the toilet open into the kitchen?") get **advisory, plan-grounded answers where every judgement cites its rule id + the measured value** (`stair width 1000 >= min 900 [STAIR-01]`). Off → plain executor/finder. `CCBRAINKB` creates/opens the editable KB override (`%LocalAppData%\CarsonCore\architect-rules.json`, seeded from the built-in rules) — **add or re-tune rules with no recompile**; a broken file falls back to the built-ins with a visible note. |
 | `CCFIND` / `CCFINDCLEAR` | **Target finder dry-run** (Stage 16B): a natural-language request → a `ResolvedIntent` with REAL counts + locations, **no changes made**. "add a column at every junction and corner of the ground floor" → loads `2bhk-L0.dwg`, runs the **wall-graph analysis** (corners / T-junctions / X-crossings / endpoints from the same centerline masters the healer unions) and reports "6 corners + 4 T-junctions = 10 candidate points", each carried in `targetPoints`, highlighted with **transient** markers (never in the DWG — `CCFINDCLEAR` erases). Rooms ("the kitchen on L1") and named objects resolve too; a singular "the staircase" matching several **asks which** (ranked active-floor first); a nonexistent target reports not-found. Prints the intent JSON (files, handles, points, proposed tool-call/lisp path, confidence) — the exact contract the executor stage consumes. The chat palette runs the same resolver on action-like messages and presents the dry-run. |
 
@@ -332,18 +337,27 @@ credentials**. Setting `CARSON_GATEWAY_URL` (env, or `HKCU\Software\CarsonCore\G
 switches `LlmClient` to POST every turn to the **Glenley Gateway** (`server/` — ASP.NET Core in
 Docker, one `docker compose up -d --build` on EC2), authenticated by **Google Sign-In**
 (`Ai/GoogleAuth.cs`: browser consent → loopback redirect → PKCE; the palette header grows a
-**SIGN IN / account** chip). The gateway verifies the id_token against a dev **allowlist**,
-attaches the upstream credentials it alone holds (dev: the Claude Code subscription login on the
-EC2 box, auto-refreshed; launch: `CARSON_UPSTREAM=api` + `ANTHROPIC_API_KEY`), relays the SSE
-stream back **byte-for-byte** (client streaming/caching/badges unchanged), and **logs every
-request** — SQLite summary rows (who/when/model/tokens/duration/outcome, browsable via
-`GET /v1/requests`) plus full per-day JSONL bodies for exact replay. Unset `CARSON_GATEWAY_URL`
-and the old direct dev connection (SUB/API) still works. Setup runbook: `server/README.md`.
+**SIGN IN / account** chip). The gateway verifies the id_token's signature/issuer/audience —
+**chat itself has no email allowlist**, by design (see `server/README.md`) — attaches the
+upstream credentials it alone holds (dev: the Claude Code subscription login on the EC2 box,
+auto-refreshed; launch: `CARSON_UPSTREAM=api` + `ANTHROPIC_API_KEY`), relays the SSE stream back
+**byte-for-byte** (client streaming/caching/badges unchanged), and **logs every request** —
+SQLite summary rows (who/when/model/tokens/duration/outcome) plus full per-day JSONL bodies for
+exact replay. Unset `CARSON_GATEWAY_URL` and the old direct dev connection (SUB/API) still works.
+Setup runbook: `server/README.md`.
+
+**Admin dashboard** (`GET /admin`, gated separately by `ADMIN_EMAILS`): every user's request
+history in one page — summary cards, per-user rollup, filterable recent-requests table. Sign-in
+is one AutoCAD command, `CCADMIN` — it bridges the palette's own Google session into the browser
+(mints a one-time code, opens the browser already signed in) rather than a copy-pasted token,
+since the plugin's OAuth client is Desktop-app type and can't run a normal browser "Sign in with
+Google" button. `AdminAuth.cs` / `AdminSession.cs` / `AdminPage.cs`, command in `AgentCommands.cs`.
 
 Test: deploy per `server/README.md`, `curl /health` → `upstream_readiness: ready`; set the three
 env vars on a dev machine, restart AutoCAD → `CCAGENT` header shows `gateway · <model>` and SIGN
 IN; sign in (browser round-trip lands back in the palette as a note) → ask anything → streamed
-answer; `GET /v1/requests` shows the logged row with your email and token counts.
+answer. `CCADMIN` → browser opens to `/admin` already signed in (if the account is in
+`ADMIN_EMAILS`) showing that turn's row in the requests table.
 
 ## Installing / publishing the plugin (autoloader bundle)
 
@@ -355,15 +369,16 @@ and all. Tooling in `deploy/`:
 - `deploy\make-bundle.ps1` — Release build → `deploy\out\GlenleyCore.bundle` +
   `GlenleyCore-<version>.zip` (version stamped from the csproj; this zip is the publishable
   artifact, attached to a GitHub Release per version).
-- `deploy\install.ps1` — installs the bundle for the current user (builds it first when run
+- `deploy\Core.ps1` — installs the bundle for the current user (builds it first when run
   from a clone; also accepts an extracted release zip), sets the three gateway env vars
-  (`-SkipEnv` to leave them), and checks for the WebView2 runtime. `deploy\uninstall.ps1`
-  removes it.
+  (`-SkipEnv` to leave them), and checks for the WebView2 runtime. `deploy\UninstallCore.ps1`
+  removes it. `install.cmd`/`uninstall.cmd` are the double-click launchers for these (Windows
+  opens a bare `.ps1` in Notepad instead of running it).
 - **Never NETLOAD `load\CarsonCore.dll` on a machine with the bundle installed** — the double
   load makes every command name a duplicate, and duplicate registration aborts silently.
   Dev boxes use NETLOAD, tester/user boxes use the bundle: pick one per machine.
 
-Test: `deploy\make-bundle.ps1` → zip appears with the csproj version; `deploy\install.ps1` (with
+Test: `deploy\make-bundle.ps1` → zip appears with the csproj version; `deploy\Core.ps1` (with
 AutoCAD closed) → start AutoCAD 2024 → `CCPING` answers without any NETLOAD → `CCAGENT` opens
 the palette → SIGN IN → a turn streams through the gateway.
 
@@ -904,6 +919,179 @@ all three gates (no session / no confirm / bad option — each refuses and teach
 drawing-backed flow at x≈120000: propose builds nothing, the confirmed pick builds exactly one
 stair whose path midpoint equals the stored option point, and the session closes.
 
+## Generative residential layout + plan critique (Stage 29)
+
+*"Design a 2BHK"* no longer yields an LLM-improvised equal grid (the field failure this stage
+fixes): the palette routes residential briefs (1–4 BHK) through a **deterministic layout
+engine**, and a **deterministic critic** scores any plan's design quality.
+
+- **Program synthesis** (`ResidentialProgram`): the brief (bhk, optional footprint / toilets /
+  extras balcony·study·utility) expands into an explicit room program from an authored standards
+  table — target areas, minimum sizes (consistent with KB ROOM-01, eval-asserted), preferred
+  proportions, zone (public/private/service), daylight and plumbing traits, en-suite attachment
+  as data. The table is the per-room-type design knowledge the LLM previously improvised.
+- **Layout solver** (`LayoutSolver.Solve`): a zoned two-band guillotine — public band (living |
+  dining hub | kitchen with the utility carved off its front) along the entrance edge, a
+  ≥1000 mm corridor spine, private band (master at the corner, ONE wet toilet column beside it —
+  cells back-to-back, the common WC on the corridor, en-suites doored from their bedrooms — then
+  bedrooms/study; the band depth always fits its tallest room minimum). Doors (incl. wide cased
+  openings for the open living↔dining↔corridor connections) and windows (every habitable room
+  lights from its own frontage; wet rooms get ventilators) are placed with jamb/hosting safety
+  margins. Pure arithmetic — no RNG, no LLM: the same brief always solves to the identical plan.
+  Fail closed: an impossible footprint or program throws teaching the derived minimum, and the
+  solver **re-reads its own output through the critic and refuses to stage a FAIL**.
+- **Staging, never building**: the solved plan becomes ACCEPTED candidates in the standard
+  ingest session (`generate_layout` / `CCLAYOUTTEST`) — ghosts + listing; adjust via
+  `ingest_review`/`ingest_stage`; materialize only via the confirm-gated `ingest_build` (walls
+  healed, openings hosted, rooms recorded — no detect_rooms needed). A successful generated
+  build appends the QUALITY GATE instruction to run the critique. `generate_layout` refuses to
+  discard an unbuilt staging session unless `replace=true`.
+- **Plan critique** (`PlanCritique.Run`, `critique_plan` / `CCCRITIQUE`): deterministic and
+  scored (PASS/WARN/FAIL, 100-point scale): **grid-itis** — habitable rooms of different
+  programs at near-identical sizes, the signature of a machine-made grid — FAILs; stretched
+  **proportions** vs the program table warn; missing **daylight** (ROOM-02: exterior frontage +
+  a window or balcony door) FAILs for bedrooms/living; **scattered plumbing** [ADJ-04] and
+  **bedroom-off-living zoning** [ADJ-03] warn; circulation / adjacency / clearance violations
+  from the Stage 26–27 engines roll up into the same report. Every finding carries the measured
+  value and the fixing call; FAIL points ghost-highlight.
+
+Non-goals honoured: residential briefs only (anything else refuses with the manual draw_wall
+route), rectangular envelopes, no walk-in store yet (teaching error), one floor per call
+(setup_project still owns the multi-storey structure).
+
+Test: `CCLAYOUTTEST` → the sample 9600×8600 2BHK stages as ghosts (living largest, entrance +
+cased corridor opening at the hub, kitchen+utility at the wet end, master en-suite back-to-back
+with the common WC, every habitable room windowed); `CCINGESTREVIEW` → `CCINGESTBUILD` →
+`CCCRITIQUE` reads PASS. In the palette: *"design a 2BHK"* → `generate_layout` stages the plan
+and the reply walks the rooms; after the go-ahead + build, `critique_plan` runs. Headless: the
+eval's `layout:`/`critique:` cases assert the program table's KB-consistency, every room at or
+above its floor, zero circulation violations, the anti-grid size spread, the back-to-back wet
+column, per-room windows, opening-hosting safety, determinism, fail-closed briefs — and that the
+critic PASSes the solver's own output while FAILing a naive equal grid by name (grid, daylight,
+plumbing, zoning).
+
+## Field fixes round 3 — orientation, presets, drafting polish (Stage 32)
+
+Seven field complaints against the built Stage-31 output, each traced to an engine defect:
+
+- **The orange room boundary is hidden.** The A-AREA polyline crosses every door/cased opening,
+  so on screen it read as "the wall is still there". A-AREA is now **off by default** (the
+  boundary stays in the drawing for the tools); `CCLAYERSYNC` re-hides it in existing drawings.
+  Visibility only ever syncs in the quieter direction — a layer the user turned off is never
+  force-shown.
+- **The back-to-wall orientation contract.** Fixture/furniture symbols draw their BACK on the
+  local +Y side (headboard, sofa backrest, WC cistern, basin tap), but the solver rotated
+  wall-placed pieces by the bare edge angle — pressing the FRONT to the wall: the field's
+  "toilet seats 180° rotated", basins facing the wall, bed heads off the wall. Every wall-based
+  rule (AgainstWall / WallMounted / CounterRun / Corner / bed-Centered) now rotates by edge
+  angle + π, perimeter chairs face their table, and the contract is documented in
+  `ComponentCatalog`/`FurnishingSolver`. Beds sit with their headboard ON the wall.
+- **Tags are glyph-safe.** simplex.shx has no ×/² — they rendered as `?`. Dims read
+  `3.60 x 4.20 m`, areas `18.27 sq.m` (ASCII only, asserted by the eval).
+- **Dims prefer the 0.5 m grid.** Slice widths, the public band depth, the toilet column and
+  the kitchen's clear depth land on 500 mm multiples when the program's minima allow —
+  `2.63 x 4.43` becomes `2.5 x 4.5`, a dimension a builder sets out. The preference is SOFT:
+  if rounded dims cannot satisfy the minima or the self-critique, the exact dims ship with a
+  note ("rounding preference was dropped").
+- **The preset library is a system, not a one-drawing import.** Learned presets live
+  per-drawing, so fresh drawings fell back to procedural squares even though the user owns a
+  beautiful library. `CCLIBIMPORT → File` now remembers the library machine-wide
+  (`%LOCALAPPDATA%\CarsonCore\preset-library.txt`); every furnish/generate/build entry point
+  auto-imports it into a drawing that has no presets yet (never headless — the eval stays
+  deterministic). The name router learned the kitchen vocabulary (sink, hob/stove/cooktop,
+  fridge, wardrobe, mirror, shower, TV, shoe rack, showcase…), and a library block routed to
+  `kitchen-counter` **replaces the itemized base-run/sink/hob/overheads** in the kitchen
+  template (the fridge stays separate) via preset-only template items.
+- **Furnishing draws in a skin tone.** A-FURN/A-FLOR-FIXT/A-EQPM default to ACI 31 (warm tan)
+  — white furniture merged into the white walls. `CCLAYERSYNC` upgrades existing drawings.
+- **`CCPRESETROT` teaches a preset its facing.** A library block's authored orientation is
+  arbitrary and raw linework cannot reveal its front — so the user picks a placed preset and
+  turns it a quarter at a time; the correction persists WITH the preset (footprint W/D swap
+  under odd quarters, preview + all placed instances redraw, stored in the NOD record).
+
+Test: `CCLAYOUTTEST` → build: bed headboards and WC cisterns against their walls, tags read
+`Kitchen 2.50 x 4.50 m` style with no `?`, no orange boundary lines, furnishing in the warm
+tone. `CCLIBIMPORT → File` a library, then `generate_layout` in a NEW drawing: the presets
+auto-load (the tool reply says so) and a kitchen-counter preset replaces the itemized run;
+`CCPRESETROT` on a wrong-facing preset fixes every instance and persists. Headless: the eval's
+Stage-32 cases assert the WC/chair orientation math, the 0.5 m grid on the sample 2BHK, the
+RotDeg persistence + footprint swap, the kitchen preset-preference expansion, the remembered
+library round-trip, the router vocabulary, and the hidden-A-AREA + skin-tone palette contract.
+
+## Field fixes round 2 — drafted-plan polish (Stage 31)
+
+Five field complaints against the user's hand-drafted reference, each fixed in the engine:
+
+- **Cased openings are OPENINGS.** Candidates carry an opening `TypeKey`; the generated
+  living↔dining and hub↔corridor connections build as the `opening` door type (jamb reveals
+  only — no leaf, no arc) instead of absurd 1.2-1.5 m single-swing doors, and the balcony
+  french door builds as `double-swing`. `ingest_stage` accepts `type_key` so review fixes can
+  request them too.
+- **Tags read like a drafter wrote them.** Room NAME alone (type only when unnamed — never
+  "Master Toilet · Toilet / Bath"), second line `3.60 × 4.20 m` for rectangular rooms (the
+  builder's number) with the area only for irregular shapes, height 1.5×AnnotationScale (was
+  2.5×), SIMPLEX drafting font via the new `CARSON-ANNO` text style.
+- **The drafted palette.** A-FURN/A-FLOR-FIXT/A-EQPM/A-ANNO default to white (7) so furnishing
+  and labels read as quiet linework; doors stay cyan, glazing blue. `EnsureLayer` remains
+  creation-only — the new `CCLAYERSYNC` command re-applies the standard palette to an EXISTING
+  drawing's standard layers on demand.
+- **Furniture follows a moved wall.** `RoomBuilder.RefreshDb` (every heal + both edit_wall
+  paths) now re-homes ONLY the pieces whose footprint fell outside the re-synced boundary —
+  through the furnishing solver, with door swings and the room's still-valid pieces as
+  keep-outs. Deleted furniture stays deleted (no template re-solve), unmovable pieces stay put
+  and are REPORTED in the tool result/editor ("no clear spot for fridge — move or delete it
+  manually").
+- **The balcony is outside.** The exterior loop notches around the balcony: the living↔balcony
+  line becomes the real 230 exterior wall carrying the french door, and the balcony's open
+  west+front edges carry a 100 mm railing.
+
+Test: regenerate the sample 2BHK (`CCLAYOUTTEST` → build): cased gaps between living/dining/
+corridor, a railed balcony outside the envelope, clean `name + L×W m` tags in SIMPLEX.
+`CCLAYERSYNC` on an older drawing flips furnishing/labels to the drafted palette. Ask the
+palette to shift a furnished room's wall: the furniture follows (or the reply names the piece
+that could not fit). Headless: the eval's Stage-31 cases assert the typed openings after a real
+build, the tag format on a side database, the palette table + CCLAYERSYNC re-sync, the balcony
+notch/railing/EXT french-door host, and the edit_wall furniture re-home with a no-churn bed.
+
+## Space-efficient layouts — corridor stub, auto-furnishing, foyer (Stage 30)
+
+The field critique of Stage 29's output against the user's reference plan named four gaps, all
+fixed in the engine:
+
+- **The corridor is a STUB, not a band.** The full-width corridor burned ~11 m² (~15% of the
+  floor). Now the master and the outermost bedroom run the full private depth to the spine wall,
+  and circulation shrinks to a compact stub under the toilet column, fed from the dining hub
+  through a cased opening — ~3 m² (~4%) on the sample 2BHK, the reclaimed area absorbed by the
+  bedrooms. The critique gained a **circulation-share** check (Warn > 12%, Fail > 18%) that
+  would have flagged the old output.
+- **Plans come FURNISHED.** The solver runs every room through the Stage-10 furnishing engine
+  (`FurnishingSolver` — pure, door swings baked as keep-out rects): beds + wardrobes + bedside
+  tables, sofa/TV/coffee table, dining set, the kitchen counter run with sink/hob/fridge, WC
+  fixtures — all staged as reviewable furniture ghosts and built with `RoomId` ownership so
+  furnish_room/delete flows treat them like CCFURNISH output. Pieces that don't fit are skipped
+  with an honest note, never overlapped. `ClearanceCheck` learned **companion pairs** (a chair
+  tucks under its table, the bedside touches the bed, the counter run tiles, the wardrobe fronts
+  the bed across the dressing gap) so furnished plans aren't spammed with CLR-03 noise while a
+  real walking-gap violation (sofa 400 mm from the dining table) still fires.
+- **The entrance is a foyer.** New catalog pieces `shoe-rack` and `showcase` land beside the
+  entrance door against its wall, beyond the swing — and the entry room's furnishing respects
+  them.
+- **Balcony standard, corner-hinged doors.** 2BHK+ briefs get the balcony by default
+  (`no-balcony` opts out); it fronts the plan and the entrance hops to the side wall by the
+  foyer. Interior doors hinge near corners (jamb-safe, hosting-safe) so furniture walls stay
+  unbroken — the reference plan's pattern.
+
+Non-goals honoured: same residential scope as Stage 29; utility/balcony/corridor stay
+unfurnished (no templates — honest note); no multi-storey change.
+
+Test: `CCLAYOUTTEST` → the staged 2BHK now shows the stub corridor (~3 m²), full-depth
+bedrooms, furniture ghosts in every room and the shoe rack beside the side entrance;
+`CCINGESTBUILD` → `CCCRITIQUE` reads PASS with circulation share within bounds. Headless: the
+eval's new `layout:`/`clearance:`/`critique:` cases assert the ≤8% share, full-depth bedrooms,
+balcony default + opt-out, the side entrance with the dining window kept, every furniture role
+resolving and sitting inside its room, corner-hinged doors, companion exemptions vs a real
+violation, and the corridor-heavy Warn.
+
 ## Sheet-set export — publish to print (field ask)
 
 *"Export this / prepare the sheet"* now has a deterministic answer (`SheetSet.cs`,
@@ -983,10 +1171,10 @@ carson_2/
    ├─ ComponentCatalog.cs      # procedural furniture/fixture library (registrations)
    ├─ ComponentData.cs         # ComponentRecord + CARSON_COMPONENTS store
    ├─ ComponentBuilder.cs      # draw/erase/regenerate a placed component
-   ├─ PresetBackend.cs         # PresetBlockType + import/measure + persist + role routing
+   ├─ PresetBackend.cs         # PresetBlockType (+RotDeg facing fix) + import/measure + persist + role routing + PresetLibrary (remembered library, auto-import)
    ├─ PresetAutoRouter.cs      # name-based library auto-classifier + batch import
    ├─ ComponentPreview.cs      # PreviewPen + GDI plan-preview for the component editor
-   ├─ ComponentCommands.cs     # CCPLACE / CCPRESETIMPORT / CCLIBIMPORT / CCCOMPONENTS / swap
+   ├─ ComponentCommands.cs     # CCPLACE / CCPRESETIMPORT / CCLIBIMPORT / CCPRESETROT / CCCOMPONENTS / swap
    ├─ RoomData.cs              # RoomRecord + CARSON_ROOMS store + polygon math
    ├─ RoomBuilder.cs           # boundary trace + draw + boundary doors + reactive refresh
    ├─ RoomDetect.cs            # field fix — rooms from the wall-graph loops (view-independent) + CCDETECTROOMS
@@ -1029,7 +1217,8 @@ carson_2/
       ├─ chat.html             # embedded monochrome chat UI
       ├─ DrawingSummary.cs     # live "what's in this drawing" context block
       ├─ MainThread.cs         # background->AutoCAD-main-thread marshal
-      ├─ AgentCommands.cs      # CCAGENT
+      ├─ AgentCommands.cs      # CCAGENT, CCADMIN (bridges the plugin's Google session into the admin dashboard), CCUPDATE
+      ├─ UpdateChecker.cs      # self-serve updates — gateway feed check + sha256-verified bundle swap
       ├─ BuildingIndex.cs      # Stage 15 — cross-file object index + local embeddings + query API
       ├─ IndexTracker.cs       # Stage 15 — dirty-marking reactor (add/move/edit/delete)
       ├─ IndexCommands.cs      # Stage 15 — CCINDEX / CCINDEXQ
@@ -1051,7 +1240,10 @@ carson_2/
       ├─ architect-rules.json  # Stage 25 — the shipped rules KB (embedded; override via CCBRAINKB)
       ├─ Circulation.cs        # Stage 26 — room/door connectivity graph + checks + CCCIRC/CCCIRCTEST
       ├─ Placement.cs          # Stage 27 — placement scoring, adjacency + clearance checks, CCDESIGNCHECK/CCPLACETEST
-      └─ Advisor.cs            # Stage 28 — advisory brief + proposal session + confirm-gated place, CCPROPOSE*
+      ├─ Advisor.cs            # Stage 28 — advisory brief + proposal session + confirm-gated place, CCPROPOSE*
+      ├─ ResidentialProgram.cs # Stage 29/30 — brief → room program (authored standards table)
+      ├─ LayoutSolver.cs       # Stage 29/30 — zoned solver: corridor stub, furnishing, foyer + CCLAYOUTTEST
+      └─ PlanCritique.cs       # Stage 29/30 — scored critique (grid/proportion/daylight/plumbing/zoning/circulation-share) + CCCRITIQUE
     eval/
       └─ run-eval.ps1          # Stage 20 — headless accoreconsole runner (exit 0 = green)
 ```

@@ -136,7 +136,10 @@ namespace CarsonCore
                         {
                             Id = Guid.NewGuid(),
                             Family = family,
-                            TypeKey = TypeCatalog.Default(family)?.Key ?? "",
+                            // The candidate may name its type (a CASED opening must not grow a
+                            // single-swing leaf — Stage 31 field fix); else the family default.
+                            TypeKey = c.TypeKey.Length > 0
+                                ? c.TypeKey : TypeCatalog.Default(family)?.Key ?? "",
                             HostId = host,
                             PosDist = pos,
                             Width = width,
@@ -181,7 +184,9 @@ namespace CarsonCore
                         c.BuiltId = rec.Id;
                     }
 
-                    // 6) Furniture — Type Catalog / learned presets by role.
+                    // 6) Furniture — Type Catalog / learned presets by role. Each piece is owned
+                    //    by the room built around it (Stage 30) so the furnish_room/delete-by-room
+                    //    flows treat generated furniture exactly like CCFURNISH output.
                     foreach (Candidate c in plan.Where(c => c.Kind == CandidateKind.Furniture))
                     {
                         IComponentType type = PresetRouting.Resolve(c.Role);
@@ -190,6 +195,9 @@ namespace CarsonCore
                             c.BuildError = $"no catalog entry for role '{c.Role}' — retype it in review";
                             continue;
                         }
+                        Candidate host = plan.FirstOrDefault(rc => rc.Kind == CandidateKind.Room
+                            && rc.BuiltId != Guid.Empty && rc.Path.Count >= 3
+                            && RoomGeometry.Contains(rc.Path.Select(S).ToList(), S(c.Center)));
                         var rec = new ComponentRecord
                         {
                             Id = Guid.NewGuid(),
@@ -198,6 +206,7 @@ namespace CarsonCore
                             Position = S(c.Center),
                             Rotation = c.Rotation,
                             Layer = type.FurnitureLayer,
+                            RoomId = host?.BuiltId ?? Guid.Empty,
                         };
                         ComponentStore.Save(tr, db, rec);
                         ComponentBuilder.Draw(tr, db, rec);
